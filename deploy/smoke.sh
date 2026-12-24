@@ -10,11 +10,11 @@ for i in $(seq 60); do
   sleep 2
 done
 echo "PASS three containers healthy"
-curl -fsS "http://127.0.0.1:$port/health" | grep -q '"ok":true'
-curl -fsS "http://127.0.0.1:$port/" | grep -q 'dir="rtl"'
+curl -fsS "http://127.0.0.1:$port/health" | grep '"ok":true' >/dev/null
+curl -fsS "http://127.0.0.1:$port/" | grep 'dir="rtl"' >/dev/null
 [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/state") == 401 ]]
 [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/status") == 401 ]]
-curl -fsS "http://127.0.0.1:$port/novnc/core/rfb.js" | grep -q RFB
+curl -fsS "http://127.0.0.1:$port/novnc/core/rfb.js" | grep RFB >/dev/null
 echo "PASS dashboard up and closed without login"
 dc exec -T agent node -e '
 const h={authorization:"Bearer "+process.env.INSTINCT_DESKTOP_TOKEN,"content-type":"application/json"},u=process.env.INSTINCT_DESKTOP_URL;
