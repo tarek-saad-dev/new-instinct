@@ -1,0 +1,109 @@
+/**
+ * The desktop we run ourselves (desktop/ in this repository): the desktopd contract plus a
+ * shell, with takeovers going through the dashboard and one conversation holding the screen
+ * at a time.
+ */
+import type { RegisteredTool, ToolContext, ToolResultLike } from "@open-instinct/core";
+import { defineTool, textResult } from "@open-instinct/core";
+import { Type } from "typebox";
+import { DesktopdClient, desktopdTools, type DesktopdClientOptions } from "./desktopd.js";
+import { errorResult, isDesktopdError } from "./result.js";
+
+/** An idle conversation gives the screen up after this long. */
+export const LEASE_MS = 90_000;
+
+export class DesktopLease {
+  private holder: { key: string; until: number } | undefined;
+  constructor(private readonly now: () => number = Date.now) {}
+
+  acquire(key: string): boolean {
+    const t = this.now();
+    if (this.holder && this.holder.key !== key && this.holder.until > t) return false;
+    this.holder = { key, until: t + LEASE_MS };
+    return true;
+  }
+  release(key: string): void {
+    if (this.holder?.key === key) this.holder = undefined;
+  }
+  current(): string | undefined {
+    return this.holder && this.holder.until > this.now() ? this.holder.key : undefined;
+  }
+}
+
+export interface SelfHostedDesktopOptions extends DesktopdClientOptions {
+  onTakeover?: (reason: string, conversationKey: string) => void;
+}
+
+export class SelfHostedDesktop {
+  readonly client: DesktopdClient;
+  readonly lease = new DesktopLease();
+  constructor(private readonly opts: SelfHostedDesktopOptions) {
+    this.client = new DesktopdClient(opts);
+  }
+
+  tools(): RegisteredTool[] {
+    const base = desktopdTools(this.client, { dashboardLink: "the dashboard" });
+    const wrapped = base
+      // The dashboard wakes the conversation when the owner is done, so nothing needs to poll.
+      .filter((t) => t.spec.name !== "request_takeover" && t.spec.name !== "takeover_status")
+      .map((t) => (t.spec.name === "computer" || t.spec.name === "computer_batch" ? this.leased(t) : t))
+      .map((t) => ({ spec: { ...t.spec, description: t.spec.description.replace("XFCE, Chromium, LibreOffice", "Chromium only").replaceAll("/data or", "/data/workspace or") } }));
+    return [...wrapped, this.takeoverTool(), this.shellTool()];
+  }
+
+  private leased(tool: RegisteredTool): RegisteredTool {
+    const execute = tool.spec.execute;
+    return {
+      spec: {
+        ...tool.spec,
+        execute: async (args: any, ctx: ToolContext, signal?: AbortSignal): Promise<ToolResultLike> => {
+          if (!this.lease.acquire(ctx.conversationKey)) {
+            return errorResult("The browser is in use by another task right now. Do not retry in a loop: use task_create to queue this work, or tell the owner it is waiting.");
+          }
+          return execute(args, ctx, signal);
+        },
+      },
+    };
+  }
+
+  private takeoverTool(): RegisteredTool {
+    return defineTool({
+      name: "request_takeover",
+      label: "Request takeover",
+      description:
+        "Hand the browser to the owner for a password, a verification code, a CAPTCHA, a card or anything you must not do yourself. " +
+        "They see it in the dashboard with your reason and press Done or Failed. After calling this, say in one sentence what you need and END YOUR TURN: " +
+        "you are woken automatically when they finish. Do not poll.",
+      parameters: Type.Object({ reason: Type.String({ description: "What the owner must do, one short sentence in the owner's language." }) }),
+      meta: { capabilities: ["computer.use"], group: "computer", describe: (a) => `takeover: ${(a as { reason?: string })?.reason ?? ""}` },
+      execute: async ({ reason }, ctx) => {
+        if (!this.lease.acquire(ctx.conversationKey)) return errorResult("Another task is using the browser. Queue this work with task_create.");
+        const r = await this.client.takeover(reason);
+        if (isDesktopdError(r)) return errorResult(String(r.error));
+        this.opts.onTakeover?.(reason, ctx.conversationKey);
+        return textResult("The owner has the browser now. Tell them what to do in one sentence and end your turn.");
+      },
+    });
+  }
+
+  private shellTool(): RegisteredTool {
+    return defineTool({
+      name: "bash",
+      label: "Shell",
+      description:
+        "Run a bash command on your own computer (Debian, not root). The working directory is the shared workspace that read, write and ls also use. " +
+        "It has python3, node, git, curl, jq and ffmpeg. Internet access is limited to web ports. Returns the exit code and combined output.",
+      parameters: Type.Object({
+        command: Type.String(),
+        timeout: Type.Optional(Type.Integer({ minimum: 1, maximum: 600, description: "seconds, default 120" })),
+      }),
+      meta: { capabilities: ["files.read", "files.write"], group: "files", describe: (a) => `bash ${String((a as { command?: string })?.command ?? "").slice(0, 120)}` },
+      execute: async ({ command, timeout }) => {
+        const r = await this.client.exec(command, timeout ?? 120);
+        if (isDesktopdError(r)) return errorResult(String(r.error));
+        const text = `exit code ${String(r.exit_code)}${r.timed_out ? " (timed out)" : ""}\n${String(r.output ?? "")}`;
+        return r.exit_code === 0 ? textResult(text) : errorResult(text);
+      },
+    });
+  }
+}

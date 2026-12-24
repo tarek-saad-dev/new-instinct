@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Checks a running deployment from the host. Prints PASS lines only; never prints secrets.
+set -euo pipefail
+cd "$(dirname "$0")"
+port=${HOST_PORT:-3510}
+dc() { docker compose -f compose.yml "$@"; }
+for i in $(seq 60); do
+  [[ $(dc ps --format '{{.Service}} {{.Health}}' | grep -c ' healthy$') == 3 ]] && break
+  [[ $i == 60 ]] && { dc ps; echo "FAIL not healthy"; exit 1; }
+  sleep 2
+done
+echo "PASS three containers healthy"
+curl -fsS "http://127.0.0.1:$port/health" | grep -q '"ok":true'
+curl -fsS "http://127.0.0.1:$port/" | grep -q 'dir="rtl"'
+[[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/state") == 401 ]]
+[[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/status") == 401 ]]
+curl -fsS "http://127.0.0.1:$port/novnc/core/rfb.js" | grep -q RFB
+echo "PASS dashboard up and closed without login"
+dc exec -T agent node -e '
+const h={authorization:"Bearer "+process.env.INSTINCT_DESKTOP_TOKEN,"content-type":"application/json"},u=process.env.INSTINCT_DESKTOP_URL;
+(async()=>{const s=await(await fetch(u+"/action",{method:"POST",headers:h,body:JSON.stringify({action:"screenshot"})})).json();
+if(!s.image_b64||s.width!==1200)throw new Error("no screenshot "+s.error);
+const w=await(await fetch(u+"/exec",{method:"POST",headers:h,body:JSON.stringify({command:"echo ok > smoke.txt"})})).json();
+if(w.exit_code!==0)throw new Error("shell");
+if(require("fs").readFileSync("/data/workspace/smoke.txt","utf8").trim()!=="ok")throw new Error("workspace not shared");
+require("fs").unlinkSync("/data/workspace/smoke.txt")})().catch(e=>{console.error(e.message);process.exit(1)})'
+echo "PASS browser screenshot, shell and shared workspace"
+dc exec -T desktop bash -c 'curl -fsS -o /dev/null -m 20 https://example.com'
+echo "PASS browser container reaches the web"
+gw=$(docker network inspect new-instinct_edge -f '{{(index .IPAM.Config 0).Gateway}}')
+dc exec -T desktop bash -c "! curl -s -o /dev/null -m 6 http://$gw/ -f && ! curl -s --noproxy '*' -o /dev/null -m 4 https://1.1.1.1 && ! (exec 3<>/dev/tcp/$gw/22) 2>/dev/null && ! curl -sf -m 6 http://169.254.169.254/"
+echo "PASS browser container cannot reach the host or bypass the proxy"
+dc logs desktop 2>&1 | grep -m1 'chromium sandbox' | sed 's/^[^[]*/INFO /'
+dc exec -T desktop pgrep -f user-data-dir >/dev/null && echo "PASS chromium running"

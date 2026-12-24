@@ -1,0 +1,15 @@
+# Build context for deploy/Dockerfile.*. Dependencies are installed inside the image.
+node_modules
+**/node_modules
+**/dist
+.git
+.instinct
+.instinct-*
+.env
+.env.*
+!.env.example
+coverage
+*.log
+.DS_Store
+docs/research
+.local

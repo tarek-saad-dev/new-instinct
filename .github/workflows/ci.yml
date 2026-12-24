@@ -1,0 +1,28 @@
+name: ci
+on: { push: { branches: [main] }, pull_request: {} }
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: 22 }
+      - run: corepack enable && pnpm install --frozen-lockfile
+      - run: pnpm -r --filter './packages/*' run build
+      - run: pnpm -r --filter './packages/*' test
+      - run: node --test egress/proxy.test.mjs && python3 -m py_compile desktop/desktopd.py && bash -n desktop/start.sh deploy/*.sh
+      - name: Build images
+        run: |
+          docker build -q -t new-instinct-agent:ci -f deploy/Dockerfile.agent .
+          docker build -q -t new-instinct-desktop:ci desktop
+          docker images | grep new-instinct
+      - name: Run the whole system and check it
+        env: { RELEASE: ci, ENV_DIR: /tmp/ni/env, STATE_DIR: /tmp/ni/state }
+        run: |
+          deploy/make-env.sh "$ENV_DIR"
+          mkdir -p "$STATE_DIR"/{data,workspace,desk} && sudo chown -R 10001:10001 "$STATE_DIR"
+          docker compose -f deploy/compose.yml up -d
+          deploy/smoke.sh || { docker compose -f deploy/compose.yml logs --tail 60; exit 1; }

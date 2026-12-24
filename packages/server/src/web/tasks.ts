@@ -1,0 +1,283 @@
+/**
+ * The task board. Tasks are saved before they run, run one at a time in their own
+ * conversation, and stop in "waiting" when they need the owner. A task that was running when
+ * the process died is marked "interrupted", never replayed on its own: it may already have
+ * sent or booked something.
+ */
+import { randomBytes } from "node:crypto";
+import { Type } from "typebox";
+import { defineTool, textResult, type AgentRuntime, type Approval, type ApprovalStore, type InboundMessage, type RegisteredTool, type StateDir } from "@open-instinct/core";
+
+const FILE = "tasks.json";
+export type TaskStatus = "queued" | "running" | "waiting" | "done" | "failed" | "cancelled" | "interrupted";
+export interface TaskMessage {
+  at: string;
+  from: "owner" | "agent";
+  text: string;
+}
+export interface Task {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  /** Why it is waiting: an approval, the browser, or an answer. */
+  waitingFor?: "approval" | "takeover" | "answer";
+  createdBy: "owner" | "agent";
+  createdAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+  /** What to send when the queue reaches it. */
+  next?: string;
+  messages: TaskMessage[];
+}
+
+const KEY_PREFIX = "chat:task-";
+export const taskKey = (id: string): string => `${KEY_PREFIX}${id}`;
+export const taskIdOf = (key: string): string | undefined => (key.startsWith(KEY_PREFIX) ? key.slice(KEY_PREFIX.length) : undefined);
+const ACTIVE: ReadonlySet<TaskStatus> = new Set(["queued", "running", "waiting"]);
+const MAX_KEPT = 200;
+
+export interface TaskRunnerDeps {
+  state: StateDir;
+  approvals: Pick<ApprovalStore, "pending" | "resolve">;
+  runtime: () => Pick<AgentRuntime, "handleInbound" | "afterApproval" | "abort">;
+  /** The conversation the owner currently holds the browser for. */
+  takeoverKey: () => string | undefined;
+  onIdle?: (key: string) => void;
+  onSettled?: (task: Task) => void;
+  log: (m: string) => void;
+  now?: () => Date;
+  timeoutMs?: number;
+}
+
+export class TaskRunner {
+  private tasks: Task[];
+  private running: string | undefined;
+  private started = false;
+  private readonly outcomes = new Map<string, "done" | "failed" | "waiting">();
+
+  constructor(private readonly deps: TaskRunnerDeps) {
+    this.tasks = deps.state.readJson<Task[]>(FILE, []);
+    for (const t of this.tasks) if (t.status === "running") t.status = "interrupted";
+    this.save();
+  }
+  private iso(): string {
+    return (this.deps.now?.() ?? new Date()).toISOString();
+  }
+  private save(): void {
+    if (this.tasks.length > MAX_KEPT) {
+      const drop = new Set(this.tasks.filter((t) => !ACTIVE.has(t.status)).slice(0, this.tasks.length - MAX_KEPT).map((t) => t.id));
+      this.tasks = this.tasks.filter((t) => !drop.has(t.id));
+    }
+    this.deps.state.writeJson(FILE, this.tasks);
+  }
+  list(): readonly Task[] {
+    return this.tasks;
+  }
+  get(id: string): Task | undefined {
+    return this.tasks.find((t) => t.id === id);
+  }
+  create(input: { title?: string; prompt: string; createdBy?: Task["createdBy"] }): Task {
+    const prompt = input.prompt.trim();
+    if (!prompt) throw new Error("prompt is required");
+    if (this.tasks.filter((t) => t.status === "queued").length >= 50) throw new Error("the queue is full");
+    const task: Task = {
+      id: randomBytes(5).toString("hex"),
+      title: (input.title?.trim() || prompt.split("\n")[0] || "").slice(0, 120),
+      status: "queued",
+      createdBy: input.createdBy ?? "owner",
+      createdAt: this.iso(),
+      next: prompt,
+      messages: [{ at: this.iso(), from: "owner", text: prompt }],
+    };
+    this.tasks.push(task);
+    this.save();
+    this.kick();
+    return task;
+  }
+  start(): void {
+    this.started = true;
+    this.kick();
+  }
+  stop(): void {
+    this.started = false;
+  }
+  private kick(): void {
+    if (!this.started || this.running) return;
+    const task = this.tasks.find((t) => t.status === "queued");
+    if (!task) return;
+    this.running = task.id;
+    void this.run(task)
+      .catch((err: Error) => this.deps.log(`task ${task.id}: ${err.message}`))
+      .finally(() => {
+        this.running = undefined;
+        this.kick();
+      });
+  }
+  private async run(task: Task): Promise<void> {
+    const first = !task.startedAt;
+    const text = task.next ?? "Continue.";
+    delete task.next;
+    delete task.waitingFor;
+    task.status = "running";
+    task.startedAt ??= this.iso();
+    delete task.finishedAt;
+    this.save();
+    await this.guarded(task, async () => {
+      const msg: InboundMessage = {
+        id: `web:${randomBytes(12).toString("hex")}`,
+        channel: "chat",
+        conversationKey: taskKey(task.id),
+        from: "owner",
+        text: first ? `${text}\n\n[This is background task ${task.id} from the task board. Work until it is finished, then call task_finish.]` : text,
+        replyRef: {},
+        receivedAt: this.iso(),
+        source: "task",
+      };
+      const r = await this.deps.runtime().handleInbound(msg, { waitForCompletion: true });
+      return { text: r.reply ?? "", failed: r.failed === true };
+    });
+  }
+  /** Run one turn of a task, then decide where the task stands. */
+  private async guarded(task: Task, turn: () => Promise<{ text: string; failed: boolean }>): Promise<void> {
+    const key = taskKey(task.id);
+    this.outcomes.delete(task.id);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      this.deps.runtime().abort(key);
+    }, this.deps.timeoutMs ?? 45 * 60 * 1000);
+    let result: { text: string; failed: boolean };
+    try {
+      result = await turn();
+    } catch (err) {
+      result = { text: (err as Error).message, failed: true };
+    } finally {
+      clearTimeout(timer);
+    }
+    if (timedOut) result = { text: "The task ran past its time limit and was stopped.", failed: true };
+    this.deps.onIdle?.(key);
+    if ((task.status as TaskStatus) === "cancelled") return;
+    if (result.text) task.messages.push({ at: this.iso(), from: "agent", text: result.text });
+    // The owner answered while this turn was still writing: the resumed turn decides.
+    if (this.collect.has(task.id)) return this.save();
+    const declared = this.outcomes.get(task.id);
+    if (result.failed) task.status = "failed";
+    else if (this.deps.takeoverKey() === key) Object.assign(task, { status: "waiting", waitingFor: "takeover" });
+    else if (this.deps.approvals.pending().some((a) => a.conversationKey === key)) Object.assign(task, { status: "waiting", waitingFor: "approval" });
+    else if (declared === "waiting") Object.assign(task, { status: "waiting", waitingFor: "answer" });
+    else task.status = declared ?? "done";
+    if (!ACTIVE.has(task.status)) task.finishedAt = this.iso();
+    this.save();
+    this.deps.onSettled?.(task);
+  }
+  /** The owner wrote to a task, or finished a browser step: put it back in the queue. */
+  resume(id: string, text: string, shown = text): Task | undefined {
+    const task = this.get(id);
+    if (!task || task.status === "running") return undefined;
+    task.messages.push({ at: this.iso(), from: "owner", text: shown });
+    task.next = task.next ? `${task.next}\n\n${text}` : text;
+    task.status = "queued";
+    delete task.waitingFor;
+    delete task.finishedAt;
+    this.save();
+    this.kick();
+    return task;
+  }
+  /** The owner answered an approval this task was waiting on. */
+  async settled(id: string, approval: Approval, approved: boolean): Promise<void> {
+    const task = this.get(id);
+    if (!task || task.status === "cancelled") return;
+    task.status = "running";
+    delete task.waitingFor;
+    this.save();
+    let reply = "";
+    this.collect.set(id, (t) => (reply = t));
+    try {
+      await this.guarded(task, async () => {
+        try {
+          await this.deps.runtime().afterApproval(approval, approved);
+        } finally {
+          // From here this turn owns the outcome, not the one that raised the question.
+          this.collect.delete(id);
+        }
+        return { text: reply, failed: false };
+      });
+    } finally {
+      this.collect.delete(id);
+    }
+  }
+  /** Tasks being resumed after an approval, and where their reply goes. */
+  private readonly collect = new Map<string, (t: string) => void>();
+  /** A reply that finished outside a request (the runtime's onChatReply). */
+  onReply(id: string, text: string): void {
+    const push = this.collect.get(id);
+    if (push) return push(text);
+    const task = this.get(id);
+    if (!task) return;
+    task.messages.push({ at: this.iso(), from: "agent", text });
+    this.save();
+  }
+  cancel(id: string): boolean {
+    const task = this.get(id);
+    if (!task || !ACTIVE.has(task.status)) return false;
+    task.status = "cancelled";
+    task.finishedAt = this.iso();
+    delete task.next;
+    delete task.waitingFor;
+    this.save();
+    for (const a of this.deps.approvals.pending()) if (a.conversationKey === taskKey(id)) this.deps.approvals.resolve(a.token, false);
+    this.deps.runtime().abort(taskKey(id));
+    return true;
+  }
+  remove(id: string): boolean {
+    const task = this.get(id);
+    if (!task || ACTIVE.has(task.status)) return false;
+    this.tasks = this.tasks.filter((t) => t.id !== id);
+    this.save();
+    return true;
+  }
+
+  tools(): RegisteredTool[] {
+    const meta = { capabilities: ["schedule.manage" as const], group: "schedule" as const };
+    return [
+      defineTool({
+        name: "task_create",
+        label: "Create task",
+        description:
+          "Put work on the owner's task board. It runs in the background, one task at a time, with its own context. Use it for anything longer than about a minute: " +
+          "browser work, research, several items. The prompt must stand alone, because the task does not see this conversation. Then tell the owner it is on the board.",
+        parameters: Type.Object({ title: Type.String({ maxLength: 120 }), prompt: Type.String() }),
+        meta: { ...meta, describe: (a) => `task: ${(a as { title?: string }).title ?? ""}` },
+        execute: async ({ title, prompt }, ctx) => {
+          if (taskIdOf(ctx.conversationKey)) return textResult("You are already inside a task. Do the work here instead of creating another one.");
+          const t = this.create({ title, prompt, createdBy: "agent" });
+          return textResult(`Queued as ${t.id}.`);
+        },
+      }),
+      defineTool({
+        name: "task_list",
+        label: "List tasks",
+        description: "The task board: each task's id, title, status and latest message.",
+        parameters: Type.Object({}),
+        meta: { ...meta, describe: () => "task list" },
+        execute: async () =>
+          textResult(this.tasks.slice(-30).map((t) => `${t.id} [${t.status}${t.waitingFor ? `: ${t.waitingFor}` : ""}] ${t.title} — ${t.messages.at(-1)?.text.slice(0, 200) ?? ""}`).join("\n") || "The board is empty."),
+      }),
+      defineTool({
+        name: "task_finish",
+        label: "Finish task",
+        description:
+          "Inside a background task: say how it stands, right before your final message. done: finished and verified. failed: could not be done. " +
+          "waiting: you need an answer from the owner; ask the question in your final message.",
+        parameters: Type.Object({ outcome: Type.Unsafe<"done" | "failed" | "waiting">({ type: "string", enum: ["done", "failed", "waiting"] }) }),
+        meta: { ...meta, describe: (a) => `task ${(a as { outcome?: string }).outcome ?? ""}` },
+        execute: async ({ outcome }, ctx) => {
+          const id = taskIdOf(ctx.conversationKey);
+          if (!id) return textResult("This conversation is not a task; just answer.");
+          this.outcomes.set(id, outcome);
+          return textResult("Noted. Now write the final message for the owner.");
+        },
+      }),
+    ];
+  }
+}

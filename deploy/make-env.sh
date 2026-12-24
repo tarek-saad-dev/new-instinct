@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Creates the generated secrets once. Existing files are never changed. Usage: make-env.sh <dir>
+set -euo pipefail
+umask 077
+dir=${1:?}
+mkdir -p "$dir"
+rnd() { head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c "$1"; }
+if [[ ! -f "$dir/agent.env" ]]; then
+  code="$(rnd 4)-$(rnd 4)-$(rnd 4)-$(rnd 4)"; token=$(rnd 40); vnc=$(rnd 8)
+  printf '%s\n' "$code" > "$dir/setup-code"
+  cat > "$dir/desktop.env" <<EOF
+DESKTOP_TOKEN=$token
+VNC_PASSWORD=$vnc
+EOF
+  cat > "$dir/agent.env.new" <<EOF
+INSTINCT_MODEL=deepseek/deepseek-flash
+INSTINCT_AGENT_NAME=Instinct
+INSTINCT_OWNER_NAME=Tarek
+INSTINCT_OWNER_TIMEZONE=Africa/Cairo
+INSTINCT_DAILY_BUDGET_USD=2
+INSTINCT_SETUP_CODE=$code
+INSTINCT_CHAT_TOKEN=$(rnd 40)
+INSTINCT_DESKTOP_TOKEN=$token
+INSTINCT_VNC_PASSWORD=$vnc
+EOF
+  mv "$dir/agent.env.new" "$dir/agent.env"
+fi

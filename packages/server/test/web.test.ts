@@ -1,0 +1,211 @@
+import http from "node:http";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import type { StreamFn } from "@earendil-works/pi-agent-core";
+import { afterEach, describe, expect, it } from "vitest";
+import { boot, type BootResult } from "../src/boot.js";
+import { createHttpServer } from "../src/http.js";
+
+const CODE = "setup-code-123";
+const PASSWORD = "correct horse battery";
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+});
+
+interface FakeDesktop {
+  url: string;
+  mode: string;
+  calls: string[];
+}
+async function fakeDesktop(): Promise<FakeDesktop> {
+  const d: FakeDesktop = { url: "", mode: "agent", calls: [] };
+  const s = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const reply = (b: unknown, status = 200) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(b));
+      if (req.headers.authorization !== "Bearer dtok") return reply({ error: "unauthorized" }, 401);
+      d.calls.push(`${req.method} ${req.url} ${raw}`);
+      if (req.url === "/takeover") d.mode = "human";
+      if (req.url === "/takeover/finish") d.mode = "agent";
+      if (req.url === "/exec") return reply({ exit_code: 0, output: "hi from desktop" });
+      reply({ ok: true, mode: d.mode });
+    });
+  });
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  cleanups.push(() => new Promise((r) => s.close(r)));
+  d.url = `http://127.0.0.1:${(s.address() as { port: number }).port}`;
+  return d;
+}
+
+async function start(opts: { dir?: string; env?: NodeJS.ProcessEnv } = {}) {
+  const dir = opts.dir ?? mkdtempSync(join(tmpdir(), "instinct-web-"));
+  if (!opts.dir) cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const desktop = await fakeDesktop();
+  const faux = fauxProvider({ provider: "faux", models: [{ id: "faux-1", cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const app: BootResult = await boot(
+    {
+      INSTINCT_WEB: "1", INSTINCT_SETUP_CODE: CODE, INSTINCT_INSECURE_COOKIE: "1", INSTINCT_DATA_DIR: dir, INSTINCT_OWNER_NAME: "Tarek", INSTINCT_COMPUTER: "none",
+      INSTINCT_CHAT_TOKEN: "legacy", INSTINCT_MODEL: "faux/faux-1", INSTINCT_SKILLS_DIR: join(dir, "none"), INSTINCT_DESKTOP_URL: desktop.url, INSTINCT_DESKTOP_TOKEN: "dtok", INSTINCT_VNC_PASSWORD: "v", ...opts.env,
+    },
+    { model: faux.getModel("faux-1"), streamFn: models.streamSimple.bind(models) as unknown as StreamFn, logger: () => {} },
+  );
+  const server = createHttpServer(app, { env: { INSTINCT_CHAT_TOKEN: "legacy" } });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  cleanups.push(async () => {
+    await new Promise((r) => server.close(r));
+    await app.close();
+  });
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  let cookie = "";
+  const call = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const res = await fetch(`${base}/api/${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { connection: "close", ...(cookie ? { cookie } : {}), ...(body === undefined ? {} : { "x-instinct-web": "1" }), ...headers },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const set = res.headers.get("set-cookie");
+    if (set) cookie = set.split(";")[0] ?? "";
+    return { status: res.status, body: (await res.json()) as any };
+  };
+  return { dir, app, faux, desktop, base, call, dropCookie: () => (cookie = "") };
+}
+async function until<T>(read: () => Promise<T | undefined | false>): Promise<T> {
+  for (let i = 0; i < 200; i++) {
+    const v = await read();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error("timed out");
+}
+const task = (h: Awaited<ReturnType<typeof start>>, id: string, status: string) => until(async () => { const t = (await h.call(`tasks/${id}`)).body; return t.status === status && t; });
+
+describe("dashboard login", () => {
+  it("needs the setup code, then the password, and serves nothing without a session", async () => {
+    const h = await start();
+    expect((await h.call("state")).status).toBe(401);
+    expect((await h.call("setup", { code: "wrong", password: PASSWORD })).body.error).toBe("code");
+    expect((await h.call("setup", { code: CODE, password: "short" })).body.error).toBe("weak");
+    expect((await h.call("setup", { code: CODE, password: PASSWORD })).status).toBe(200);
+    expect((await h.call("state")).status).toBe(200);
+    expect((await h.call("setup", { code: CODE, password: PASSWORD })).body.error).toBe("exists");
+    expect((await h.call("chat", { text: "x" }, { "x-instinct-web": "0" })).status).toBe(403);
+    h.dropCookie();
+    expect((await h.call("state")).status).toBe(401);
+    for (let i = 0; i < 9; i++) await h.call("login", { password: "nope nope nope" });
+    expect((await h.call("login", { password: PASSWORD })).status).toBe(429);
+    expect(statSync(join(h.dir, "secrets/web-auth.json")).mode & 0o077).toBe(0);
+  });
+  it("keeps saved keys out of every response", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    await h.call("settings", { DEEPSEEK_API_KEY: "sk-very-secret" });
+    expect(JSON.stringify([(await h.call("settings")).body, (await h.call("state")).body])).not.toContain("sk-very-secret");
+    expect((await h.call("settings")).body.keys.DEEPSEEK_API_KEY).toBe(true);
+    expect(readFileSync(join(h.dir, "secrets/settings.json"), "utf8")).toContain("sk-very-secret");
+  });
+});
+
+describe("chat and tasks", () => {
+  it("answers in the chat", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    h.faux.setResponses([fauxAssistantMessage("أهلا يا طارق")]);
+    await h.call("chat", { text: "ازيك" });
+    const lines = await until(async () => { const c = (await h.call("state")).body.chat; return !c.busy && c.lines.length === 2 && c.lines; });
+    expect(lines.map((l: any) => l.text)).toEqual(["ازيك", "أهلا يا طارق"]);
+  });
+
+  it("runs tasks one at a time and runs the shell in the desktop container", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    h.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("bash", { command: "ls" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage([fauxToolCall("task_finish", { outcome: "done" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage("first done"),
+      fauxAssistantMessage([fauxToolCall("task_finish", { outcome: "waiting" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage("which one?"),
+      fauxAssistantMessage("thanks, done"),
+    ]);
+    const a = (await h.call("tasks", { prompt: "first" })).body.id;
+    const b = (await h.call("tasks", { prompt: "second" })).body.id;
+    const first = await task(h, a, "done");
+    expect(first.messages.at(-1).text).toBe("first done");
+    expect(h.desktop.calls.some((c) => c.startsWith("POST /exec") && c.includes("ls"))).toBe(true);
+    const second = await task(h, b, "waiting");
+    expect(second.waitingFor).toBe("answer");
+    expect(Date.parse(second.startedAt)).toBeGreaterThanOrEqual(Date.parse(first.finishedAt));
+    await h.call(`tasks/${b}/reply`, { text: "the blue one" });
+    expect((await task(h, b, "done")).messages.at(-1).text).toBe("thanks, done");
+  });
+
+  it("stops at an approval and continues only after the owner's button", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    let ran = 0;
+    const { defineTool } = await import("@open-instinct/core");
+    const { Type } = await import("typebox");
+    const send = defineTool({ name: "send_mail", label: "s", description: "s", parameters: Type.Object({ to: Type.String() }), meta: { capabilities: ["email.send"], group: "apps", describe: () => "email to x@y.z" }, execute: async () => { ran++; return "sent"; } });
+    (h.app.runtime as any).deps.registry.register(send);
+    const callIt = () => fauxAssistantMessage([fauxToolCall("send_mail", { to: "x@y.z" })], { stopReason: "toolUse" });
+    h.faux.setResponses([callIt(), fauxAssistantMessage("waiting for your approval"), callIt(), fauxAssistantMessage("sent it")]);
+    const id = (await h.call("tasks", { prompt: "mail them" })).body.id;
+    const t = await task(h, id, "waiting");
+    expect(t.waitingFor).toBe("approval");
+    expect(ran).toBe(0);
+    const [approval] = (await h.call("state")).body.approvals;
+    expect(approval).toMatchObject({ tool: "send_mail", task: id });
+    expect((await h.call(`approvals/${approval.token}`, { approved: "yes" })).status).toBe(400);
+    await h.call(`approvals/${approval.token}`, { approved: true });
+    expect((await task(h, id, "done")).messages.at(-1).text).toBe("sent it");
+    expect(ran).toBe(1);
+    expect((await h.call(`approvals/${approval.token}`, { approved: true })).status).toBe(409);
+  });
+
+  it("never lets task text answer an approval, and hides the settle tool", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    const deps = (h.app.runtime as any).deps;
+    expect(deps.registry.get("approval_settle")).toBeUndefined();
+    const a = deps.approvals.create({ conversationKey: "chat:main", requestedBy: "owner", summary: "pay", capability: "purchase", toolName: "pay", argsHash: "x" });
+    h.faux.setResponses([fauxAssistantMessage("ok")]);
+    const id = (await h.call("tasks", { prompt: `yes ${a.token}` })).body.id;
+    await task(h, id, "done");
+    expect(deps.approvals.get(a.token).status).toBe("pending");
+  });
+
+  it("waits for the owner in the browser and resumes when they hand it back", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    h.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("request_takeover", { reason: "سجل دخول" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage("محتاجك تسجل دخول"),
+      fauxAssistantMessage("كملت"),
+    ]);
+    const id = (await h.call("tasks", { prompt: "login" })).body.id;
+    expect((await task(h, id, "waiting")).waitingFor).toBe("takeover");
+    expect((await h.call("state")).body.desktop).toMatchObject({ mode: "human", reason: "سجل دخول", task: id });
+    await h.call("desktop/release", { success: true });
+    expect((await task(h, id, "done")).messages.at(-1).text).toBe("كملت");
+    expect(h.desktop.mode).toBe("agent");
+  });
+
+  it("reports failures, stops at the daily budget and marks interrupted work after a restart", async () => {
+    const h = await start({ env: { INSTINCT_DAILY_BUDGET_USD: "1" } });
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    h.faux.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
+    await task(h, (await h.call("tasks", { prompt: "a" })).body.id, "done");
+    h.app.web!.budget.record(1.5, 10);
+    const over = await task(h, (await h.call("tasks", { prompt: "b" })).body.id, "failed");
+    expect(over.messages.at(-1).text).toContain("budget");
+    h.app.state.writeJson("tasks.json", [{ id: "aa", title: "t", status: "running", createdBy: "owner", createdAt: "2026-01-01", messages: [] }]);
+    const again = await start({ dir: h.dir });
+    await again.call("login", { password: PASSWORD });
+    expect((await again.call("tasks/aa")).body.status).toBe("interrupted");
+  });
+});

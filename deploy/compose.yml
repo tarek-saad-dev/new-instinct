@@ -1,0 +1,63 @@
+# The whole system on one server. Every container is unprivileged and memory-limited.
+#   edge   normal network: the dashboard is published on loopback, and the model is called from here
+#   inner  no route out: the browser and shell live here and reach the web only through `egress`
+name: new-instinct
+x-hardened: &hardened
+  restart: always
+  user: "10001:10001"
+  cap_drop: [ALL]
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+services:
+  agent:
+    <<: *hardened
+    image: new-instinct-agent:${RELEASE:?}
+    entrypoint: ["node", "packages/server/dist/main.js"]
+    env_file: ["${ENV_DIR:-/etc/new-instinct}/agent.env"]
+    environment:
+      PORT: "8080"
+      HOME: /home/instinct
+      INSTINCT_WEB: "1"
+      INSTINCT_COMPUTER: none
+      INSTINCT_DATA_DIR: /data
+      INSTINCT_SKILLS_DIR: /app/skills
+      INSTINCT_DESKTOP_URL: http://desktop:5911
+      INSTINCT_VNC_HOST: desktop:5901
+      INSTINCT_RELEASE: ${RELEASE}
+    security_opt: ["no-new-privileges:true"]
+    ports: ["127.0.0.1:${HOST_PORT:-3510}:8080"]
+    volumes: ["${STATE_DIR:-/var/lib/new-instinct}/data:/data", "${STATE_DIR:-/var/lib/new-instinct}/workspace:/data/workspace"]
+    networks: [edge, inner]
+    mem_limit: 1g
+    pids_limit: 200
+  desktop:
+    <<: *hardened
+    image: new-instinct-desktop:${RELEASE:?}
+    env_file: ["${ENV_DIR:-/etc/new-instinct}/desktop.env"]
+    environment:
+      BROWSER_PROXY: http://egress:3128
+      HTTP_PROXY: http://egress:3128
+      HTTPS_PROXY: http://egress:3128
+      http_proxy: http://egress:3128
+      https_proxy: http://egress:3128
+      NO_PROXY: localhost,127.0.0.1
+      TZ: Africa/Cairo
+    security_opt: ["no-new-privileges:true", "seccomp=./seccomp-chromium.json"]
+    volumes: ["${STATE_DIR:-/var/lib/new-instinct}/desk:/home/desk", "${STATE_DIR:-/var/lib/new-instinct}/workspace:/data/workspace"]
+    networks: [inner]
+    shm_size: 512m
+    mem_limit: 3g
+    cpus: 2
+    pids_limit: 1000
+  egress:
+    <<: *hardened
+    image: new-instinct-agent:${RELEASE:?}
+    entrypoint: ["node", "/app/egress/proxy.mjs"]
+    healthcheck: { test: ["CMD", "node", "-e", "require('net').connect(3128,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"], interval: 30s }
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    networks: [edge, inner]
+    mem_limit: 256m
+    pids_limit: 100
+networks:
+  edge:
+  inner: { internal: true }
