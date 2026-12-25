@@ -109,8 +109,8 @@ function paint() {
         h("div", { class: "what" }, h("b", {}, "محتاج موافقتك: "), h("bdi", {}, a.summary)),
         h("button", { class: "main", onclick: act(() => api(`approvals/${a.token}`, { approved: true }), "تمت الموافقة") }, "موافق"),
         h("button", { onclick: act(() => api(`approvals/${a.token}`, { approved: false }), "اترفض") }, "ارفض"))),
-      ...(human && S.desktop.reason && view !== "browser" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك في المتصفح: "), h("bdi", {}, S.desktop.reason)), h("button", { class: "main", onclick: () => go("browser") }, "افتح المتصفح"))] : []),
-      ...(held && view !== "phone" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على الموبايل: "), h("bdi", {}, held)), h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"))] : []),
+      ...(human && S.desktop.reason && view !== "browser" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك في المتصفح: "), h("bdi", {}, S.desktop.reason)), h("button", { class: "main", onclick: () => go("browser") }, "افتح المتصفح"), h("button", { onclick: act(() => api("desktop/release", { success: true }), "بيكمّل") }, "خلصت، كمّل"))] : []),
+      ...(held && view !== "phone" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على الموبايل: "), h("bdi", {}, held)), h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"), h("button", { onclick: act(() => phoneCall("release", { success: true }), "بيكمّل") }, "خلصت، كمّل"))] : []),
       ...(pcHeld ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على جهازك: "), h("bdi", {}, pcHeld)), h("button", { class: "main", onclick: act(() => api("pc/release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), h("button", { onclick: act(() => api("pc/release", { success: false })) }, "ماينفعش"))] : []));
   });
   ({ chat: chatView, tasks: tasksView, browser: browserView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
@@ -131,7 +131,7 @@ function chatView(root) {
     root.replaceChildren(h("div", { class: "log", id: "log" }, h("div", { class: "inner", id: "lines" })), h("div", { class: "composer" }, h("form", { onsubmit: send }, box, h("button", { class: "main" }, "ابعت"))));
     box.focus({ preventScroll: true });
   }
-  when_changed("lines", [S.chat.lines.at(-1)?.id, S.chat.lines.length, S.chat.busy], () => {
+  when_changed("lines", [S.chat.lines.at(-1)?.id, S.chat.lines.length, S.chat.busy, S.chat.waiting], () => {
     const log = document.getElementById("log");
     const bottom = log.scrollHeight - log.scrollTop - log.clientHeight < 120 || !log.dataset.seen;
     log.dataset.seen = "1";
@@ -143,7 +143,7 @@ function chatView(root) {
     document.getElementById("lines").replaceChildren(
       ...(lines.length ? [h("div", { class: "row" }, h("span", { class: "space" }), h("button", { class: "quiet", onclick: () => confirm("تبدأ محادثة جديدة؟ الميموري والمهام هيفضلوا زي ما هما.") && act(() => api("chat/reset", {}))() }, "محادثة جديدة"))] : [h("p", { class: "empty" }, "اكتب له أي حاجة. الشغل الطويل بينزل في لوحة المهام لوحده وإنت تكمل كلامك.")]),
       ...lines,
-      S.chat.busy ? h("div", { class: "msg notice", role: "status" }, "بيكتب… ", h("button", { class: "quiet", onclick: act(() => api("chat/stop", {})) }, "وقفه")) : "");
+      S.chat.busy ? h("div", { class: "msg notice", role: "status" }, S.chat.waiting ? "مستنيك، وهيكمّل من نفس المكان. " : "بيكتب… ", h("button", { class: "quiet", onclick: act(() => api("chat/stop", {})) }, "وقفه")) : "");
     if (bottom) log.scrollTop = log.scrollHeight;
   });
 }

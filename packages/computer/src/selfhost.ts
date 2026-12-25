@@ -12,6 +12,12 @@ import { errorResult, isDesktopdError } from "./result.js";
 /** An idle conversation gives the screen up after this long. */
 export const LEASE_MS = 90_000;
 
+export type Handoff = (reason: string, ctx: ToolContext, signal?: AbortSignal) => Promise<ToolResultLike>;
+/** How a tool tells the model that the call itself waits. */
+export const HANDOFF_NOTE =
+  "This call waits for them and returns the screen as they left it; then continue from THAT screen, never from the beginning. " +
+  "The dashboard shows them your reason, so do not announce it first. Ask for everything they must do in one go, so they are called once.";
+
 export class DesktopLease {
   private holder: { key: string; until: number } | undefined;
   constructor(private readonly now: () => number = Date.now) {}
@@ -39,6 +45,8 @@ export class SelfHostedDesktop {
   readonly lease = new DesktopLease();
   /** Called before a conversation uses the browser, so a newer order from the owner can take it back. */
   beforeUse?: (key: string) => Promise<void>;
+  /** Waits for the owner's step and answers with the screen after it. Unset: the turn ends instead. */
+  handoff?: Handoff;
   constructor(private readonly opts: SelfHostedDesktopOptions) {
     this.client = new DesktopdClient(opts);
   }
@@ -75,16 +83,16 @@ export class SelfHostedDesktop {
       label: "Request takeover",
       description:
         "Hand the browser to the owner for a password, a verification code, a CAPTCHA, a card or anything you must not do yourself. " +
-        "They see it in the dashboard with your reason and press Done or Failed. After calling this, say in one sentence what you need and END YOUR TURN: " +
-        "you are woken automatically when they finish. Do not poll.",
+        HANDOFF_NOTE,
       parameters: Type.Object({ reason: Type.String({ description: "What the owner must do, one short sentence in the owner's language." }) }),
       meta: { capabilities: ["computer.use"], group: "computer", describe: (a) => `takeover: ${(a as { reason?: string })?.reason ?? ""}` },
-      execute: async ({ reason }, ctx) => {
+      execute: async ({ reason }, ctx, signal) => {
         await this.beforeUse?.(ctx.conversationKey);
         if (!this.lease.acquire(ctx.conversationKey)) return errorResult("Another task is using the browser. Queue this work with task_create.");
         const r = await this.client.takeover(reason);
         if (isDesktopdError(r)) return errorResult(String(r.error));
         this.opts.onTakeover?.(reason, ctx.conversationKey);
+        if (this.handoff) return this.handoff(reason, ctx, signal);
         return textResult("The owner has the browser now. Tell them what to do in one sentence and end your turn.");
       },
     });

@@ -479,7 +479,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     ...(a2a ? { loadA2ATask: (taskId: string) => a2a.getTask(taskId) } : {}),
     skillsPrompt,
     streamFn: web ? web.budget.wrap(opts.streamFn ?? (streamSimple as StreamFn)) : opts.streamFn ?? (streamSimple as StreamFn),
-    ...(web ? { onOwnerMessage: web.onOwnerMessage, onChatReply: web.onChatReply } : {}),
+    ...(web ? { onOwnerMessage: web.onOwnerMessage, onChatReply: web.onChatReply, waitForOwner: web.waitForOwner } : {}),
     getApiKey: (provider: string) => apiKeyFor(provider, settings ? settings.overlay(baseEnv) : env),
     // Core cannot import the network package; the server bridges OIP and the network guidance.
     describeData: describeDataPart,

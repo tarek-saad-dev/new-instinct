@@ -6,7 +6,7 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import type http from "node:http";
 import type { Duplex } from "node:stream";
-import { DesktopLease, desktopdToolResult } from "@open-instinct/computer";
+import { DesktopLease, desktopdToolResult, HANDOFF_NOTE, type Handoff } from "@open-instinct/computer";
 import { defineTool, textResult, type RegisteredTool, type StateDir, type ToolContext, type ToolResultLike } from "@open-instinct/core";
 import { Type } from "typebox";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -29,6 +29,7 @@ export class PcHub {
   private readonly beat: NodeJS.Timeout;
   readonly lease = new DesktopLease();
   beforeUse?: (key: string) => Promise<void>;
+  handoff?: Handoff;
   /** The owner opened every program that is not locked, so new ones need no question. */
   allowAll = false;
   held: { key?: string; reason: string; at?: number } | undefined;
@@ -175,9 +176,9 @@ export class PcHub {
   tools(): RegisteredTool[] {
     const meta = { capabilities: ["computer.use" as const], group: "computer" as const };
     const point = (description: string) => Type.Unsafe<[number, number]>({ type: "array", items: { type: "integer" }, minItems: 2, maxItems: 2, description });
-    const leased = (run: (args: any, ctx: ToolContext) => Promise<ToolResultLike>) => async (args: any, ctx: ToolContext): Promise<ToolResultLike> => {
+    const leased = (run: (args: any, ctx: ToolContext, signal?: AbortSignal) => Promise<ToolResultLike>) => async (args: any, ctx: ToolContext, signal?: AbortSignal): Promise<ToolResultLike> => {
       await this.beforeUse?.(ctx.conversationKey);
-      return this.lease.acquire(ctx.conversationKey) ? run(args, ctx) : { content: [{ type: "text", text: "The computer is in use by another task right now. Queue this work with task_create." }], isError: true };
+      return this.lease.acquire(ctx.conversationKey) ? run(args, ctx, signal) : { content: [{ type: "text", text: "The computer is in use by another task right now. Queue this work with task_create." }], isError: true };
     };
     return [
       defineTool({
@@ -249,13 +250,14 @@ export class PcHub {
       defineTool({
         name: "pc_takeover",
         label: "Computer takeover",
-        description: "Ask the owner to do something on their computer themselves: a password, a code, a payment, an administrator question. Say in one sentence what you need and END YOUR TURN; you are woken when they press Done.",
+        description: "Ask the owner to do something on their computer themselves: a password, a code, a payment, an administrator question. " + HANDOFF_NOTE,
         parameters: Type.Object({ reason: Type.String({ description: "What to do, one short sentence in the owner's language" }) }),
         meta: { ...meta, describe: (a) => `pc takeover: ${String((a as any)?.reason)}` },
-        execute: leased(async (args, ctx) => {
+        execute: leased(async (args, ctx, signal) => {
           const r = await this.call("takeover", { reason: args.reason });
           if (r.is_error) return desktopdToolResult(r);
           this.held = { key: ctx.conversationKey, reason: args.reason, at: Date.now() };
+          if (this.handoff) return this.handoff(args.reason, ctx, signal);
           return textResult("The owner has the computer now. Tell them what to do in one sentence and end your turn.");
         }),
       }),
@@ -269,6 +271,6 @@ export function pcGuidance(): string {
     "computer is your own browser on the server. pc is the owner's own Windows computer. phone is the owner's phone. Use your own browser unless the owner says their computer or phone, or the work needs their programs, files or signed-in accounts.",
     "The owner gave you priority on their computer: when you act, your window comes to the front by itself, so never ask them to leave the computer or to say they are ready. Just work.",
     "On the owner's computer they may be working at the same time. Do only what was asked, open your own tab or window instead of replacing theirs, and never close something with unsaved work.",
-    "Nothing you click there asks for you. Before a click that sends, posts, buys, deletes, overwrites a file or accepts terms, call ask_owner with exactly what will happen and end your turn, unless the owner already told you to do that exact thing.",
+    "Nothing you click there asks for you. Before a click that sends, posts, buys, deletes, overwrites a file or accepts terms, call ask_owner with exactly what will happen, unless the owner already told you to do that exact thing.",
   ].join("\n");
 }
