@@ -33,6 +33,8 @@ namespace InstinctDesktop
         public volatile bool Paused, SessionLocked;
         public volatile bool Held;
         Rectangle shot; Size frame;
+        /// <summary>The window the agent is working in.</summary>
+        IntPtr target;
 
         public Pc(Settings s) { settings = s; }
 
@@ -45,7 +47,19 @@ namespace InstinctDesktop
             if (Paused) throw new PcError("paused: the owner paused you on this computer. End your turn; do not retry.");
             if (Held) throw new PcError("human_in_control: the owner is doing a step. End your turn; you will be told when they finish.");
             if (SessionLocked) throw new PcError("pc_locked: Windows is locked. Call pc_takeover so the owner unlocks it.");
-            if (Native.OwnerIdleMs < 3000) throw new PcError("owner_active: the owner is using the mouse or keyboard right now. Use wait with 15 seconds, then look again. After three times, end your turn and say so.");
+            if (!settings.Priority && Native.OwnerIdleMs < 3000) throw new PcError("owner_active: the owner is using the mouse or keyboard right now. Use wait with 15 seconds, then look again. After three times, end your turn and say so.");
+        }
+
+        /// <summary>
+        /// With priority on, the agent's window comes back to the front when something else covers it.
+        /// A window of the same program is left alone: it is usually a dialog the agent opened.
+        /// </summary>
+        void Regain()
+        {
+            if (!settings.Priority || target == IntPtr.Zero || !Native.Exists(target)) return;
+            var h = Native.GetForegroundWindow();
+            if (h == target || (h != IntPtr.Zero && Native.Pid(h) == Native.Pid(target))) return;
+            Native.TakeFront(target);
         }
 
         IntPtr Front(out string program)
@@ -97,6 +111,7 @@ namespace InstinctDesktop
             for (var i = 0; i < 4; i++)
             {
                 var h = Front(out var program);
+                target = h;
                 var image = Capture(h);
                 var items = elements ? Elements(h) : new List<object>();
                 if (Front(out _) != h) { Thread.Sleep(700); continue; }
@@ -241,10 +256,12 @@ namespace InstinctDesktop
             {
                 var until = Environment.TickCount + (int)(1000 * Math.Max(0, Math.Min(30, Convert.ToDouble(O("seconds") ?? 1))));
                 while (unchecked(until - Environment.TickCount) > 0) Thread.Sleep(100);
-                Ready(); return Look();
+                Ready(); Regain(); return Look();
             }
             Ready();
             if (action == "open_app") { Open(S("app")); return Look(); }
+            using var hold = settings.Priority ? Native.Exclusive() : null;
+            Regain();
             // Closing a tab is the way out of a page that is closed to the agent.
             if (action == "key" && (S("keys") ?? "").Replace(" ", "").ToLowerInvariant() is "ctrl+w" && Browsers.Contains(Native.Program(Native.GetForegroundWindow())) && settings.Allowed.Contains(Native.Program(Native.GetForegroundWindow())))
             {
@@ -266,15 +283,20 @@ namespace InstinctDesktop
                     // An address typed into File Explorer runs programs, which only pc_command may do.
                     if (program == "explorer") throw new PcError("typing in File Explorer is not available; use pc_command for work with files");
                     var text = S("text"); if (string.IsNullOrEmpty(text) || text.Length > 5000) throw new PcError("text is required, up to 5000 characters");
-                    Native.Text(text, () => Native.GetForegroundWindow() == h && !Paused); break;
+                    Native.Text(text, () => { if (Paused) return false; if (Native.GetForegroundWindow() == h) return true; return settings.Priority && Native.TakeFront(h); }); break;
                 case "key":
                     if (program == "explorer" && Regex.IsMatch(S("keys") ?? "", "enter|return", RegexOptions.IgnoreCase)) throw new PcError("use double_click to open things in File Explorer");
                     Native.Chord(ParseKeys(S("keys"))); break;
                 default: throw new PcError("unknown action");
             }
+            // Give the click time to open what it opens before deciding whose window is in front.
             if (action != "screenshot") Thread.Sleep(action == "scroll" ? 400 : 900);
+            if (NotMine()) Regain();
             return Look();
         }
+
+        /// <summary>The window in front is one the agent may not use, so it was not the result of its own step.</summary>
+        bool NotMine() { var h = Native.GetForegroundWindow(); var p = h == IntPtr.Zero ? "" : Native.Program(h); return IsLocked(p) || !settings.Allowed.Contains(p); }
 
         // -------------------------------------------------------------- programs
         class App { public string Name, Id, Key; }
@@ -327,15 +349,15 @@ namespace InstinctDesktop
             else
             {
                 var open = Native.Windows().FirstOrDefault(w => Native.Program(w) == program && Native.Title(w) != "");
-                if (open != IntPtr.Zero) Native.Focus(open);
+                if (open != IntPtr.Zero) Native.TakeFront(open);
                 else Process.Start(new ProcessStartInfo("explorer.exe", "\"shell:AppsFolder\\" + app.Id + "\"") { UseShellExecute = false });
             }
             for (var i = 0; i < 40; i++)
             {
                 Thread.Sleep(300);
-                if (Native.Program(Native.GetForegroundWindow()) == program) { Thread.Sleep(900); return; }
+                if (Native.Program(Native.GetForegroundWindow()) == program) { Thread.Sleep(900); target = Native.GetForegroundWindow(); return; }
                 var w = Native.Windows().FirstOrDefault(x => Native.Program(x) == program && Native.Title(x) != "");
-                if (i > 3 && w != IntPtr.Zero) Native.Focus(w);
+                if (i > 3 && w != IntPtr.Zero) Native.TakeFront(w);
             }
             throw new PcError($"{app.Name} did not come to the front");
         }

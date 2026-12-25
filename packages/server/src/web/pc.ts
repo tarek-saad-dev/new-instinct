@@ -30,6 +30,8 @@ export class PcHub {
   readonly lease = new DesktopLease();
   held: { key?: string; reason: string } | undefined;
   paused = false;
+  /** Programs the computer said are on its list, so an approved one is not asked for twice. */
+  private readonly granted = new Set<string>();
   /** The last picture the agent got, for the owner's page. Memory only. */
   picture: Buffer | undefined;
 
@@ -78,6 +80,7 @@ export class PcHub {
   private drop(): void {
     this.socket?.close(4001, "replaced");
     this.picture = undefined;
+    this.granted.clear();
   }
 
   // connection --------------------------------------------------------------
@@ -132,6 +135,14 @@ export class PcHub {
       this.waiting.set(id, (r) => {
         clearTimeout(timer);
         if (op === "act" || op === "command") this.lastAction = this.now();
+        if (op === "apps" && Array.isArray(r.apps)) {
+          this.granted.clear();
+          for (const a of r.apps as Array<{ app?: string; access?: string }>) if (a.app && a.access === "allowed") this.granted.add(a.app.toLowerCase());
+        } else if (op === "allow" && !r.is_error) {
+          const name = String(args.app).trim().toLowerCase();
+          if (args.allowed) this.granted.add(name);
+          else this.granted.delete(name);
+        }
         if (typeof r.image_b64 === "string") this.picture = Buffer.from(r.image_b64, "base64");
         resolve(r);
       });
@@ -205,7 +216,13 @@ export class PcHub {
         label: "Request computer program",
         description: "Ask the owner to let you use one more program on their computer. They answer with a button.",
         parameters: Type.Object({ app: Type.String({ description: "Name as pc_apps lists it" }), reason: Type.String({ description: "Why, one short sentence in the owner's language" }) }),
-        meta: { capabilities: ["computer.use", "pc.app"], group: "computer", describe: (a) => `💻 ${String((a as any)?.app)} — ${String((a as any)?.reason).slice(0, 200)}` },
+        meta: {
+          capabilities: ["computer.use", "pc.app"],
+          group: "computer",
+          approvalKey: (a) => String((a as any)?.app).trim().toLowerCase(),
+          alreadyGranted: (a) => this.granted.has(String((a as any)?.app).trim().toLowerCase()),
+          describe: (a) => `💻 ${String((a as any)?.app)} — ${String((a as any)?.reason).slice(0, 200)}`,
+        },
         execute: async (args) => {
           const r = await this.call("allow", { app: args.app, allowed: true });
           return r.is_error ? desktopdToolResult(r) : textResult(`${args.app} is on the list now. Open it with pc open_app.`);
@@ -218,7 +235,7 @@ export class PcHub {
           "Run one PowerShell command on the owner's computer, for files and settings that need no clicking. The owner approves each command after reading it, so write one clear command and never hide what it does. Not elevated.",
         parameters: Type.Object({ command: Type.String({ maxLength: 8000 }), why: Type.String({ description: "What it does, one plain sentence in the owner's language" }), timeout: Type.Optional(Type.Integer({ minimum: 1, maximum: 300 })) }),
         // The whole command is shown: an approval must cover exactly what runs.
-        meta: { capabilities: ["computer.use", "pc.run"], group: "computer", describe: (a) => `💻 ${String((a as any)?.why)}\n${String((a as any)?.command)}` },
+        meta: { capabilities: ["computer.use", "pc.run"], group: "computer", approvalKey: (a) => (a as any)?.command, describe: (a) => `💻 ${String((a as any)?.why)}\n${String((a as any)?.command)}` },
         execute: async (args) => {
           const r = await this.call("command", { command: args.command, timeout: args.timeout ?? 60 }, ((args.timeout ?? 60) + 20) * 1000);
           return desktopdToolResult(r.is_error || r.exit_code === 0 ? r : { ...r, is_error: true });
@@ -245,6 +262,7 @@ export function pcGuidance(): string {
   return [
     "## Three screens",
     "computer is your own browser on the server. pc is the owner's own Windows computer. phone is the owner's phone. Use your own browser unless the owner says their computer or phone, or the work needs their programs, files or signed-in accounts.",
+    "The owner gave you priority on their computer: when you act, your window comes to the front by itself, so never ask them to leave the computer or to say they are ready. Just work.",
     "On the owner's computer they may be working at the same time. Do only what was asked, open your own tab or window instead of replacing theirs, and never close something with unsaved work.",
     "Nothing you click there asks for you. Before a click that sends, posts, buys, deletes, overwrites a file or accepts terms, call ask_owner with exactly what will happen and end your turn, unless the owner already told you to do that exact thing.",
   ].join("\n");

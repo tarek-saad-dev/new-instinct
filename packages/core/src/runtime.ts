@@ -786,7 +786,8 @@ export class AgentRuntime {
 
     const amountUsd = meta.amountUsd?.(args);
     const capability = askedCapability(principal, meta);
-    const argsHash = hashArgs(args);
+    if (meta.alreadyGranted?.(args)) return undefined;
+    const argsHash = hashArgs(meta.approvalKey ? meta.approvalKey(args) : args);
 
     // The owner already said yes to this exact call in this conversation: spend that approval once.
     const consumed = this.consumeApproval({ conversationKey: conv.key, requestedBy: principal.id, capability, toolName, argsHash, amountUsd });
@@ -872,12 +873,30 @@ export class AgentRuntime {
    * it never pre-authorises a policy ask.
    */
   async afterApproval(approval: Approval, approved: boolean): Promise<void> {
-    if (approved && approval.capability !== "owner.relay") this.rememberApproved(approval);
+    this.noteApproval(approval, approved);
     await this.resumeConversation(approval.conversationKey, `Owner ${approved ? "approved" : "denied"}: ${approval.summary}`);
   }
 
+  /** Make an answer count at once, before the conversation that asked gets its turn. Safe to repeat. */
+  noteApproval(approval: Approval, approved: boolean): void {
+    if (!approved || approval.capability === "owner.relay" || this.noted.has(approval.token)) return;
+    this.noted.add(approval.token);
+    this.rememberApproved(approval);
+  }
+  private readonly noted = new Set<string>();
+  private readonly resumes = new Map<string, Promise<void>>();
+
+  /** Several answers for one conversation are taken one after the other. */
+  private resumeConversation(key: string, text: string): Promise<void> {
+    const before = this.resumes.get(key) ?? Promise.resolve();
+    const work = before.catch(() => undefined).then(() => this.resumeOne(key, text));
+    this.resumes.set(key, work);
+    void work.catch(() => undefined).finally(() => { if (this.resumes.get(key) === work) this.resumes.delete(key); });
+    return work;
+  }
+
   /** Wake the conversation that was waiting on the owner. Busy: queue. Idle: run and deliver. */
-  private async resumeConversation(key: string, text: string): Promise<void> {
+  private async resumeOne(key: string, text: string): Promise<void> {
     const live = this.conversations.get(key);
     const record = live ? { principal: live.principal, deliveryKey: live.deliveryKey, replyRef: live.replyRef } : this.recallRecord(key);
     if (!record) return;
@@ -891,6 +910,8 @@ export class AgentRuntime {
       if (running) await running;
       else await conv.agent.waitForIdle();
     }
+    // Another message may have taken the turn while this one waited.
+    while (conv.busy) await new Promise((r) => setTimeout(r, 25));
     const reply = await conv.run(text);
     if (reply) await this.deliver(conv, reply);
   }

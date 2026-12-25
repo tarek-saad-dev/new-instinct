@@ -237,7 +237,9 @@ describe("chat and tasks", () => {
     });
     cleanups.push(() => ws.terminate());
     await until(async () => (await h.call("state")).body.pc.online);
-    const ask = () => fauxAssistantMessage([fauxToolCall("pc_command", { command: "Get-Date", why: "التاريخ" })], { stopReason: "toolUse" });
+    let said = 0;
+    // The model words its reason differently the second time; the approval must still count.
+    const ask = () => fauxAssistantMessage([fauxToolCall("pc_command", { command: "Get-Date", why: `التاريخ ${++said}` })], { stopReason: "toolUse" });
     h.faux.setResponses([
       fauxAssistantMessage([fauxToolCall("pc", { action: "screenshot" })], { stopReason: "toolUse" }), ask(), fauxAssistantMessage("مستني"),
       ask(), fauxAssistantMessage([fauxToolCall("pc_takeover", { reason: "سجل دخول" })], { stopReason: "toolUse" }), fauxAssistantMessage("سجل"), fauxAssistantMessage("تمام"),
@@ -257,6 +259,30 @@ describe("chat and tasks", () => {
     (h.app.web!.pc as any).lastAction = 0;
     await h.call("pc/unpair", {});
     expect(await until(async () => !(await h.call("state")).body.pc.online)).toBe(true);
+  });
+
+  it("takes two approvals given at once without clashing", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    const token = h.app.web!.pc.pair(h.app.web!.pc.newCode(), "PC")!;
+    const allowed: string[] = [];
+    const ws = new WebSocket(h.base.replace("http", "ws") + "/pc", { headers: { authorization: `Bearer ${token}` } });
+    ws.on("message", (d) => { const m = JSON.parse(String(d)); if (m.op === "allow") allowed.push(m.args.app); ws.send(JSON.stringify({ id: m.id, result: { ok: true } })); });
+    cleanups.push(() => ws.terminate());
+    await until(async () => (await h.call("state")).body.pc.online);
+    const want = (app: string, n: number) => fauxToolCall("pc_request_app", { app, reason: `سبب ${n}` });
+    h.faux.setResponses([
+      fauxAssistantMessage([want("Microsoft Edge", 1), want("Notepad", 1)], { stopReason: "toolUse" }), fauxAssistantMessage("مستني"),
+      fauxAssistantMessage([want("Microsoft Edge", 2), want("Notepad", 2)], { stopReason: "toolUse" }), fauxAssistantMessage("فتحت الاتنين"),
+      fauxAssistantMessage([want("Notepad", 3)], { stopReason: "toolUse" }), fauxAssistantMessage("تمام"),
+    ]);
+    await h.call("chat", { text: "على جهازي" });
+    const pending = await until(async () => { const s = (await h.call("state")).body; return !s.chat.busy && s.approvals.length === 2 && s.approvals; });
+    await Promise.all(pending.map((a: any) => h.call(`approvals/${a.token}`, { approved: true })));
+    const s = await until(async () => { const x = (await h.call("state")).body; return !x.chat.busy && x.chat.lines.at(-1).text === "تمام" && x; });
+    expect(allowed.slice(0, 2).sort()).toEqual(["Microsoft Edge", "Notepad"]);
+    expect(s.approvals).toEqual([]);
+    expect(JSON.stringify(s.chat.lines)).not.toContain("busy");
   });
 
   it("reports failures, stops at the daily budget and marks interrupted work after a restart", async () => {

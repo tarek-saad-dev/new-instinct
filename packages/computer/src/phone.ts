@@ -102,6 +102,7 @@ export class Phone {
         meta: {
           capabilities: ["computer.use", "phone.app"],
           group: "computer",
+          approvalKey: (a) => (isRecord(a) ? a.package : a),
           describe: (a) => (isRecord(a) ? `📱 ${String(a.package)} — ${String(a.reason).slice(0, 200)}` : "phone app"),
         },
         // Runs only once the owner has approved this exact call.

@@ -247,6 +247,7 @@ export function createWebApp(deps: WebDeps) {
           deps.audit.append({ kind: "approval", conversationKey: settled.conversationKey, principal: "owner", detail: { token: settled.token, status: settled.status, summary: settled.summary, via: "dashboard" } });
           const id = taskIdOf(settled.conversationKey);
           const approved = body.approved;
+          deps.runtime().noteApproval(settled, approved);
           if (id) void tasks.settled(id, settled, approved);
           else void chat.track(() => deps.runtime().afterApproval(settled, approved));
           return json(res, 200, { ok: true });
