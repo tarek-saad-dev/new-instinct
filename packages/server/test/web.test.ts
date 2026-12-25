@@ -291,6 +291,46 @@ describe("chat and tasks", () => {
     expect((await h.call("state")).body.phone.mode).toBe("human");
   });
 
+  it("opens every program at once, without asking again, except the locked ones", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    const token = h.app.web!.pc.pair(h.app.web!.pc.newCode(), "PC")!;
+    const access: Record<string, string> = { Edge: "ask", Notepad: "ask", PowerShell: "locked", Excel: "allowed" };
+    const ws = new WebSocket(h.base.replace("http", "ws") + "/pc", { headers: { authorization: `Bearer ${token}` } });
+    ws.on("message", (d) => {
+      const m = JSON.parse(String(d));
+      let result: any = { ok: true };
+      if (m.op === "apps") result = { apps: Object.entries(access).map(([app, a]) => ({ app, access: a })) };
+      if (m.op === "allow") {
+        if (access[m.args.app] === "locked") result = { error: "this kind of program stays locked", is_error: true };
+        else access[m.args.app] = m.args.allowed ? "allowed" : "ask";
+      }
+      ws.send(JSON.stringify({ id: m.id, result }));
+    });
+    cleanups.push(() => ws.terminate());
+    await until(async () => (await h.call("state")).body.pc.online);
+    expect((await h.call("pc/allow-all", { allowed: true })).body).toMatchObject({ ok: true, changed: 2 });
+    expect(access).toEqual({ Edge: "allowed", Notepad: "allowed", PowerShell: "locked", Excel: "allowed" });
+    expect((await h.call("pc/apps")).body.all).toBe(true);
+    access.NewApp = "ask";
+    const want = (app: string) => fauxAssistantMessage([fauxToolCall("pc_request_app", { app, reason: "x" })], { stopReason: "toolUse" });
+    const quiet = () => until(async () => { const s = (await h.call("state")).body; return !s.chat.busy && s; });
+    h.faux.setResponses([want("NewApp"), want("PowerShell"), fauxAssistantMessage("تمام")]);
+    await h.call("chat", { text: "افتح" });
+    expect((await quiet()).approvals).toEqual([]);
+    expect(access).toMatchObject({ NewApp: "allowed", PowerShell: "locked" });
+    // A command still asks each time.
+    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("pc_command", { command: "dir", why: "x" })], { stopReason: "toolUse" }), fauxAssistantMessage("مستني")]);
+    await h.call("chat", { text: "نفذ" });
+    expect((await quiet()).approvals).toHaveLength(1);
+    // Closing one ends "all".
+    (h.app.web!.pc as any).lastAction = 0;
+    await h.call("pc/allow", { app: "Edge", allowed: false });
+    expect((await h.call("pc/apps")).body.all).toBe(false);
+    await h.call("pc/allow-all", { allowed: false });
+    expect(Object.values(access).filter((a) => a === "allowed")).toEqual([]);
+  });
+
   it("takes two approvals given at once without clashing", async () => {
     const h = await start();
     await h.call("setup", { code: CODE, password: PASSWORD });

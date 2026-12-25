@@ -29,6 +29,8 @@ export class PcHub {
   private readonly beat: NodeJS.Timeout;
   readonly lease = new DesktopLease();
   beforeUse?: (key: string) => Promise<void>;
+  /** The owner opened every program that is not locked, so new ones need no question. */
+  allowAll = false;
   held: { key?: string; reason: string; at?: number } | undefined;
   paused = false;
   /** Programs the computer said are on its list, so an approved one is not asked for twice. */
@@ -223,7 +225,7 @@ export class PcHub {
           capabilities: ["computer.use", "pc.app"],
           group: "computer",
           approvalKey: (a) => String((a as any)?.app).trim().toLowerCase(),
-          alreadyGranted: (a) => this.granted.has(String((a as any)?.app).trim().toLowerCase()),
+          alreadyGranted: (a) => this.allowAll || this.granted.has(String((a as any)?.app).trim().toLowerCase()),
           describe: (a) => `💻 ${String((a as any)?.app)} — ${String((a as any)?.reason).slice(0, 200)}`,
         },
         execute: async (args) => {
