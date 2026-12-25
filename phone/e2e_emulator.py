@@ -105,8 +105,9 @@ act(action="key", key="home")
 size = [int(v) for v in re.findall(r"(\d+)x(\d+)", adb("shell", "wm", "size"))[-1]]; k = 1280 / max(size); w, h = (int(v * k) // 8 * 8 for v in size)
 swipe = [(4 + i * .03, {"touch": [0 if i == 0 else 1 if i == 20 else 2, w // 2, int(h * .85 - h * .03 * i), w, h]}) for i in range(21)]
 head, parts = live(9, swipe); check("streams the screen as video", "101" in head and parts and parts[0][0] == 1 and any(f == 2 for f, _ in parts), (head, parts[:5]))
-quiet = len(parts); act(action="key", key="home")
+quiet = len(parts); before = [e["text"] for e in act(action="screenshot")["elements"]]; act(action="key", key="home")
+home = [e["text"] for e in act(action="screenshot")["elements"]]
 call("/takeover", {"reason": ""}); head, parts = live(9, swipe); call("/release", {})
 check("a finger on the live screen moves it", len(parts) > quiet + 8, (quiet, len(parts)))
-check("fingers do nothing unless the owner holds the phone", quiet < 12, quiet)
+check("fingers do nothing unless the owner holds the phone", before == home and len(home) > 3, (before, home))
 sh("docker", "rm", "-f", "phone-ci")
