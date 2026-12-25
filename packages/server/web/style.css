@@ -74,7 +74,9 @@ h3{font-size:16px;margin:22px 0 8px;color:var(--mute)}
 .phone{display:grid;grid-template-columns:minmax(0,auto) minmax(280px,1fr);gap:24px;max-width:980px;margin:0 auto}
 .pframe{background:#1b1f1d;border-radius:18px;padding:8px;height:calc(100dvh - 60px);aspect-ratio:9/19.5;max-width:100%;display:grid;place-items:center}
 .pframe.mine{outline:3px solid var(--warn)}
-.pframe img{max-width:100%;max-height:100%;min-height:0;border-radius:10px;touch-action:none;user-select:none;display:block}
+.pframe{position:relative}.pnote{position:absolute;color:#cfd8d3}
+.pattern{width:220px;display:block;margin:8px auto;touch-action:none;background:var(--bg);border-radius:12px;cursor:pointer}.pattern circle{fill:var(--mute)}.pattern circle.on{fill:var(--brand)}.pattern polyline{fill:none;stroke:var(--brand);stroke-width:7;stroke-linejoin:round;stroke-linecap:round}
+.pframe canvas,.pframe img{max-width:100%;max-height:100%;min-height:0;border-radius:10px;touch-action:none;user-select:none;display:block}
 .list.apps{max-height:320px;overflow:auto;margin-top:10px;gap:0}
 .app{display:flex;gap:10px;align-items:center;font-weight:400;margin:0;padding:8px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .app input{width:20px;height:20px;flex:none}

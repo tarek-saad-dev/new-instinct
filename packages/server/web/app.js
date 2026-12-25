@@ -280,7 +280,7 @@ function checklist(box, items, save, label, all, saveAll) {
 
 /* ---------- phone ---------- */
 let phoneShown = null;
-const PHONE_ERR = [[/pairing failed|Unable to start pairing|protocol fault/i, "الربط مانجحش. اتأكد من الرقم والكود، والشاشة لسه مفتوحة على الموبايل."], [/6 digits/, "كود الربط 6 أرقام."], [/unauthorized/, "وافق على الرسالة اللي ظهرت على الموبايل وجرب تاني."], [/could not connect|did not answer/, "ماعرفش يوصل. اتأكد إن Wireless debugging وTailscale شغالين، وإن الرقم هو اللي ظاهر دلوقتي."], [/fixed port/, "الموبايل ده مابيدعمش التثبيت. الاتصال العادي لسه شغال."], [/port is not valid|Tailscale address/, "الرقم أو العنوان مش مظبوط."], [/stays locked/, "النوع ده من التطبيقات مقفول دايمًا."]];
+const PHONE_ERR = [[/lock_wrong/, "الموبايل مافتحش. اتأكد من النقش أو الـPIN."], [/lock_unseen/, "مش لاقي النقش على الشاشة. ارسمه على شاشة الموبايل اللي هنا."], [/lock_format/, "النقش 4 نقط على الأقل، والـPIN 4 أرقام على الأقل."], [/pairing failed|Unable to start pairing|protocol fault/i, "الربط مانجحش. اتأكد من الرقم والكود، والشاشة لسه مفتوحة على الموبايل."], [/6 digits/, "كود الربط 6 أرقام."], [/unauthorized/, "وافق على الرسالة اللي ظهرت على الموبايل وجرب تاني."], [/could not connect|did not answer/, "ماعرفش يوصل. اتأكد إن Wireless debugging وTailscale شغالين، وإن الرقم هو اللي ظاهر دلوقتي."], [/fixed port/, "الموبايل ده مابيدعمش التثبيت. الاتصال العادي لسه شغال."], [/port is not valid|Tailscale address/, "الرقم أو العنوان مش مظبوط."], [/stays locked/, "النوع ده من التطبيقات مقفول دايمًا."]];
 const phoneCall = async (path, body) => { try { return await api(`phone/${path}`, body); } catch (e) { throw new Error(PHONE_ERR.find(([r]) => r.test(e.message))?.[1] || e.message); } };
 async function phoneView(root) {
   root.className = "view";
@@ -292,11 +292,11 @@ async function phoneView(root) {
     if (view !== "phone") return;
     const t = p.tailscale || {};
     const step = p.is_error ? "down" : p.connected ? "on" : t.state !== "Running" ? "ts" : "pair";
-    const key = JSON.stringify(step === "on" ? [step, p.model, S.phone?.mode, S.phone?.reason, S.phone?.holder] : step === "pair" ? [step, t.phones] : [step, t.authUrl, t.state === "Starting"]);
+    const key = JSON.stringify(step === "on" ? [step, p.model, S.phone?.mode, S.phone?.reason, S.phone?.holder, S.phone?.locked, S.phone?.unlock] : step === "pair" ? [step, t.phones] : [step, t.authUrl, t.state === "Starting"]);
     if (phoneShown === key) return;
     const was = phoneShown && JSON.parse(phoneShown)[0];
     phoneShown = key;
-    if (step === "on") { if (was !== "on" || !document.getElementById("pscreen")) phoneOn(root); phoneBar(); return; }
+    if (step === "on") { if (was !== "on" || !document.getElementById("pscreen")) phoneOn(root); phoneBar(); lockPanel(); return; }
     root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "الموبايل"), step === "down" ? h("p", {}, "خدمة الموبايل مش شغالة دلوقتي.") : step === "ts" ? phoneTs(t) : phonePair(p)));
   } finally { phoneView.busy = false; }
 }
@@ -320,42 +320,134 @@ function phonePair(p) {
     h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); await phoneCall("connect", { host: host.value, port: cport.value }); }, "الموبايل اتوصل") },
       h("h3", {}, "3. الاتصال"), h("label", { for: "p4" }, "الرقم اللي بعد : في صفحة Wireless debugging نفسها"), cport, h("p", { class: "hint" }, "ده رقم تاني غير رقم الربط، وبيتغير لما تقفل Wireless debugging أو تعيد تشغيل الموبايل."), h("button", { class: "main" }, "وصّل"))];
 }
+/** The phone's screen as live video on a canvas. Gives back a way to send touches; falls back to pictures. */
+function liveScreen(canvas, note) {
+  const g = canvas.getContext("2d");
+  let ws, dec, cfg, waitKey = true, frames = 0, fails = 0, n = 0;
+  const paint = (src, w, h) => { if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; } g.drawImage(src, 0, 0, w, h); note(""); };
+  const say = (m) => ws?.readyState === 1 && ws.send(JSON.stringify(m));
+  const fresh = () => { waitKey = true; say({ reset: 1 }); };
+  const decoder = () => { const d = new VideoDecoder({ output: (f) => { frames++; fails = 0; paint(f, f.displayWidth, f.displayHeight); f.close(); }, error: () => { if (dec === d) { dec = null; fresh(); } } }); return d; };
+  const onpart = (e) => {
+    const flag = new Uint8Array(e.data, 0, 1)[0], data = new Uint8Array(e.data, 1);
+    if (flag === 1) {
+      const at = data.findIndex((b, i) => i > 2 && (b & 31) === 7 && data[i - 1] === 1 && data[i - 2] === 0);
+      if (at < 0) return;
+      cfg = data; waitKey = true;
+      if (dec && dec.state !== "closed") dec.close();
+      dec = decoder();
+      dec.configure({ codec: "avc1." + [...data.slice(at + 1, at + 4)].map((b) => b.toString(16).padStart(2, "0")).join(""), optimizeForLatency: true });
+      return;
+    }
+    if (!dec) { if (!cfg) return; if (flag !== 2) return; dec = decoder(); }
+    if (dec.state !== "configured" || (waitKey && flag !== 2)) return;
+    if (dec.decodeQueueSize > 12 && flag !== 2) return fresh();
+    let chunk = data;
+    if (flag === 2) { waitKey = false; chunk = new Uint8Array(cfg.length + data.length); chunk.set(cfg); chunk.set(data, cfg.length); }
+    dec.decode(new EncodedVideoChunk({ type: flag === 2 ? "key" : "delta", timestamp: n++ * 33333, data: chunk }));
+  };
+  const pictures = async () => {
+    if (!canvas.isConnected) return;
+    if (!document.hidden) try {
+      const r = await fetch("/api/phone/screen", { signal: AbortSignal.timeout(8000) });
+      if (r.ok) { const b = await createImageBitmap(await r.blob()); paint(b, b.width, b.height); b.close(); }
+    } catch { /* the next round tries again */ }
+    setTimeout(pictures, document.hidden ? 3000 : 250);
+  };
+  const connect = () => {
+    if (!canvas.isConnected) return;
+    if (document.hidden) return void setTimeout(connect, 1000);
+    if (fails >= 3) { ws = null; return pictures(); }
+    frames = 0; dec = null; cfg = null; waitKey = true;
+    const w = ws = new WebSocket(location.origin.replace("http", "ws") + "/phone-live");
+    w.binaryType = "arraybuffer";
+    w.onmessage = (e) => { try { onpart(e); } catch { fresh(); } };
+    const slow = setTimeout(() => { if (!frames) w.close(); }, 20000);
+    const watch = setInterval(() => { if (!canvas.isConnected || document.hidden) w.close(); }, 1000);
+    w.onclose = () => { clearTimeout(slow); clearInterval(watch); if (!frames) fails++; if (canvas.isConnected && !document.hidden) note("بيوصل الشاشة…"); setTimeout(connect, document.hidden ? 1000 : 700); };
+  };
+  if (window.VideoDecoder) connect(); else pictures();
+  return { touch: (a, p) => { if (ws?.readyState !== 1) return false; say({ touch: [a, ...p, canvas.width, canvas.height] }); return true; } };
+}
 function phoneOn(root) {
-  const img = h("img", { id: "pscreen", alt: "شاشة الموبايل", draggable: "false" });
-  let down = null;
-  const at = (e) => { const r = img.getBoundingClientRect(); return [Math.round((e.clientX - r.left) / r.width * img.naturalWidth), Math.round((e.clientY - r.top) / r.height * img.naturalHeight)]; };
+  const canvas = h("canvas", { id: "pscreen", role: "img", "aria-label": "شاشة الموبايل" }), note = h("div", { class: "pnote", role: "status" }, "بيوصل الشاشة…");
   const send = (a) => phoneCall("action", a).catch((e) => toast(`ماتمش: ${e.message}`));
-  img.addEventListener("pointerdown", (e) => { if (S.phone?.mode !== "human") return toast("دوس «امسك الموبايل» الأول"); down = { p: at(e), t: Date.now() }; img.setPointerCapture(e.pointerId); });
-  img.addEventListener("pointerup", (e) => {
-    if (!down) return;
-    const to = at(e), d = down; down = null;
-    if (Math.hypot(to[0] - d.p[0], to[1] - d.p[1]) > 18) send({ action: "swipe", from: d.p, to, ms: Math.min(1500, Math.max(150, Date.now() - d.t)) });
-    else send({ action: Date.now() - d.t > 550 ? "long_press" : "tap", at: d.p });
-  });
-  const text = h("input", { id: "ptext", "aria-label": "اكتب على الموبايل", placeholder: "اكتب هنا وابعته للموبايل", autocomplete: "off" });
-  const keyb = (k, l) => h("button", { type: "button", onclick: () => send({ action: "key", key: k }) }, l);
-  root.replaceChildren(h("div", { class: "phone" }, h("div", { class: "pframe", id: "pframe" }, img), h("div", { class: "pside" }, h("div", { id: "pbar" }),
-    h("div", { id: "pown", hidden: true }, h("div", { class: "row" }, keyb("back", "رجوع"), keyb("home", "الرئيسية"), keyb("recent", "المفتوح"), keyb("wake", "نوّر الشاشة")),
-      h("form", { class: "row", style: "margin-top:8px;flex-wrap:nowrap", onsubmit: async (e) => { e.preventDefault(); if (!text.value) return; const v = text.value; text.value = ""; await send({ action: "type", text: v }); } }, text, h("button", {}, "ابعت"))),
+  const at = (e) => { const r = canvas.getBoundingClientRect(), c = (v, max) => Math.max(0, Math.min(max - 1, Math.round(v))); return [c((e.clientX - r.left) / r.width * canvas.width, canvas.width), c((e.clientY - r.top) / r.height * canvas.height, canvas.height)]; };
+  let down = null, ready = Promise.resolve();
+  root.replaceChildren(h("div", { class: "phone" }, h("div", { class: "pframe", id: "pframe" }, canvas, note), h("div", { class: "pside" }, h("div", { id: "pbar" }), h("div", { id: "plock" }),
+    h("div", { id: "pown" }, ownKeys(send)),
     h("details", { class: "panel", style: "margin-top:16px", ontoggle: (e) => { if (e.target.open) loadApps(); } }, h("summary", {}, "التطبيقات المسموحة للوكيل"), h("p", { class: "hint" }, "الوكيل مايشوفش غير المسموح. البنوك والمحافظ والإعدادات مقفولة دايمًا."), h("div", { id: "papps" }, "بيحمّل…")),
     h("div", { class: "row" }, h("button", { onclick: act(() => phoneCall("keep", {}), "اتثبت. تقدر تخرج من البيت.") }, "ثبّت الاتصال برّه الـWi-Fi"), h("button", { class: "quiet bad", onclick: act(async () => { if (confirm("تفصل الموبايل؟")) await phoneCall("disconnect", {}); }) }, "افصل الموبايل")),
     h("p", { class: "hint" }, "التثبيت بيفضل لحد ما تعيد تشغيل الموبايل."))));
-  const loop = async () => {
-    if (!img.isConnected) return;
-    if (!document.hidden) {
-      try {
-        const r = await fetch("/api/phone/screen");
-        if (r.ok) { const u = URL.createObjectURL(await r.blob()); const old = img.src; img.src = u; await img.decode().catch(() => {}); if (old) URL.revokeObjectURL(old); }
-      } catch { /* the next round tries again */ }
+  const live = liveScreen(canvas, (t) => { note.hidden = !t; note.textContent = t; });
+  // Touching the screen is enough to take the phone; only a working agent has to be stopped on purpose.
+  canvas.addEventListener("pointerdown", (e) => {
+    if (S.phone?.mode !== "human") {
+      if (S.phone?.holder) return toast("الوكيل شغال. دوس «امسك الموبايل» الأول");
+      S.phone.mode = "human"; phoneBar();
+      ready = phoneCall("take", {}).catch((x) => { toast(x.message); });
     }
-    setTimeout(loop, document.hidden ? 3000 : 250);
+    canvas.setPointerCapture(e.pointerId);
+    const p = at(e);
+    down = { p, t: Date.now(), last: p };
+    ready.then(() => { if (down) down.live = live.touch(0, p); });
+  });
+  canvas.addEventListener("pointermove", (e) => { if (!down) return; const p = at(e); if (p[0] === down.last[0] && p[1] === down.last[1]) return; down.last = p; ready.then(() => { if (down?.live) live.touch(2, p); }); });
+  const up = (e) => {
+    if (!down) return;
+    const d = down, to = e.type === "pointercancel" ? d.last : at(e), ms = Date.now() - d.t;
+    ready.then(() => {
+      down = null;
+      if (d.live) return live.touch(1, to);
+      if (Math.hypot(to[0] - d.p[0], to[1] - d.p[1]) > 18) send({ action: "swipe", from: d.p, to, ms: Math.min(1500, Math.max(150, ms)) });
+      else send({ action: ms > 550 ? "long_press" : "tap", at: d.p });
+    });
   };
-  loop();
+  canvas.addEventListener("pointerup", up); canvas.addEventListener("pointercancel", up);
+}
+function ownKeys(send) {
+  // The keys take the phone too, as a touch does.
+  const take = async (a) => { if (S.phone?.mode !== "human") { if (S.phone?.holder) return toast("الوكيل شغال. دوس «امسك الموبايل» الأول"); await phoneCall("take", {}); S.phone.mode = "human"; phoneBar(); } await send(a); };
+  const text = h("input", { id: "ptext", "aria-label": "اكتب على الموبايل", placeholder: "اكتب هنا وابعته للموبايل", autocomplete: "off" });
+  const keyb = (k, l) => h("button", { type: "button", onclick: () => take({ action: "key", key: k }) }, l);
+  return [h("div", { class: "row" }, keyb("back", "رجوع"), keyb("home", "الرئيسية"), keyb("recent", "المفتوح"), keyb("wake", "نوّر الشاشة")),
+    h("form", { class: "row", style: "margin-top:8px;flex-wrap:nowrap", onsubmit: async (e) => { e.preventDefault(); if (!text.value) return; const v = text.value; text.value = ""; await take({ action: "type", text: v }); } }, text, h("button", {}, "ابعت"))];
+}
+/** Unlock from here: draw the pattern or type the PIN, once or saved for the agent. */
+function lockPanel() {
+  const d = S.phone || {}, box = document.getElementById("plock");
+  const key = JSON.stringify([d.locked, d.unlock]);
+  if (!box || box.dataset.key === key) return;
+  box.dataset.key = key;
+  const open = act(() => phoneCall("unlock", {}), "الموبايل اتفتح");
+  if (d.unlock) return box.replaceChildren(h("div", { class: "panel" }, h("strong", {}, d.locked ? "الموبايل مقفول" : "فتح القفل محفوظ"), h("p", { class: "hint" }, "الوكيل بيفتح الموبايل لوحده لما يحتاجه."),
+    h("div", { class: "row" }, d.locked && h("button", { class: "main", onclick: open }, "افتح القفل"), h("button", { class: "quiet bad", onclick: act(() => phoneCall("unlock/forget", {}), "اتمسح") }, "امسح المحفوظ"))));
+  const keep = h("input", { type: "checkbox", id: "lkeep" });
+  const go = async (kind, value) => { msg.textContent = "بيجرب…"; try { await phoneCall("unlock", { kind, value, remember: keep.checked }); toast(keep.checked ? "اتحفظ واتفتح" : "الموبايل اتفتح"); await refresh(); } catch (e) { msg.textContent = e.message; } };
+  const msg = h("p", { class: "hint", role: "status" }, "ارسم النقش هنا بدل الموبايل.");
+  const pin = h("input", { id: "lpin", type: "password", dir: "ltr", autocomplete: "off", maxlength: 16, "aria-label": "الـPIN" });
+  box.replaceChildren(h("details", { class: "panel", open: Boolean(d.locked) }, h("summary", {}, d.locked ? "الموبايل مقفول، افتحه من هنا" : "خلي الوكيل يفتح القفل لوحده"),
+    h("label", { class: "app", style: "border:0" }, keep, "احفظه عشان مايطلبهوش تاني"), msg, patternPad((v) => go("pattern", v)),
+    h("form", { class: "row", style: "flex-wrap:nowrap", onsubmit: (e) => { e.preventDefault(); const v = pin.value; pin.value = ""; if (v) go("pin", v); } }, h("label", { for: "lpin", style: "margin:0;white-space:nowrap" }, "أو PIN"), pin, h("button", {}, "افتح"))));
+}
+function patternPad(done) {
+  const NS = "http://www.w3.org/2000/svg", el = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+  const svg = el("svg", { viewBox: "0 0 300 300", class: "pattern", role: "application", "aria-label": "ارسم النقش" }), line = el("polyline", { points: "" });
+  const dots = Array.from({ length: 9 }, (_, i) => el("circle", { cx: 50 + (i % 3) * 100, cy: 50 + Math.floor(i / 3) * 100, r: 11 }));
+  svg.append(line, ...dots);
+  let path = null;
+  const xy = (i) => [50 + (i % 3) * 100, 50 + Math.floor(i / 3) * 100];
+  const draw = (p) => { line.setAttribute("points", [...path.map((i) => xy(i).join(",")), ...(p ? [p.join(",")] : [])].join(" ")); dots.forEach((c, i) => c.classList.toggle("on", path.includes(i))); };
+  const add = (i) => { if (path.includes(i)) return; const l = path.at(-1); if (l !== undefined) { const m = (l + i) / 2; if (Number.isInteger(m) && !path.includes(m) && (i % 3 + l % 3) / 2 === m % 3) path.push(m); } path.push(i); };
+  const move = (e) => { if (!path) return; const r = svg.getBoundingClientRect(), p = [(e.clientX - r.left) / r.width * 300, (e.clientY - r.top) / r.height * 300]; const i = dots.findIndex((_, k) => Math.hypot(xy(k)[0] - p[0], xy(k)[1] - p[1]) < 34); if (i >= 0) add(i); draw(p); };
+  svg.addEventListener("pointerdown", (e) => { path = []; svg.setPointerCapture(e.pointerId); move(e); });
+  svg.addEventListener("pointermove", move);
+  svg.addEventListener("pointerup", () => { if (!path) return; const v = path.map((i) => i + 1).join(""); path = []; draw(); path = null; if (v.length >= 4) done(v); else if (v) toast("النقش 4 نقط على الأقل"); });
+  return svg;
 }
 function phoneBar() {
   const d = S.phone || {}, mine = d.mode === "human";
   document.getElementById("pframe").classList.toggle("mine", mine);
-  document.getElementById("pown").hidden = !mine;
   document.getElementById("pbar").replaceChildren(h("h2", {}, h("bdi", {}, d.model || "الموبايل")),
     mine ? h("p", {}, h("strong", {}, "الموبايل معاك. "), h("bdi", {}, d.reason || "")) : h("p", {}, d.holder ? "الوكيل شغال على الموبايل." : "متوصل وجاهز للمهام."),
     h("div", { class: "row", style: "margin-bottom:12px" }, mine ? [h("button", { class: "main", onclick: act(() => phoneCall("release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), d.reason && h("button", { onclick: act(() => phoneCall("release", { success: false })) }, "ماينفعش")] : h("button", { onclick: act(() => phoneCall("take", {})) }, "امسك الموبايل")));
