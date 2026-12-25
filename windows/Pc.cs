@@ -21,7 +21,7 @@ namespace InstinctDesktop
     class Pc
     {
         static readonly Regex LockedProgram = new Regex(
-            @"^(powershell|powershell_ise|pwsh|cmd|conhost|openconsole|windowsterminal|wt|wsl|bash|mintty|putty|regedit|mmc|taskmgr|msiexec|wscript|cscript|mshta|rundll32|control|systemsettings|" +
+            @"^(powershell|powershell_ise|pwsh|cmd|conhost|openconsole|windowsterminal|wt|wsl|bash|git-bash|git-cmd|mintty|putty|kitty|node|pythonw?|py|perl|ruby|php|mysql|mysqlsh|psql|regedit|mmc|taskmgr|msiexec|wscript|cscript|mshta|rundll32|control|systemsettings|" +
             @"consent|credentialuibroker|logonui|lockapp|securityhealth.*|msmpeng|mstsc|teamviewer.*|anydesk|rustdesk|instinctdesktop|searchhost|searchapp|startmenuexperiencehost|" +
             @"keepass.*|1password|bitwarden|lastpass|dashlane|nordpass|authy.*|enpass|tailscale.*|openvpn.*)$", RegexOptions.IgnoreCase);
         static readonly Regex LockedTitle = new Regex(
@@ -174,9 +174,12 @@ namespace InstinctDesktop
                             if (x >= 0 && y >= 0 && x <= frame.Width && y <= frame.Height && (name != "" || kind is "Edit" or "Document" or "ComboBox"))
                             {
                                 var item = new Dictionary<string, object> { ["text"] = c.IsPassword ? "(password field)" : name.Length > 120 ? name.Substring(0, 120) : name, ["type"] = kind, ["at"] = new[] { x, y } };
-                                if (!c.IsPassword && kind is "Edit" or "Document" && e.TryGetCurrentPattern(ValuePattern.Pattern, out var vp))
+                                if (!c.IsPassword && (kind is "Edit" or "Document"))
                                 {
-                                    var v = ((ValuePattern)vp).Current.Value ?? "";
+                                    var v = "";
+                                    if (e.TryGetCurrentPattern(ValuePattern.Pattern, out var vp)) v = ((ValuePattern)vp).Current.Value ?? "";
+                                    // Editors such as Notepad and Word give their text this way instead.
+                                    else if (e.TryGetCurrentPattern(TextPattern.Pattern, out var tp)) v = ((TextPattern)tp).DocumentRange.GetText(300) ?? "";
                                     if (v != "") item["value"] = v.Length > 300 ? v.Substring(0, 300) : v;
                                 }
                                 lock (list) list.Add(item);

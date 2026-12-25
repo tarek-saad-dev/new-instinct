@@ -65,15 +65,18 @@ try {
   r = await act({ action: "key", keys: "ctrl+a" }); check("shortcuts work", r.ok === true, r);
   for (const k of ["win+r", "alt+tab", "ctrl+esc"]) check(`refuses ${k}`, has(await act({ action: "key", keys: k }), "not available"));
 
-  const paint = spawn("mspaint.exe"); await sleep(5000);
-  r = await act({ action: "screenshot" }); check("cannot see a program off the list", has(r, "app_not_allowed") && !r.image_b64, r); paint.kill(); await sleep(800);
-  const con = spawn("cmd.exe", ["/c", "start", "powershell.exe", "-NoExit"]); await sleep(5000);
-  r = await act({ action: "type", text: "calc" }); check("cannot touch a console window", has(r, "app_locked") || has(r, "app_not_allowed"), r); con.kill();
+  spawn("cmd.exe", ["/c", "start", "mspaint.exe"]); await sleep(5000);
+  r = await act({ action: "screenshot" }); check("cannot see a program off the list", has(r, "app_not_allowed") && !r.image_b64, r); try { execSync("taskkill /F /IM mspaint.exe"); } catch { /* closed */ } await sleep(800);
+  spawn("cmd.exe", ["/c", "start", "powershell.exe", "-NoExit"]); await sleep(5000);
+  r = await act({ action: "type", text: "calc" }); check("cannot touch a console window", has(r, "app_locked") || has(r, "app_not_allowed"), r);
   try { execSync('powershell -c "Get-Process powershell | Where-Object {$_.MainWindowTitle} | Stop-Process -Force"'); } catch { /* it ends itself too */ }
 
   const chrome = apps.find((a) => /^(Google Chrome|Microsoft Edge)$/.test(a.app))?.app;
   await hub.call("allow", { app: chrome, allowed: true });
   r = await act({ action: "open_app", app: chrome }); check(`opens ${chrome}`, r.ok === true, r);
+  const welcome = r.elements?.find((e) => /signed out|without an account|Don.t sign in/i.test(e.text));
+  if (welcome) await act({ action: "click", at: welcome.at });
+  await sleep(3000);
   const visit = async (u) => { await act({ action: "key", keys: "ctrl+t" }); await act({ action: "key", keys: "ctrl+l" }); await act({ action: "type", text: u }); await act({ action: "key", keys: "enter" }); return act({ action: "wait", seconds: 3 }); };
   r = await visit("http://localhost:8123/shop");
   const box = r.elements?.find((e) => e.text === "Search box"), go = r.elements?.find((e) => e.text === "Go");
