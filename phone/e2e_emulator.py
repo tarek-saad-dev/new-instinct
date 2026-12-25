@@ -31,7 +31,8 @@ r = act(action="open_app", package=contacts); check("refuses an app off the list
 r = act(action="open_app", package="com.android.settings"); check("never opens settings", "app_locked" in r.get("error", ""), r)
 r = call("/allow", {"package": "com.android.settings", "allowed": True}); check("settings cannot be allowed", r.get("is_error"), r)
 call("/allow", {"package": contacts, "allowed": True})
-r = act(action="open_app", package=contacts); if "permission_request" in r.get("error", ""):
+r = act(action="open_app", package=contacts)
+if "permission_request" in r.get("error", ""):
     print("PASS leaves a permission question to the owner")
     adb("shell", "pm", "grant", contacts, "android.permission.POST_NOTIFICATIONS"); act(action="key", key="home")
     r = act(action="open_app", package=contacts)
