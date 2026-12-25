@@ -22,11 +22,12 @@ services:
       INSTINCT_SKILLS_DIR: /app/skills
       INSTINCT_DESKTOP_URL: http://desktop:5911
       INSTINCT_VNC_HOST: desktop:5901
+      INSTINCT_PHONE_URL: http://phone:5921
       INSTINCT_RELEASE: ${RELEASE}
     security_opt: ["no-new-privileges:true"]
     ports: ["127.0.0.1:${HOST_PORT:-3510}:8080"]
     volumes: ["${STATE_DIR:-/var/lib/new-instinct}/data:/data", "${STATE_DIR:-/var/lib/new-instinct}/workspace:/data/workspace"]
-    networks: [edge, inner]
+    networks: [edge, inner, phone]
     mem_limit: 1g
     pids_limit: 200
   desktop:
@@ -58,6 +59,18 @@ services:
     networks: [edge, inner]
     mem_limit: 256m
     pids_limit: 100
+  # Reaches the owner's phone through Tailscale. Shares a network with the agent only, so the
+  # browser container cannot touch the phone.
+  phone:
+    <<: *hardened
+    image: new-instinct-phone:${RELEASE:?}
+    env_file: ["${ENV_DIR:-/etc/new-instinct}/phone.env"]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["${STATE_DIR:-/var/lib/new-instinct}/phone:/state"]
+    networks: [phone]
+    mem_limit: 768m
+    pids_limit: 300
 networks:
   edge:
+  phone:
   inner: { internal: true }

@@ -32,7 +32,7 @@ import type { InboundMessage, InstinctConfig, Outbox, Principal, RegisteredTool 
 import { CALL_ORIGINATIONS, DurableInbox, InkboxA2A, InkboxChannel, InkboxInboundHydrator, InkboxProvisioner, handleCallEnded, messagingTools, sendFileTool, voiceInstructions } from "@open-instinct/inkbox";
 import type { CallEndedEvent, CallOrigination } from "@open-instinct/inkbox";
 import { WhatsAppChannel } from "@open-instinct/whatsapp";
-import { SelfHostedDesktop, computerGuidance, detectComputer } from "@open-instinct/computer";
+import { Phone, SelfHostedDesktop, computerGuidance, detectComputer, phoneGuidance } from "@open-instinct/computer";
 import type { ComputerBackend } from "@open-instinct/computer";
 import { ComposioApps, DEFAULT_TOOLKITS, OPENAI_COMPLETIONS_TOOL_LIMIT, appsGuidance, appsTools, composioModeFor } from "@open-instinct/apps";
 import { ampleTools, type AmpleCredentials } from "@open-instinct/ample";
@@ -296,6 +296,15 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     log(`ample: web app deploys on (${ample ? "shared credential" : "own account on first deploy"})`);
   }
 
+  const phone = settings && env.INSTINCT_PHONE_URL && env.INSTINCT_PHONE_TOKEN
+    ? new Phone({ url: env.INSTINCT_PHONE_URL, token: env.INSTINCT_PHONE_TOKEN, onTakeover: (reason, key) => web?.onPhoneTakeover(reason, key) })
+    : undefined;
+  if (phone) {
+    registry.registerMany(phone.tools());
+    promptSections.push(phoneGuidance());
+    log("phone: service configured");
+  }
+
   // Computer: in-VM desktopd, hosted Maritime Computers MCP, or nothing.
   const computer = desktop ? undefined : await safely(log, "computer", () =>
     detectComputer({
@@ -447,7 +456,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
   // eslint-disable-next-line prefer-const
   let runtime: AgentRuntime;
   if (settings) {
-    web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, runtime: () => runtime, modelSpec, memory, log });
+    web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log });
     registry.registerMany(web.tasks.tools());
     // Approvals are answered with the dashboard's buttons, never by the model reading a message.
     registry.unregister("approval_settle");

@@ -73,6 +73,7 @@ spend or scope limit.
 | `phone.call` (place a Voice AI call) | ask | ask | no | no | no | no | no |
 | `mcp.read` (read-only tools of an MCP server the owner added) | yes | no | no | no | no | no | no |
 | `mcp.write` (every other MCP tool) | ask | no | no | no | no | no | no |
+| `phone.app` (let the agent use one more app on the phone) | ask | no | no | no | no | no | no |
 
 Legend: `yes` allowed · `ask` allowed after the owner approves by text · `limit` allowed within the owner's
 spend policy, otherwise ask · `no` denied.

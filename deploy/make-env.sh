@@ -25,3 +25,11 @@ INSTINCT_VNC_PASSWORD=$vnc
 EOF
   mv "$dir/agent.env.new" "$dir/agent.env"
 fi
+# Added with the phone service; also reaches installations made before it.
+if [[ ! -f "$dir/phone.env" ]]; then
+  token=$(rnd 40)
+  printf 'PHONE_TOKEN=%s\n' "$token" > "$dir/phone.env.new"
+  sed -i '/^INSTINCT_PHONE_TOKEN=/d' "$dir/agent.env"
+  printf 'INSTINCT_PHONE_TOKEN=%s\n' "$token" >> "$dir/agent.env"
+  mv "$dir/phone.env.new" "$dir/phone.env"
+fi

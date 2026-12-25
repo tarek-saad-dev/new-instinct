@@ -19,8 +19,8 @@ export interface Task {
   id: string;
   title: string;
   status: TaskStatus;
-  /** Why it is waiting: an approval, the browser, or an answer. */
-  waitingFor?: "approval" | "takeover" | "answer";
+  /** Why it is waiting: an approval, the browser, the phone, or an answer. */
+  waitingFor?: "approval" | "takeover" | "phone" | "answer";
   createdBy: "owner" | "agent";
   createdAt: string;
   startedAt?: string;
@@ -40,8 +40,8 @@ export interface TaskRunnerDeps {
   state: StateDir;
   approvals: Pick<ApprovalStore, "pending" | "resolve">;
   runtime: () => Pick<AgentRuntime, "handleInbound" | "afterApproval" | "abort">;
-  /** The conversation the owner currently holds the browser for. */
-  takeoverKey: () => string | undefined;
+  /** Whether the owner holds the browser or the phone for this conversation. */
+  heldFor: (key: string) => "takeover" | "phone" | undefined;
   onIdle?: (key: string) => void;
   onSettled?: (task: Task) => void;
   log: (m: string) => void;
@@ -162,7 +162,7 @@ export class TaskRunner {
     if (this.collect.has(task.id)) return this.save();
     const declared = this.outcomes.get(task.id);
     if (result.failed) task.status = "failed";
-    else if (this.deps.takeoverKey() === key) Object.assign(task, { status: "waiting", waitingFor: "takeover" });
+    else if (this.deps.heldFor(key)) Object.assign(task, { status: "waiting", waitingFor: this.deps.heldFor(key) });
     else if (this.deps.approvals.pending().some((a) => a.conversationKey === key)) Object.assign(task, { status: "waiting", waitingFor: "approval" });
     else if (declared === "waiting") Object.assign(task, { status: "waiting", waitingFor: "answer" });
     else task.status = declared ?? "done";

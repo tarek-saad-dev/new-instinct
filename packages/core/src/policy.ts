@@ -75,6 +75,8 @@ const ROWS: Record<Capability, Row> = {
   // when the owner set its server to "auto" or the tool is marked read-only on a "smart" server.
   "mcp.read": ["yes", "no", "no", "no", "no", "no", "no"],
   "mcp.write": ["ask", "no", "no", "no", "no", "no", "no"],
+  // Put one more app of the owner's phone on the list the agent may use.
+  "phone.app": ["ask", "no", "no", "no", "no", "no", "no"],
 };
 
 /** Capabilities that move money. The owner gets them under the spend policy; a grant never skips it. */

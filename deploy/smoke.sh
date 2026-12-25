@@ -5,11 +5,11 @@ cd "$(dirname "$0")"
 port=${HOST_PORT:-3510}
 dc() { docker compose -f compose.yml "$@"; }
 for i in $(seq 60); do
-  [[ $(dc ps --format '{{.Service}} {{.Health}}' | grep -c ' healthy$') == 3 ]] && break
+  [[ $(dc ps --format '{{.Service}} {{.Health}}' | grep -c ' healthy$') == 4 ]] && break
   [[ $i == 60 ]] && { dc ps; echo "FAIL not healthy"; exit 1; }
   sleep 2
 done
-echo "PASS three containers healthy"
+echo "PASS four containers healthy"
 curl -fsS "http://127.0.0.1:$port/health" | grep '"ok":true' >/dev/null
 curl -fsS "http://127.0.0.1:$port/" | grep 'dir="rtl"' >/dev/null
 [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/state") == 401 ]]
@@ -30,5 +30,11 @@ echo "PASS browser container reaches the web"
 gw=$(docker network inspect new-instinct_edge -f '{{(index .IPAM.Config 0).Gateway}}')
 dc exec -T desktop bash -c "! curl -s -o /dev/null -m 6 http://$gw/ -f && ! curl -s --noproxy '*' -o /dev/null -m 4 https://1.1.1.1 && ! (exec 3<>/dev/tcp/$gw/22) 2>/dev/null && ! curl -sf -m 6 http://169.254.169.254/"
 echo "PASS browser container cannot reach the host or bypass the proxy"
+dc exec -T agent node -e '
+fetch(process.env.INSTINCT_PHONE_URL+"/status",{headers:{authorization:"Bearer "+process.env.INSTINCT_PHONE_TOKEN}}).then(r=>r.json()).then(s=>{
+if(!["NeedsLogin","Running","Stopped","NoState"].includes(s.tailscale.state))throw new Error("tailscale "+s.tailscale.state)}).catch(e=>{console.error(e.message);process.exit(1)})'
+ip=$(docker inspect "$(dc ps -q phone)" -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+dc exec -T desktop bash -c "! getent hosts phone && ! (timeout 4 bash -c 'exec 3<>/dev/tcp/$ip/5921') 2>/dev/null"
+echo "PASS phone service up and out of the browser container's reach"
 dc logs desktop 2>&1 | grep -m1 'chromium sandbox' | sed 's/^[^[]*/INFO /'
 dc exec -T desktop pgrep -f user-data-dir >/dev/null && echo "PASS chromium running"

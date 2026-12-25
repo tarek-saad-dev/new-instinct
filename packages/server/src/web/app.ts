@@ -7,7 +7,7 @@ import net from "node:net";
 import path from "node:path";
 import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
-import type { DesktopLease, SelfHostedDesktop } from "@open-instinct/computer";
+import type { DesktopLease, Phone, SelfHostedDesktop } from "@open-instinct/computer";
 import type { AgentRuntime, ApprovalStore, AuditLog, InstinctConfig, MemoryStore, Policy, Scheduler, StateDir, ToolRegistry } from "@open-instinct/core";
 import { resolveModel, saveConfig } from "@open-instinct/core";
 import { WebSocketServer } from "ws";
@@ -31,7 +31,7 @@ export function ownerPolicyForWeb(policy: Policy): Policy {
 export function webGuidance(): string {
   return [
     "## The dashboard",
-    "The owner talks to you in a web dashboard with a chat, a task board, approval buttons and a live view of your browser.",
+    "The owner talks to you in a web dashboard with a chat, a task board, approval buttons and a live view of your browser and of the phone.",
     "Answer in the owner's language and dialect. If they write Egyptian Arabic, answer in Egyptian Arabic. Be short.",
     "Work that takes more than about a minute goes on the board with task_create, so the chat stays free. Quick questions you answer directly.",
     "Some tools ask the owner first. When that happens, say in one sentence what is waiting and end your turn; you are woken with their answer.",
@@ -50,6 +50,7 @@ export interface WebDeps {
   scheduler: Scheduler;
   registry: ToolRegistry;
   desktop?: SelfHostedDesktop;
+  phone?: Phone;
   runtime: () => AgentRuntime;
   modelSpec: string;
   memory: MemoryStore;
@@ -65,7 +66,7 @@ const CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inl
 export type WebApp = ReturnType<typeof createWebApp>;
 
 export function createWebApp(deps: WebDeps) {
-  const { env, state, settings, approvals, desktop, log } = deps;
+  const { env, state, settings, approvals, desktop, phone, log } = deps;
   const secure = env.INSTINCT_INSECURE_COOKIE !== "1";
   const auth = new WebAuth(state, { ...(env.INSTINCT_SETUP_CODE ? { setupCode: env.INSTINCT_SETUP_CODE.trim() } : {}), secureCookie: secure });
   const budget = new Budget(state, () => settings.get().dailyBudgetUsd, () => deps.config.owner.timezone);
@@ -75,10 +76,24 @@ export function createWebApp(deps: WebDeps) {
     takeover = t;
     state.writeJson("takeover.json", t ?? null);
   };
+  let phoneHeld: { key?: string; reason: string } | undefined = state.readJson<{ key?: string; reason: string } | null>("phone-takeover.json", null) ?? undefined;
+  const setPhoneHeld = (t: typeof phoneHeld): void => {
+    phoneHeld = t;
+    state.writeJson("phone-takeover.json", t ?? null);
+  };
+  // The page polls every few seconds; the phone service is asked at most every two.
+  let phoneSeen: { at: number; value: Promise<Record<string, unknown>> } | undefined;
+  const phoneStatus = (): Promise<Record<string, unknown>> => {
+    if (!phoneSeen || Date.now() - phoneSeen.at > 2000) phoneSeen = { at: Date.now(), value: phone!.client.call("/status", undefined, 8000) };
+    return phoneSeen.value;
+  };
   const tasks = new TaskRunner({
     state, approvals, runtime: deps.runtime, log,
-    takeoverKey: () => takeover?.key,
-    onIdle: (key) => { if (takeover?.key !== key) desktop?.lease.release(key); },
+    heldFor: (key) => (takeover?.key === key ? "takeover" : phoneHeld?.key === key ? "phone" : undefined),
+    onIdle: (key) => {
+      if (takeover?.key !== key) desktop?.lease.release(key);
+      if (phoneHeld?.key !== key) phone?.lease.release(key);
+    },
     onSettled: (t) => {
       if (t.status === "done" || t.status === "failed" || t.status === "waiting") chat.add("notice", `${t.status}|${t.id}|${t.title}`);
     },
@@ -109,6 +124,12 @@ export function createWebApp(deps: WebDeps) {
       tasks: tasks.list().map((t) => ({ id: t.id, title: t.title, status: t.status, waitingFor: t.waitingFor, createdAt: t.createdAt, finishedAt: t.finishedAt, createdBy: t.createdBy, last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined })).reverse(),
       approvals: approvals.pending().map((a) => ({ token: a.token, summary: a.summary, tool: a.toolName, task: taskIdOf(a.conversationKey), createdAt: a.createdAt, expiresAt: a.expiresAt })),
       desktop: desktop ? { online: mode?.mode !== undefined, mode: mode?.mode, reason: takeover?.reason, task: takeover?.key ? taskIdOf(takeover.key) : undefined, holder: holder ? taskIdOf(holder) ?? "chat" : undefined } : undefined,
+      phone: phone
+        ? await phoneStatus().then((s) => {
+            const by = phone.lease.current();
+            return s.is_error ? { online: false } : { online: true, connected: s.connected, model: s.model, mode: s.mode, reason: phoneHeld?.reason, task: phoneHeld?.key ? taskIdOf(phoneHeld.key) : undefined, holder: by ? taskIdOf(by) ?? "chat" : undefined };
+          })
+        : undefined,
       usage: { ...budget.today(), limit: settings.get().dailyBudgetUsd },
       schedules: deps.scheduler.list().map((s) => ({ id: s.id, name: s.name, nextRunAt: s.nextRunAt, enabled: s.enabled })),
     };
@@ -231,6 +252,45 @@ export function createWebApp(deps: WebDeps) {
         }
         case "GET desktop":
           return json(res, 200, { password: env.INSTINCT_VNC_PASSWORD ?? "" });
+        case "GET phone": {
+          if (!phone) return json(res, 404, { error: "no phone" });
+          if (parts[1] === "screen") {
+            const jpg = await phone.client.screen();
+            if (!jpg) return json(res, 503, { error: "offline" });
+            res.writeHead(200, { "content-type": "image/jpeg", "content-length": jpg.length, "cache-control": "no-store", "x-content-type-options": "nosniff" });
+            res.end(jpg);
+            return true;
+          }
+          return json(res, 200, await phone.client.call(parts[1] === "apps" ? "/apps" : "/status"));
+        }
+        case "POST phone": {
+          if (!phone) return json(res, 404, { error: "no phone" });
+          const verb = parts.slice(1).join("/");
+          phoneSeen = undefined;
+          if (verb === "take" || verb === "release") {
+            const was = phoneHeld;
+            if (verb === "take") {
+              const by = phone.lease.current();
+              setPhoneHeld({ reason: "", ...(by ? { key: by } : {}) });
+              await phone.client.call("/takeover", { reason: "" });
+            } else {
+              const success = body.success !== false;
+              setPhoneHeld(undefined);
+              await phone.client.call("/release", {});
+              if (was?.key && was.reason) {
+                resume(was.key, success ? "The owner finished the step on the phone. It is yours again. Take a screenshot and continue." : "The owner could not do the step on the phone. Do not ask for the same step again; explain what is left undone.", success ? "✓" : "✗");
+              }
+            }
+            return json(res, 200, { ok: true });
+          }
+          const routes: Record<string, string> = { "tailscale/login": "/tailscale/login", "tailscale/logout": "/tailscale/logout", pair: "/pair", connect: "/connect", disconnect: "/disconnect", keep: "/keep", allow: "/allow", action: "/owner/action" };
+          const target = Object.hasOwn(routes, verb) ? routes[verb] : undefined;
+          if (!target) return json(res, 404, { error: "not found" });
+          if (verb === "action" && !phoneHeld) return json(res, 409, { error: "take the phone first" });
+          const r = await phone.client.call(target, body);
+          phoneSeen = undefined;
+          return json(res, r.is_error ? 400 : 200, r);
+        }
         case "GET memory":
           return json(res, 200, { text: state.readText("memory/MEMORY.md") });
         case "POST memory":
@@ -340,6 +400,10 @@ export function createWebApp(deps: WebDeps) {
   return {
     handle, upgrade, tasks, budget, chat, mcp, auth,
     lease: desktop?.lease as DesktopLease | undefined,
+    onPhoneTakeover(reason: string, key: string): void {
+      setPhoneHeld({ key, reason });
+      phoneSeen = undefined;
+    },
     onTakeover(reason: string, key: string): void {
       setTakeover({ key, reason });
     },

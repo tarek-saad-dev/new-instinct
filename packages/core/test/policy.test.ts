@@ -25,7 +25,7 @@ describe("DEFAULT_TIER_TABLE", () => {
         expect(DEFAULT_TIER_TABLE[tier][cap], `${tier}/${cap}`).toBeDefined();
       }
     }
-    expect(ALL_CAPABILITIES.length).toBe(29);
+    expect(ALL_CAPABILITIES.length).toBe(30);
   });
 
   it("matches docs/PERMISSIONS.md on the rows that have special values", () => {
