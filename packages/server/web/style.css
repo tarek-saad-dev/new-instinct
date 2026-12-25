@@ -48,7 +48,8 @@ h2{font-size:21px;margin:0 0 14px}
 .msg code{background:var(--soft);border-radius:5px;padding:0 4px;direction:ltr;unicode-bidi:isolate}
 .composer{border-top:1px solid var(--line);background:var(--card);padding:12px 20px calc(12px + env(safe-area-inset-bottom))}
 .composer form{max-width:860px;margin:0 auto;display:flex;gap:8px;align-items:flex-end}
-.composer textarea{max-height:180px;min-height:46px}
+.msg.owner .hint{color:inherit;opacity:.8}
+.composer form{flex-wrap:wrap}.composer .tools{flex-basis:100%;gap:8px}.composer .tools select{width:auto;padding:6px 10px}.composer .tools button{padding:6px 12px}.composer textarea{flex:1;max-height:180px;min-height:46px}
 .empty{color:var(--mute);text-align:center;margin:12vh auto;max-width:420px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .space{flex:1}

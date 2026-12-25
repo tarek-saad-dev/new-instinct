@@ -17,6 +17,7 @@ import { readBody } from "../http.js";
 import { WebAuth, MIN_PASSWORD } from "./auth.js";
 import { Budget } from "./budget.js";
 import { WebChat } from "./chat.js";
+import { ChatGpt } from "./chatgpt.js";
 import { Waits, isGo, verdict, type Outcome, type WaitKind } from "./waits.js";
 import { McpHub } from "./mcp-hub.js";
 import { PcHub } from "./pc.js";
@@ -82,6 +83,7 @@ export function createWebApp(deps: WebDeps) {
   };
   const chat = new WebChat(state, deps.runtime, idle);
   const waits = new Waits();
+  const chatgpt = new ChatGpt(env.INSTINCT_CHATGPT_URL?.trim() || undefined);
   const waitMs = (Number(env.INSTINCT_OWNER_WAIT_MIN) || 180) * 60_000;
   let takeover: Held | undefined = state.readJson<Held | null>("takeover.json", null) ?? undefined;
   const setTakeover = (t: typeof takeover): void => {
@@ -354,7 +356,7 @@ export function createWebApp(deps: WebDeps) {
     if (method !== "GET") {
       // A custom header cannot be sent cross-site without a preflight, which is never answered.
       if (req.headers["x-instinct-web"] !== "1") return json(res, 403, { error: "missing header" });
-      const raw = await readBody(req, BODY_LIMIT);
+      const raw = await readBody(req, signedIn && p === "/api/chat/chatgpt" ? 1024 * 1024 : BODY_LIMIT);
       if (!raw) return json(res, 413, { error: "too large" });
       try {
         const parsed: unknown = raw.length ? JSON.parse(raw.toString("utf8")) : {};
@@ -392,6 +394,11 @@ export function createWebApp(deps: WebDeps) {
         case "POST chat":
           if (parts[1] === "reset") chat.reset();
           else if (parts[1] === "stop") chat.stop();
+          else if (parts[1] === "chatgpt") {
+            const image = typeof body.image === "string" && body.image ? body.image : undefined;
+            if (!str(body.text) && !image) return json(res, 400, { error: "empty" });
+            chat.askOther(str(body.text), Boolean(image), (message, signal) => chatgpt.ask(message, image, signal));
+          }
           else if (!str(body.text)) return json(res, 400, { error: "empty" });
           else if (await answerWait(chat.key, str(body.text), ip)) return json(res, 200, { ok: true });
           else if (!chat.busy && isGo(str(body.text)) && waits.devices().length === 1) {
@@ -714,7 +721,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, chat, mcp, auth, pc, waitForOwner,
+    handle, upgrade, tasks, budget, chat, mcp, auth, pc, chatgpt, waitForOwner,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });

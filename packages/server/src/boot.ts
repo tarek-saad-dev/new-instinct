@@ -460,6 +460,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log });
     registry.registerMany(web.tasks.tools());
     registry.registerMany(web.pc.tools());
+    registry.registerMany(web.chatgpt.tools((p) => resolveInsideWorkspace(state.path("workspace"), p)));
     // Approvals are answered with the dashboard's buttons, never by the model reading a message.
     registry.unregister("approval_settle");
   }
