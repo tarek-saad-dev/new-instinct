@@ -409,11 +409,16 @@ class Phone:
         return items[:80]
 
     def look(self, elements=True):
-        package = self.check_screen()
-        jpg, frame = self.grab()
-        # The screen may have changed while it was read; what is returned must still be allowed.
-        items = self.elements() if elements else []
-        self.check_screen()
+        for _ in range(4):
+            package = self.check_screen()
+            jpg, frame = self.grab()
+            items = self.elements() if elements else []
+            # An app that opened while the screen was read would mix two apps in one answer.
+            if self.check_screen() == package:
+                break
+            time.sleep(1)
+        else:
+            raise PhoneError("the screen keeps changing; wait a few seconds and look again")
         return {"ok": True, "app": package, "image_b64": base64.b64encode(jpg).decode(), "format": "jpeg", "mime": "image/jpeg", "width": frame[0], "height": frame[1], "elements": items}
 
     # acting ----------------------------------------------------------------
