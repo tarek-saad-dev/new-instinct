@@ -1,3 +1,4 @@
+import re
 """CI only: runs the phone image against an Android emulator and checks the real behaviour."""
 import base64, json, subprocess, time, urllib.request
 
@@ -64,5 +65,8 @@ adb("shell", "input", "keyevent", "26"); time.sleep(3)
 r = act(action="screenshot"); check("wakes a sleeping phone that has no PIN", "image_b64" in r, str(r)[:300])
 # Locks with a PIN: the agent must ask, not try.
 adb("shell", "locksettings", "set-pin", "1234"); adb("shell", "input", "keyevent", "26"); time.sleep(2); adb("shell", "input", "keyevent", "224"); time.sleep(2)
-r = act(action="screenshot"); check("stops at a locked phone", "phone_locked" in r.get("error", ""), str(r)[:300])
+state = lambda: [l.strip()[:200] for l in str(adb("shell", "dumpsys window; dumpsys window policy")).splitlines() if re.search(r"secure=|eyguardShowing|DreamingLock|mCurrentFocus|showing=", l)][:30]
+before = state()
+for i in range(3):
+    r = act(action=("screenshot", "tap", "screenshot")[i], at=[300, 600]); check("stops at a locked phone", "phone_locked" in r.get("error", "") and "image_b64" not in r, str({k: v for k, v in r.items() if k != "image_b64"})[:400] + f"\nBEFORE {before}\nAFTER {state()}")
 sh("docker", "rm", "-f", "phone-ci")

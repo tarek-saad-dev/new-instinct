@@ -425,8 +425,8 @@ class Phone:
 
     # acting ----------------------------------------------------------------
     def unlock(self):
-        """Wake a sleeping screen. Android only lets this pass a lock without a PIN or pattern."""
-        if self.foreground()[1]:
+        """Wake a sleeping screen, only when Android says the lock has no PIN or pattern. Any doubt leaves it locked."""
+        if self.foreground()[1] and set(re.findall(r"\bsecure=(true|false)", self.sh("dumpsys", "window", "policy"))) == {"false"}:
             self.sh("input", "keyevent", KEYS["wake"])
             self.sh("wm", "dismiss-keyguard")
             time.sleep(1.5)

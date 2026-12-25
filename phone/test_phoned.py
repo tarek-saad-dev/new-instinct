@@ -33,6 +33,15 @@ class T(unittest.TestCase):
         p.look = lambda *a: {"ok": True}
         return p, sent
 
+    def test_wakes_only_a_lock_without_a_pin(self):
+        for policy, wakes in (("secure=false", True), ("secure=true", False), ("", False), ("secure=false secure=true", False)):
+            p, sent = self.regaining(["x.y"], None, None, set())
+            p.foreground = lambda: ("x.y", True)
+            p.sh = lambda *a, policy=policy: sent.append(a) or (policy if a[0] == "dumpsys" else "")
+            with unittest.mock.patch.object(m.time, "sleep"):
+                p.unlock()
+            self.assertEqual(("wm", "dismiss-keyguard") in sent, wakes)
+
     def test_takes_the_phone_back(self):
         with unittest.mock.patch.object(m.time, "sleep"):
             # Another app came to the front since the last step: ours returns and the stale tap is not made.
