@@ -74,9 +74,12 @@ try {
   const chrome = apps.find((a) => /^(Google Chrome|Microsoft Edge)$/.test(a.app))?.app;
   await hub.call("allow", { app: chrome, allowed: true });
   r = await act({ action: "open_app", app: chrome }); check(`opens ${chrome}`, r.ok === true, r);
-  const welcome = r.elements?.find((e) => /signed out|without an account|Don.t sign in/i.test(e.text));
-  if (welcome) await act({ action: "click", at: welcome.at });
-  await sleep(3000);
+  for (let i = 0; i < 6; i++) {
+    r = await act({ action: "wait", seconds: 2 });
+    const welcome = r.elements?.find((e) => e.type === "Button" && /signed out|without an account|Don.t sign in/i.test(e.text));
+    if (welcome) await act({ action: "click", at: welcome.at });
+    else if (i > 1 && !JSON.stringify(r.elements).includes("chrome://intro")) break;
+  }
   const visit = async (u) => { await act({ action: "key", keys: "ctrl+t" }); await act({ action: "key", keys: "ctrl+l" }); await act({ action: "type", text: u }); await act({ action: "key", keys: "enter" }); return act({ action: "wait", seconds: 3 }); };
   r = await visit("http://localhost:8123/shop");
   const box = r.elements?.find((e) => e.text === "Search box"), go = r.elements?.find((e) => e.text === "Go");
