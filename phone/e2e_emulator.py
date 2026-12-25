@@ -31,7 +31,11 @@ r = act(action="open_app", package=contacts); check("refuses an app off the list
 r = act(action="open_app", package="com.android.settings"); check("never opens settings", "app_locked" in r.get("error", ""), r)
 r = call("/allow", {"package": "com.android.settings", "allowed": True}); check("settings cannot be allowed", r.get("is_error"), r)
 call("/allow", {"package": contacts, "allowed": True})
-r = act(action="open_app", package=contacts); check("opens an allowed app", r.get("app") == contacts or "app_not_allowed" in r.get("error", ""), str(r)[:300])
+r = act(action="open_app", package=contacts); if "permission_request" in r.get("error", ""):
+    print("PASS leaves a permission question to the owner")
+    adb("shell", "pm", "grant", contacts, "android.permission.POST_NOTIFICATIONS"); act(action="key", key="home")
+    r = act(action="open_app", package=contacts)
+check("opens an allowed app", r.get("app") == contacts, str({k: v for k, v in r.items() if k != "image_b64"})[:600])
 adb("shell", "am", "start", "-a", "android.intent.action.INSERT", "-t", "vnd.android.cursor.dir/contact", "-p", contacts); time.sleep(5)
 r = act(action="screenshot")
 field = next((e for e in r.get("elements", []) if e["type"] == "EditText" or "First name" in e["text"]), None)

@@ -356,6 +356,8 @@ class Phone:
         if locked:
             raise PhoneError("phone_locked: the phone is locked. Call phone_takeover so the owner unlocks it.")
         v = self.verdict(package)
+        if "permissioncontroller" in package:
+            raise PhoneError("permission_request: Android is asking for a permission, which only the owner can answer. Call phone_takeover and say so.")
         if v == "locked":
             raise PhoneError(f"app_locked: {package} is closed to you for good (money, passwords or phone security). Press home; do not try again.")
         if v == "ask":

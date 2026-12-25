@@ -402,6 +402,7 @@ export function createWebApp(deps: WebDeps) {
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason });
+      phoneSeen = undefined;
     },
     onTakeover(reason: string, key: string): void {
       setTakeover({ key, reason });
