@@ -26,6 +26,7 @@ namespace InstinctDesktop
         [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
         [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, EnumProc p, IntPtr l);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
@@ -79,6 +80,18 @@ namespace InstinctDesktop
             Send(Key(0x12, false), Key(0x12, true));
             SetForegroundWindow(h);
         }
+        /// <summary>Bring a window to the front even if another program keeps the front for itself.</summary>
+        public static bool TakeFront(IntPtr h)
+        {
+            for (var i = 0; i < 6; i++)
+            {
+                if (GetForegroundWindow() == h) return true;
+                if (i == 3) { ShowWindow(h, 6); System.Threading.Thread.Sleep(150); }
+                Focus(h); System.Threading.Thread.Sleep(120);
+            }
+            return GetForegroundWindow() == h;
+        }
+        public static bool Exists(IntPtr h) => IsWindow(h) && IsWindowVisible(h);
 
         static INPUT Mouse(uint flags, int data = 0) => new INPUT { type = 0, u = new UNION { mi = new MOUSEINPUT { flags = flags, data = unchecked((uint)data) } } };
         static INPUT Key(ushort vk, bool up) => new INPUT { type = 1, u = new UNION { ki = new KEYBDINPUT { vk = vk, flags = (up ? 2u : 0) | (Extended(vk) ? 1u : 0) } } };
@@ -122,13 +135,41 @@ namespace InstinctDesktop
 
         // The owner's own hand on the mouse or keyboard, told apart from input this program sends.
         static int lastOwner = Environment.TickCount - 60_000;
+        // While the agent is in the middle of a step the owner's mouse and keyboard are held back, so the
+        // two do not mix. A step lasts a moment; the limit frees them even if one hangs.
+        static int exclusiveUntil; static volatile bool exclusive;
+        public static event Action StopPressed;
+        static bool ctrl, alt;
+        public static IDisposable Exclusive() { exclusiveUntil = Environment.TickCount + 12_000; exclusive = true; return new Free(); }
+        class Free : IDisposable { public void Dispose() => exclusive = false; }
+        static bool HoldBack => exclusive && unchecked(exclusiveUntil - Environment.TickCount) > 0;
         static HookProc mouse, keyboard;
         public static int OwnerIdleMs => unchecked(Environment.TickCount - lastOwner);
         public static void WatchOwner()
         {
             // Both structures keep their flags at a fixed place; bit 0 (mouse) and bit 4 (keyboard) mean "sent by a program".
-            mouse = (c, w, l) => { if (c >= 0 && (Marshal.ReadInt32(l, 12) & 1) == 0) lastOwner = Environment.TickCount; return CallNextHookEx(IntPtr.Zero, c, w, l); };
-            keyboard = (c, w, l) => { if (c >= 0 && (Marshal.ReadInt32(l, 8) & 0x10) == 0) lastOwner = Environment.TickCount; return CallNextHookEx(IntPtr.Zero, c, w, l); };
+            mouse = (c, w, l) =>
+            {
+                if (c >= 0 && (Marshal.ReadInt32(l, 12) & 1) == 0) { lastOwner = Environment.TickCount; if (HoldBack) return (IntPtr)1; }
+                return CallNextHookEx(IntPtr.Zero, c, w, l);
+            };
+            keyboard = (c, w, l) =>
+            {
+                if (c >= 0 && (Marshal.ReadInt32(l, 8) & 0x10) == 0)
+                {
+                    lastOwner = Environment.TickCount;
+                    int vk = Marshal.ReadInt32(l, 0), msg = (int)w; var down = msg == 0x100 || msg == 0x104;
+                    if (vk is 0x11 or 0xA2 or 0xA3) ctrl = down; if (vk is 0x12 or 0xA4 or 0xA5) alt = down;
+                    if (HoldBack)
+                    {
+                        // Stopping always works, also in the middle of a step.
+                        if (vk == 'Q' && down && ctrl && alt) { exclusive = false; StopPressed?.Invoke(); return (IntPtr)1; }
+                        // A key that was already down must be allowed up, or it would stay pressed.
+                        if (down) return (IntPtr)1;
+                    }
+                }
+                return CallNextHookEx(IntPtr.Zero, c, w, l);
+            };
             var m = GetModuleHandle(null);
             SetWindowsHookEx(14, mouse, m, 0); SetWindowsHookEx(13, keyboard, m, 0);
         }

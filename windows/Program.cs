@@ -51,7 +51,7 @@ namespace InstinctDesktop
         readonly TextBox server = new TextBox { Width = 330, RightToLeft = RightToLeft.No }, code = new TextBox { Width = 330, RightToLeft = RightToLeft.No, CharacterCasing = CharacterCasing.Upper, Font = new Font("Consolas", 14F) };
         readonly Label error = new Label { AutoSize = true, MaximumSize = new Size(340, 0), ForeColor = Color.FromArgb(164, 38, 44) };
         readonly Button connect = new Button { Text = "وصّل", AutoSize = true, Padding = new Padding(14, 4, 14, 4) }, pause = new Button { AutoSize = true, Padding = new Padding(8, 4, 8, 4) }, unlink = new Button { Text = "افصل الجهاز ده", AutoSize = true, Padding = new Padding(8, 4, 8, 4) };
-        readonly CheckBox auto = new CheckBox { Text = "شغّله مع فتح ويندوز", AutoSize = true }, commands = new CheckBox { Text = "اسمح بأوامر PowerShell (كل أمر بموافقتك من الموقع)", AutoSize = true };
+        readonly CheckBox auto = new CheckBox { Text = "شغّله مع فتح ويندوز", AutoSize = true }, priority = new CheckBox { Text = "الوكيل له الأولوية: ياخد الشاشة وهو شغال", AutoSize = true }, commands = new CheckBox { Text = "اسمح بأوامر PowerShell (كل أمر بموافقتك من الموقع)", AutoSize = true };
         readonly FlowLayoutPanel pairing, linked; readonly System.Windows.Forms.Timer quiet = new System.Windows.Forms.Timer { Interval = 6000 };
         readonly bool startHidden; bool exiting; string step;
 
@@ -63,9 +63,9 @@ namespace InstinctDesktop
             Label L(string s) => new Label { Text = s, AutoSize = true, MaximumSize = new Size(340, 0), Margin = new Padding(3, 10, 3, 2) };
             FlowLayoutPanel Col(params Control[] c) { var p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false }; p.Controls.AddRange(c); return p; }
             pairing = Col(L("افتح صفحة «الكمبيوتر» في الموقع، وهات الكود."), L("عنوان الموقع"), server, L("الكود"), code, error, connect);
-            linked = Col(L("الوكيل بيشوف البرامج اللي سمحت بيها بس. أي حركة منك على الماوس أو الكيبورد بتوقفه لحظتها."), L("إيقاف سريع من أي مكان: Ctrl + Alt + Q"), pause, auto, commands, unlink);
+            linked = Col(L("الوكيل بيشوف البرامج اللي سمحت بيها بس."), L("إيقاف سريع من أي مكان: Ctrl + Alt + Q"), pause, priority, auto, commands, unlink);
             var all = Col(status, pairing, linked); all.Padding = new Padding(22); Controls.Add(all);
-            server.Text = settings.Server; auto.Checked = settings.AutoStart; commands.Checked = settings.Commands;
+            server.Text = settings.Server; auto.Checked = settings.AutoStart; commands.Checked = settings.Commands; priority.Checked = settings.Priority;
 
             var menu = new ContextMenuStrip { RightToLeft = RightToLeft.Yes };
             menu.Items.Add("افتح", null, (_, _) => Reveal()); menu.Items.Add("وقّف / شغّل الوكيل", null, (_, _) => SetPaused(!pc.Paused)); menu.Items.Add("اقفل البرنامج", null, (_, _) => { exiting = true; Close(); });
@@ -76,10 +76,12 @@ namespace InstinctDesktop
             pause.Click += (_, _) => SetPaused(!pc.Paused); banner.Stop.Click += (_, _) => SetPaused(true);
             banner.Done.Click += (_, _) => link.Tell("release");
             auto.CheckedChanged += (_, _) => settings.AutoStart = auto.Checked;
+            priority.CheckedChanged += (_, _) => { settings.Priority = priority.Checked; settings.Save(); };
+            Native.StopPressed += () => On(() => SetPaused(true));
             commands.CheckedChanged += (_, _) => { settings.Commands = commands.Checked; settings.Save(); };
             unlink.Click += (_, _) => { if (MessageBox.Show(this, "تفصل الجهاز عن الموقع؟", Text, MessageBoxButtons.YesNo) == DialogResult.Yes) { settings.SetToken(null); link.Restart(); } };
             link.State += s => On(() => Show(s)); link.Takeover += r => On(() => { step = string.IsNullOrEmpty(r) ? null : r; if (step != null) banner.Tell("محتاجك: " + step, true); else banner.Hide(); });
-            link.Working += () => On(() => { if (step == null) banner.Tell("الوكيل شغال على الجهاز. حرّك الماوس عشان تمسكه.", false); quiet.Stop(); quiet.Start(); });
+            link.Working += () => On(() => { if (step == null) banner.Tell(settings.Priority ? "الوكيل شغال على الجهاز. للإيقاف: Ctrl + Alt + Q" : "الوكيل شغال على الجهاز. حرّك الماوس عشان تمسكه.", false); quiet.Stop(); quiet.Start(); });
             quiet.Tick += (_, _) => { quiet.Stop(); if (step == null) banner.Hide(); };
             SystemEvents.SessionSwitch += (_, e) => { if (e.Reason == SessionSwitchReason.SessionLock) pc.SessionLocked = true; if (e.Reason == SessionSwitchReason.SessionUnlock) pc.SessionLocked = false; };
 

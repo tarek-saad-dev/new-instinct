@@ -184,7 +184,14 @@ export class TaskRunner {
     return task;
   }
   /** The owner answered an approval this task was waiting on. */
-  async settled(id: string, approval: Approval, approved: boolean): Promise<void> {
+  settled(id: string, approval: Approval, approved: boolean): Promise<void> {
+    const work = (this.settling.get(id) ?? Promise.resolve()).then(() => this.settleOne(id, approval, approved)).catch((err: Error) => this.deps.log(`task ${id}: ${err.message}`));
+    this.settling.set(id, work);
+    return work;
+  }
+  /** Two answers for one task are taken in turn. */
+  private readonly settling = new Map<string, Promise<void>>();
+  private async settleOne(id: string, approval: Approval, approved: boolean): Promise<void> {
     const task = this.get(id);
     if (!task || task.status === "cancelled") return;
     task.status = "running";

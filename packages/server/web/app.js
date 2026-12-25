@@ -241,7 +241,7 @@ function pcView(root) {
     if (!p.paired) return box.replaceChildren(...install);
     box.replaceChildren(
       h("div", { class: "panel" }, h("div", { class: "row" }, h("strong", {}, h("bdi", {}, p.name)), h("span", { class: `tag ${p.online && !p.paused ? "connected" : "waiting"}` }, !p.online ? "مش متصل" : p.paused ? "متوقف" : p.holder ? "الوكيل شغال عليه" : "متوصل"), h("span", { class: "space" }), unpair),
-        h("p", { class: "hint" }, !p.online ? "افتح Instinct Desktop على الجهاز." : p.paused ? "شغّله من البرنامج أو Ctrl + Alt + Q." : "قول للوكيل في الشات أو المهام: «على جهازي…». حرّك الماوس في أي لحظة عشان تمسكه.")),
+        h("p", { class: "hint" }, !p.online ? "افتح Instinct Desktop على الجهاز." : p.paused ? "شغّله من البرنامج أو Ctrl + Alt + Q." : "قول للوكيل في الشات أو المهام: «على جهازي…». للإيقاف في أي لحظة: Ctrl + Alt + Q.")),
       ...(p.online ? [h("details", { class: "panel", ontoggle: (e) => { if (e.target.open) loadPrograms(); } }, h("summary", {}, "البرامج المسموحة للوكيل"), h("p", { class: "hint" }, "الوكيل مايشوفش غير نافذة البرنامج المسموح. برامج الباسوردات والأوامر والإعدادات مقفولة دايمًا."), h("div", { id: "programs" }, "بيحمّل…"))] : []),
       h("figure", { id: "pcfig", hidden: true }, h("img", { id: "pcpic", alt: "آخر نافذة شافها الوكيل" }), h("figcaption", { class: "hint" }, "آخر حاجة شافها الوكيل على جهازك")),
       ...(p.online ? [] : [h("details", { class: "panel" }, h("summary", {}, "توصيل جهاز تاني أو من جديد"), ...install)]));

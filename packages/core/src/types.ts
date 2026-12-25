@@ -304,6 +304,13 @@ export interface ToolMeta {
    * (status checks, listings), which would otherwise log empty spend entries.
    */
   recordsOwnSpend?: boolean;
+  /**
+   * The part of the args an approval covers. Leave out wording the model may phrase differently
+   * when it repeats the approved call. Default: all of them.
+   */
+  approvalKey?: (args: unknown) => unknown;
+  /** True when the owner already granted exactly this, so asking again would be noise. */
+  alreadyGranted?: (args: unknown) => boolean;
   /** Short human description for the audit log. */
   describe?: (args: unknown) => string;
 }

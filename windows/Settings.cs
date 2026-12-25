@@ -15,6 +15,8 @@ namespace InstinctDesktop
         public string Key { get; set; }
         public List<string> AllowedList { get; set; } = new List<string>();
         public bool Commands { get; set; }
+        /// <summary>The agent takes the screen when it acts, instead of waiting for the owner to stop.</summary>
+        public bool Priority { get; set; } = true;
 
         [ScriptIgnore] public HashSet<string> Allowed = new HashSet<string>();
         [ScriptIgnore] public string Host => Uri.TryCreate(Server, UriKind.Absolute, out var u) ? u.Host.ToLowerInvariant() : "";

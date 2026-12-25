@@ -54,6 +54,9 @@ try {
   check("the key is stored encrypted", /"Key":"AQAA/.test(saved), saved.length);
 
   await sleep(1500); portrait("linked");
+  spawn("cmd.exe", ["/c", "start", "mspaint.exe"]); await sleep(5000);
+  { const p = await act({ action: "screenshot" }); check("cannot see a program off the list", has(p, "app_not_allowed") && !p.image_b64, p); }
+  try { execSync("taskkill /F /IM mspaint.exe"); } catch { /* closed */ } await sleep(800);
   const { apps = [] } = await hub.call("apps");
   const access = Object.fromEntries(apps.map((a) => [a.app, a.access]));
   console.log("programs:", JSON.stringify(access));
@@ -72,9 +75,11 @@ try {
   for (const k of ["win+r", "alt+tab", "ctrl+esc"]) check(`refuses ${k}`, has(await act({ action: "key", keys: k }), "not available"));
 
   spawn("cmd.exe", ["/c", "start", "mspaint.exe"]); await sleep(5000);
-  r = await act({ action: "screenshot" }); check("cannot see a program off the list", has(r, "app_not_allowed") && !r.image_b64, r); try { execSync("taskkill /F /IM mspaint.exe"); } catch { /* closed */ } await sleep(800);
+  r = await act({ action: "key", keys: "ctrl+end" }); check("takes its window back from another program", r.program === "notepad" && !!r.image_b64, r);
+  spawn("cmd.exe", ["/c", "start", "mspaint.exe"]);
+  r = await act({ action: "type", text: " وسط الزحمة".repeat(40) }); check("keeps typing in its own window when another opens", r.program === "notepad" && seen(r).includes("Hello 123"), r); try { execSync("taskkill /F /IM mspaint.exe"); } catch { /* closed */ } await sleep(800);
   spawn("cmd.exe", ["/c", "start", "powershell.exe", "-NoExit"]); await sleep(5000);
-  r = await act({ action: "type", text: "calc" }); check("cannot touch a console window", has(r, "app_locked") || has(r, "app_not_allowed"), r);
+  r = await act({ action: "type", text: "calc" }); check("types in its own window, not in a console that opened", r.program === "notepad", r);
   try { execSync('powershell -c "Get-Process powershell | Where-Object {$_.MainWindowTitle} | Stop-Process -Force"'); } catch { /* it ends itself too */ }
 
   const chrome = apps.find((a) => /^(Google Chrome|Microsoft Edge)$/.test(a.app))?.app;
