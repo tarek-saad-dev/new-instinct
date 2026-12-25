@@ -20,6 +20,7 @@ for _ in range(40):
     try:
         call("/health"); break
     except OSError: time.sleep(1)
+adb("shell", "settings", "put", "global", "hide_error_dialogs", "1")  # the runner is slow enough for "not responding" boxes
 adb("shell", "input", "keyevent", "82"); adb("shell", "input", "keyevent", "3")
 r = call("/connect", {"host": "127.0.0.1", "port": 5555}); check("connects", "error" not in r, r)
 s = call("/status"); check("reports the phone", s["connected"] and s["android"] == "14", s)
@@ -38,7 +39,12 @@ if "permission_request" in r.get("error", ""):
     r = act(action="open_app", package=contacts)
 check("opens an allowed app", r.get("app") == contacts, str({k: v for k, v in r.items() if k != "image_b64"})[:600])
 adb("shell", "am", "start", "-a", "android.intent.action.INSERT", "-t", "vnd.android.cursor.dir/contact", "-p", contacts); time.sleep(5)
-r = act(action="screenshot")
+for _ in range(6):
+    r = act(action="screenshot")
+    skip = next((e for e in r.get("elements", []) if e["text"] in ("Skip", "Wait", "Cancel")), None)
+    if any(e["type"] == "EditText" for e in r.get("elements", [])): break
+    if skip: act(action="tap", at=skip["at"])
+    adb("shell", "am", "start", "-a", "android.intent.action.INSERT", "-t", "vnd.android.cursor.dir/contact", "-p", contacts); time.sleep(6)
 field = next((e for e in r.get("elements", []) if e["type"] == "EditText" or "First name" in e["text"]), None)
 check("reads the elements on screen", field is not None, str({k: v for k, v in r.items() if k != "image_b64"})[:1500])
 act(action="tap", at=field["at"])
