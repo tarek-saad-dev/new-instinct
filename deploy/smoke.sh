@@ -40,3 +40,7 @@ dc exec -T agent node -e 'const b=require("fs").readFileSync("/app/windows/Insti
 echo "PASS Windows program ready to download"
 dc logs desktop 2>&1 | grep -m1 'chromium sandbox' | sed 's/^[^[]*/INFO /'
 dc exec -T desktop pgrep -f user-data-dir >/dev/null && echo "PASS chromium running"
+# The owner's ChatGPT service is a separate system: report it, never fail a deploy over it.
+dc exec -T agent node -e '
+fetch(process.env.INSTINCT_CHATGPT_URL||"https://ai-providers.drvotech.com/api/v1/chatgpt/chat",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({message:"Reply with the single word: ready"}),signal:AbortSignal.timeout(100000)})
+.then(async r=>{const b=await r.json();console.log(b.ok&&b.reply?"INFO ChatGPT answers through its service":"INFO ChatGPT service refused: "+r.status+" "+String(b.error).slice(0,120))}).catch(e=>console.log("INFO ChatGPT service not reachable: "+(e.cause?.code||e.name)))' || true

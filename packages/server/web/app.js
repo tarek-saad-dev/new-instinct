@@ -116,19 +116,37 @@ function paint() {
   ({ chat: chatView, tasks: tasksView, browser: browserView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
 }
 
+/** Photos from a phone are far larger than ChatGPT needs; send them at a size that still reads well. */
+async function smaller(file) {
+  const b = await createImageBitmap(file), k = Math.min(1, 1800 / Math.max(b.width, b.height)), c = document.createElement("canvas");
+  c.width = Math.round(b.width * k); c.height = Math.round(b.height * k);
+  const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(b, 0, 0, c.width, c.height); b.close();
+  // The site takes a request of up to 1 MB.
+  for (const q of [0.9, 0.75, 0.6, 0.4]) { const u = c.toDataURL("image/jpeg", q); if (u.length < 900_000) return u; }
+  throw new Error("الصورة كبيرة قوي");
+}
 function chatView(root) {
   if (!root.dataset.view || root.dataset.view !== "chat" || !root.firstChild) {
     root.dataset.view = "chat"; root.className = "view chat";
     const box = h("textarea", { rows: 1, id: "box", "aria-label": "رسالتك", placeholder: "اكتب طلبك…", value: drafts.chat, oninput: (e) => { drafts.chat = e.target.value; e.target.style.height = "auto"; e.target.style.height = `${e.target.scrollHeight + 2}px`; } });
     const send = async (e) => {
       e?.preventDefault();
-      const text = box.value.trim();
-      if (!text) return;
-      box.value = drafts.chat = ""; box.style.height = "auto";
-      try { await api("chat", { text }); await refresh(); } catch (x) { box.value = drafts.chat = text; toast(`ماتبعتش: ${x.message}`); }
+      const text = box.value.trim(), gpt = to.value === "chatgpt", file = gpt && pick.files[0];
+      if (!text && !file) return;
+      try {
+        const image = file ? await smaller(file) : undefined;
+        box.value = drafts.chat = ""; box.style.height = "auto"; pick.value = ""; shown();
+        await api(gpt ? "chat/chatgpt" : "chat", { text, ...(image ? { image } : {}) }); await refresh();
+      } catch (x) { box.value = drafts.chat = text; toast(`ماتبعتش: ${x.message}`); }
     };
+    const pick = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", id: "pick", hidden: true, onchange: () => shown() });
+    const clip = h("button", { type: "button", onclick: () => pick.click() }, "صورة");
+    const to = h("select", { id: "to", "aria-label": "مين يرد", onchange: () => { drafts.to = to.value; shown(); } }, h("option", { value: "agent" }, "Instinct (بينفذ)"), h("option", { value: "chatgpt" }, "ChatGPT (بيرد بس)"));
+    to.value = drafts.to || "agent";
+    const shown = () => { const gpt = to.value === "chatgpt"; clip.hidden = !gpt; clip.textContent = pick.files[0] ? `✓ ${pick.files[0].name.slice(0, 16)}` : "صورة"; box.placeholder = gpt ? "اسأل ChatGPT…" : "اكتب طلبك…"; };
+    shown();
     box.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer:fine)").matches) send(e); });
-    root.replaceChildren(h("div", { class: "log", id: "log" }, h("div", { class: "inner", id: "lines" })), h("div", { class: "composer" }, h("form", { onsubmit: send }, box, h("button", { class: "main" }, "ابعت"))));
+    root.replaceChildren(h("div", { class: "log", id: "log" }, h("div", { class: "inner", id: "lines" })), h("div", { class: "composer" }, h("form", { onsubmit: send }, h("div", { class: "row tools" }, to, clip, pick), box, h("button", { class: "main" }, "ابعت"))));
     box.focus({ preventScroll: true });
   }
   when_changed("lines", [S.chat.lines.at(-1)?.id, S.chat.lines.length, S.chat.busy, S.chat.waiting], () => {
@@ -138,7 +156,7 @@ function chatView(root) {
     const lines = S.chat.lines.map((l) => {
       const n = l.from === "notice" && /^(done|failed|waiting)\|([0-9a-f]+)\|([\s\S]*)$/.exec(l.text);
       if (n) return h("div", { class: "msg notice" }, { done: "خلصت مهمة ", failed: "فشلت مهمة ", waiting: "مهمة مستنياك " }[n[1]], h("a", { href: "#", onclick: (e) => { e.preventDefault(); go("tasks", n[2]); } }, n[3]));
-      return h("div", { class: `msg ${l.from}` }, rich(l.text));
+      return h("div", { class: `msg ${l.from}` }, l.with && h("div", { class: "hint", style: "margin:0 0 4px" }, l.from === "owner" ? "إلى ChatGPT" : "ChatGPT"), rich(l.text));
     });
     document.getElementById("lines").replaceChildren(
       ...(lines.length ? [h("div", { class: "row" }, h("span", { class: "space" }), h("button", { class: "quiet", onclick: () => confirm("تبدأ محادثة جديدة؟ الميموري والمهام هيفضلوا زي ما هما.") && act(() => api("chat/reset", {}))() }, "محادثة جديدة"))] : [h("p", { class: "empty" }, "اكتب له أي حاجة. الشغل الطويل بينزل في لوحة المهام لوحده وإنت تكمل كلامك.")]),

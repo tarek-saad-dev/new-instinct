@@ -126,6 +126,33 @@ describe("chat and tasks", () => {
     expect(lines.map((l: any) => l.text)).toEqual(["ازيك", "أهلا يا طارق"]);
   });
 
+  it("asks ChatGPT from the chat and from the agent", async () => {
+    const got: any[] = [];
+    const gpt = http.createServer((req, res) => { let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => { const b = JSON.parse(raw); got.push(b); const bad = b.message === "fail"; res.writeHead(bad ? 502 : 200, { "content-type": "application/json" }).end(JSON.stringify(bad ? { ok: false, error: "logged out" } : { ok: true, reply: `رد ${got.length}` })); }); });
+    await new Promise<void>((r) => gpt.listen(0, "127.0.0.1", r));
+    cleanups.push(() => new Promise((r) => gpt.close(r)));
+    const h = await start({ env: { INSTINCT_CHATGPT_URL: `http://127.0.0.1:${(gpt.address() as { port: number }).port}/` } });
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    const quiet = () => until(async () => { const c = (await h.call("state")).body.chat; return !c.busy && c.lines; });
+    const image = "data:image/png;base64,iVBORw0KGgo=";
+    await h.call("chat/chatgpt", { text: "اشرح الصورة", image });
+    expect((await quiet()).at(-1)).toMatchObject({ from: "agent", with: "chatgpt", text: "رد 1" });
+    expect(got[0]).toMatchObject({ message: "اشرح الصورة", imageBase64: image });
+    expect(h.faux.state.callCount).toBe(0);
+    await h.call("chat/chatgpt", { text: "وضح أكتر" });
+    await quiet();
+    expect(got[1].message).toContain("رد 1");
+    let seen = "";
+    h.faux.setResponses([(ctx: any) => { seen = JSON.stringify(ctx.messages.at(-1)); return fauxAssistantMessage([fauxToolCall("ask_chatgpt", { message: "رأيك؟" })], { stopReason: "toolUse" }); }, (ctx: any) => fauxAssistantMessage(JSON.stringify(ctx.messages.at(-1)).includes("رد 3") ? "وصل" : "لا")]);
+    await h.call("chat", { text: "اسأله" });
+    expect((await quiet()).at(-1).text).toBe("وصل");
+    expect(seen).toContain("رد 2");
+    await h.call("chat/chatgpt", { text: "x", image: "http://evil/" });
+    expect((await quiet()).at(-1)).toMatchObject({ from: "notice" });
+    expect(got).toHaveLength(3);
+    expect((await h.call("chat/chatgpt", {})).status).toBe(400);
+  });
+
   it("runs tasks one at a time and runs the shell in the desktop container", async () => {
     const h = await start();
     await h.call("setup", { code: CODE, password: PASSWORD });
