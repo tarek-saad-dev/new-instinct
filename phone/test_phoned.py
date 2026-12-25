@@ -27,6 +27,7 @@ class T(unittest.TestCase):
         """A phone whose foreground follows `screens`; returns it and the commands it was sent."""
         p = m.Phone.__new__(m.Phone)
         p.cfg = unittest.mock.Mock(data={})
+        p.active = 0
         p.lock, p.connected, p.mode, p.after, p.work, sent = m.threading.RLock(), True, "agent", after, work, []
         p.launcher = lambda: "com.home.launcher"
         p.verdict = lambda x: "locked" if m.LOCKED.search(x or "") else "allowed" if x in allowed else "ask"
@@ -44,6 +45,16 @@ class T(unittest.TestCase):
             with unittest.mock.patch.object(m.time, "sleep"):
                 p.unlock()
             self.assertEqual(("wm", "dismiss-keyguard") in sent, wakes)
+
+    def test_puts_the_screen_timeout_back(self):
+        p, sent = self.regaining(["x.y"], None, None, set())
+        p.viewers, p.cfg.save = 1, lambda **k: p.cfg.data.update(k)
+        p.sh = lambda *a, **k: sent.append(a[3:]) or "30000"
+        p.tend_timeout(); p.tend_timeout()
+        p.viewers = 0
+        p.tend_timeout(); p.tend_timeout()
+        self.assertEqual(sent, [("screen_off_timeout",), ("screen_off_timeout", 1_800_000), ("screen_off_timeout", "30000")])
+        self.assertIsNone(p.cfg.data["timeout_was"])
 
     def test_takes_the_phone_back(self):
         with unittest.mock.patch.object(m.time, "sleep"):

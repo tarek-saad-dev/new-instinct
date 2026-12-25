@@ -281,6 +281,9 @@ class Phone:
         self.size = None
         self.labels = {}
         self.locked_seen = (0, False)
+        self.viewers = 0     # pages of the owner showing the live screen
+        self.active = 0      # when the agent last did something
+        self.unlock_after = 0
         self.after = None  # the app in front when the agent's last step ended
         self.work = None   # the allowed app the agent is working in
         threading.Thread(target=self.watch, daemon=True).start()
@@ -364,6 +367,10 @@ class Phone:
 
     def disconnect(self):
         with self.lock:
+            try:
+                self.tend_timeout(False)
+            except PhoneError:
+                pass
             self.drop()
         self.cfg.save(auto=False)
 
@@ -385,6 +392,8 @@ class Phone:
                 if self.connected:
                     if not self.alive():
                         self.connected = False
+                    else:
+                        self.tend_timeout()
                 elif self.cfg.data.get("auto") and self.cfg.data.get("port"):
                     self.connect(self.cfg.data["host"], self.cfg.data["port"], save=False)
             except Exception:
@@ -698,6 +707,48 @@ class Phone:
             self.sh("input", "keyevent", KEYS["wake"])
             time.sleep(1.5)
 
+    def tend_timeout(self, want=None):
+        """Keep the screen from timing out while it is in use from here, and put the owner's setting back after."""
+        keep = self.cfg.data.get("keep_open")
+        if want is None:
+            want = keep or self.viewers > 0 or self.mode == "human" or time.time() - self.active < 600
+        was = self.cfg.data.get("timeout_was")
+        # Half an hour limits the harm if this service goes away meanwhile; only the owner's switch asks for more.
+        goal = (86_400_000 if keep else 1_800_000) if want else None
+        if goal == self.cfg.data.get("timeout_set"):
+            return
+        if goal is None:
+            self.sh("settings", "put", "system", "screen_off_timeout", was)
+            self.cfg.save(timeout_was=None, timeout_set=None)
+            return
+        if not was:
+            was = self.sh("settings", "get", "system", "screen_off_timeout")
+            if not was.isdigit():
+                return
+        self.cfg.save(timeout_was=was, timeout_set=goal)  # first, so it is put back even after a crash
+        self.sh("settings", "put", "system", "screen_off_timeout", max(goal, int(was)))
+
+    def attend(self):
+        """The owner is looking at the screen: keep it lit and open."""
+        if not self.connected or time.time() < self.unlock_after or not self.lock.acquire(blocking=False):
+            return
+        try:
+            self.tend_timeout()
+            self.unlock()
+            if self.cfg.data.get("unlock") and self.foreground()[1]:
+                self.unlock_after = time.time() + 60  # could not open it; do not keep trying
+            self.locked_seen = (0, False)
+        except PhoneError:
+            self.unlock_after = time.time() + 15
+        finally:
+            self.lock.release()
+
+    def keep_open(self, on):
+        self.cfg.save(keep_open=on)
+        if self.connected:
+            with self.lock:
+                self.tend_timeout()
+
     def is_locked(self):
         """For the owner's page; asked of the phone at most every five seconds."""
         if self.connected and time.time() - self.locked_seen[0] > 5:
@@ -716,6 +767,7 @@ class Phone:
         with self.lock:
             if owner:
                 return self.step(name, a, True)
+            self.active = time.time()
             try:
                 self.unlock()
                 other = None if name == "open_app" or (name == "key" and a.get("key") in ("home", "wake")) else self.regain()
@@ -788,7 +840,7 @@ class Phone:
     def status(self):
         c = self.cfg.data
         return {"tailscale": ts_status(), "connected": self.connected, "mode": self.mode, "reason": self.reason, "host": c.get("host"), "port": c.get("port"),
-                "locked": self.is_locked(), "unlock": (c.get("unlock") or {}).get("kind"), "allowed": c["allowed"], **{k: self.info.get(k) for k in ("model", "android")}}
+                "locked": self.is_locked(), "unlock": (c.get("unlock") or {}).get("kind"), "keep_open": bool(c.get("keep_open")), "allowed": c["allowed"], **{k: self.info.get(k) for k in ("model", "android")}}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -864,6 +916,14 @@ class Handler(BaseHTTPRequestHandler):
             if box["cast"]:
                 box["cast"].close()
         threading.Thread(target=listen, daemon=True).start()
+
+        def attend():
+            while box["open"]:
+                phone.attend()
+                time.sleep(4)
+        phone.viewers += 1
+        phone.unlock_after = 0
+        threading.Thread(target=attend, daemon=True).start()
         rate, size = 3_000_000, 1280
         try:
             while box["open"]:
@@ -888,6 +948,9 @@ class Handler(BaseHTTPRequestHandler):
                     c.close()
         except (OSError, PhoneError, EOFError):
             pass
+        finally:
+            box["open"] = False
+            phone.viewers -= 1
 
     def do_POST(self):
         length = int(self.headers.get("content-length") or 0)
@@ -911,6 +974,7 @@ class Handler(BaseHTTPRequestHandler):
             "/owner/action": lambda: phone.act(b, owner=True),
             "/allow": lambda: phone.allow(b.get("package"), b.get("allowed") is True),
             "/unlock": lambda: phone.unlock_with(b.get("kind"), b.get("value"), b.get("remember") is True),
+            "/keep-open": lambda: phone.keep_open(b.get("on") is True),
             "/unlock/forget": lambda: phone.cfg.save(unlock=None),
             "/takeover": lambda: self.mode("human", str(b.get("reason") or "")[:300]),
             "/release": lambda: self.mode("agent", ""),

@@ -20,6 +20,7 @@ for _ in range(40):
     try:
         call("/health"); break
     except OSError: time.sleep(1)
+adb("shell", "settings", "put", "system", "screen_off_timeout", "600000")
 adb("shell", "settings", "put", "global", "hide_error_dialogs", "1")  # the runner is slow enough for "not responding" boxes
 adb("shell", "input", "keyevent", "82"); adb("shell", "input", "keyevent", "3")
 r = call("/connect", {"host": "127.0.0.1", "port": 5555}); check("connects", "error" not in r, r)
@@ -98,6 +99,10 @@ r = call("/unlock", {"kind": "pattern", "value": "14789", "remember": True}); ch
 check("the saved pattern is not told to anyone", call("/status")["unlock"] == "pattern" and "14789" not in json.dumps(call("/status")))
 adb("shell", "input", "keyevent", "223"); time.sleep(6); check("it locks again", locked())
 r = act(action="screenshot"); check("the agent opens it by itself with the saved pattern", "image_b64" in r and not locked(), str({k: v for k, v in r.items() if k != "image_b64"})[:400])
+timeout = lambda: adb("shell", "settings", "get", "system", "screen_off_timeout").strip()
+call("/keep-open", {"on": False}); adb("shell", "input", "keyevent", "223"); time.sleep(6); check("locked before the page opens", locked())
+live(25); check("opening the page opens the phone", not locked()); check("the screen stays on while in use", int(timeout()) >= 1_800_000, timeout())
+call("/keep-open", {"on": True}); check("can be told never to lock", int(timeout()) == 86_400_000, timeout()); call("/keep-open", {"on": False})
 adb("shell", "locksettings", "clear", "--old", "14789"); adb("shell", "locksettings", "set-pattern", "3215"); adb("shell", "input", "keyevent", "223"); time.sleep(6)
 r = act(action="screenshot"); check("a saved pattern that is wrong is tried once and forgotten", "phone_locked" in r.get("error", "") and call("/status")["unlock"] is None, str(r)[:300])
 call("/unlock", {"kind": "pattern", "value": "3215"}); adb("shell", "locksettings", "clear", "--old", "3215")
@@ -110,4 +115,5 @@ home = [e["text"] for e in act(action="screenshot")["elements"]]
 call("/takeover", {"reason": ""}); head, parts = live(9, swipe); call("/release", {})
 check("a finger on the live screen moves it", len(parts) > quiet + 8, (quiet, len(parts)))
 check("fingers do nothing unless the owner holds the phone", before == home and len(home) > 3, (before, home))
+call("/disconnect", {}); check("the owner's own screen timeout is put back", timeout() == "600000", timeout())
 sh("docker", "rm", "-f", "phone-ci")
