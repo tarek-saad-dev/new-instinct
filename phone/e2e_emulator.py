@@ -1,5 +1,5 @@
 """CI only: runs the phone image against an Android emulator and checks the real behaviour."""
-import base64, json, subprocess, time, urllib.request
+import base64, json, re, subprocess, time, urllib.request
 
 T = "ci-token"
 def sh(*a, **k): return subprocess.run(a, check=True, capture_output=True, text=True, **k).stdout
@@ -52,15 +52,22 @@ r = act(action="type", text="طارق سعد ٢٠٢٦!"); seen = json.dumps(r.ge
 check("types Arabic", "طارق سعد" in seen, str({k: v for k, v in r.items() if k != "image_b64"})[:1500])
 r = act(action="key", key="tab"); r = act(action="type", text="Ali 123"); check("types English", "Ali 123" in json.dumps(r.get("elements")), str(r.get("elements"))[:800])
 adb("shell", "am", "start", "-a", "android.settings.SETTINGS"); time.sleep(3)
-r = act(action="screenshot"); check("cannot see a locked app that opens by itself", "app_locked" in r.get("error", "") and "image_b64" not in r, str(r)[:300])
+r = act(action="screenshot"); check("takes the phone back from a locked app, unseen", r.get("app") == contacts and "com.android.settings" in r.get("note", ""), str({k: v for k, v in r.items() if k != "image_b64"})[:500])
 r = act(action="key", key="home"); check("can always go home", "image_b64" in r, str(r)[:300])
 adb("shell", "cmd", "statusbar", "expand-notifications"); time.sleep(2)
-r = act(action="screenshot"); check("cannot read notifications", "app_not_allowed" in r.get("error", ""), str(r)[:300])
+r = act(action="screenshot"); check("closes the notifications, unread", "note" in r and r.get("app") != "com.android.systemui", str({k: v for k, v in r.items() if k != "image_b64"})[:500])
 adb("shell", "cmd", "statusbar", "collapse"); time.sleep(1)
 call("/takeover", {"reason": "x"}); r = act(action="screenshot"); check("stops while the owner holds it", "human_in_control" in r.get("error", ""), r)
 r = call("/owner/action", {"action": "key", "key": "home"}); check("the owner can act", r.get("ok"), r)
 call("/release", {})
+adb("shell", "input", "keyevent", "223"); time.sleep(3)
+awake = lambda: "mWakefulness=Awake" in adb("shell", "dumpsys", "power")
+check("the screen is off", not awake())
+r = act(action="screenshot"); check("wakes a sleeping phone that has no PIN", "image_b64" in r and awake(), str({k: v for k, v in r.items() if k != "image_b64"})[:400])
 # Locks with a PIN: the agent must ask, not try.
-adb("shell", "locksettings", "set-pin", "1234"); adb("shell", "input", "keyevent", "26"); time.sleep(2); adb("shell", "input", "keyevent", "224"); time.sleep(2)
-r = act(action="screenshot"); check("stops at a locked phone", "phone_locked" in r.get("error", ""), str(r)[:300])
+adb("shell", "locksettings", "set-pin", "1234"); adb("shell", "input", "keyevent", "223"); time.sleep(6); adb("shell", "input", "keyevent", "224"); time.sleep(2)
+state = lambda: [l.strip()[:200] for l in str(adb("shell", "dumpsys window; dumpsys window policy")).splitlines() if re.search(r"secure=|eyguardShowing|DreamingLock|mCurrentFocus|showing=", l)][:30]
+before = state()
+for i in range(3):
+    r = act(action=("screenshot", "tap", "screenshot")[i], at=[300, 600]); check("stops at a locked phone", "phone_locked" in r.get("error", "") and "image_b64" not in r, str({k: v for k, v in r.items() if k != "image_b64"})[:400] + f"\nBEFORE {before}\nAFTER {state()}")
 sh("docker", "rm", "-f", "phone-ci")

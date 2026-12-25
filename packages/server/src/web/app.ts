@@ -71,13 +71,19 @@ export function createWebApp(deps: WebDeps) {
   const secure = env.INSTINCT_INSECURE_COOKIE !== "1";
   const auth = new WebAuth(state, { ...(env.INSTINCT_SETUP_CODE ? { setupCode: env.INSTINCT_SETUP_CODE.trim() } : {}), secureCookie: secure });
   const budget = new Budget(state, () => settings.get().dailyBudgetUsd, () => deps.config.owner.timezone);
-  const chat = new WebChat(state, deps.runtime);
-  let takeover: { key?: string; reason: string } | undefined = state.readJson<{ key?: string; reason: string } | null>("takeover.json", null) ?? undefined;
+  type Held = { key?: string; reason: string; at?: number };
+  const idle = (key: string): void => {
+    if (takeover?.key !== key) desktop?.lease.release(key);
+    if (phoneHeld?.key !== key) phone?.lease.release(key);
+    if (pc.held?.key !== key) pc.lease.release(key);
+  };
+  const chat = new WebChat(state, deps.runtime, idle);
+  let takeover: Held | undefined = state.readJson<Held | null>("takeover.json", null) ?? undefined;
   const setTakeover = (t: typeof takeover): void => {
     takeover = t;
     state.writeJson("takeover.json", t ?? null);
   };
-  let phoneHeld: { key?: string; reason: string } | undefined = state.readJson<{ key?: string; reason: string } | null>("phone-takeover.json", null) ?? undefined;
+  let phoneHeld: Held | undefined = state.readJson<Held | null>("phone-takeover.json", null) ?? undefined;
   const setPhoneHeld = (t: typeof phoneHeld): void => {
     phoneHeld = t;
     state.writeJson("phone-takeover.json", t ?? null);
@@ -91,11 +97,7 @@ export function createWebApp(deps: WebDeps) {
   const tasks = new TaskRunner({
     state, approvals, runtime: deps.runtime, log,
     heldFor: (key) => (takeover?.key === key ? "takeover" : phoneHeld?.key === key ? "phone" : pc.held?.key === key ? "pc" : undefined),
-    onIdle: (key) => {
-      if (takeover?.key !== key) desktop?.lease.release(key);
-      if (phoneHeld?.key !== key) phone?.lease.release(key);
-      if (pc.held?.key !== key) pc.lease.release(key);
-    },
+    onIdle: idle,
     onSettled: (t) => {
       if (t.status === "done" || t.status === "failed" || t.status === "waiting") chat.add("notice", `${t.status}|${t.id}|${t.title}`);
     },
@@ -106,6 +108,43 @@ export function createWebApp(deps: WebDeps) {
     onRelease: (key, success) =>
       resume(key, success ? "The owner finished the step on their computer. It is yours again. Take a screenshot and continue." : "The owner could not do the step on their computer. Do not ask for the same step again; explain what is left undone.", success ? "✓" : "✗"),
   });
+  // The owner's newest order wins: what they held before giving it goes back to the agent, without a
+  // button. A look that was left open (no reason, no touch for two minutes) does not block anyone either.
+  const outranks = (held: Held | undefined, key: string): held is Held => {
+    if (!held) return false;
+    const id = taskIdOf(key);
+    const ordered = id ? tasks.orderedAt(id) : key === chat.key ? chat.orderedAt : 0;
+    return ordered > (held.at ?? 0) || (!held.reason && Date.now() - (held.at ?? 0) > 120_000);
+  };
+  const displace = (held: Held, key: string): void => {
+    const id = held.key && held.key !== key ? taskIdOf(held.key) : undefined;
+    if (id) tasks.displaced(id, "أمر أحدث منك أخد مكان المهمة دي. اكتب «كمّل» لما تحب أرجع لها.");
+  };
+  if (phone) phone.beforeUse = async (key) => {
+    const held = phoneHeld;
+    if (!outranks(held, key)) return;
+    setPhoneHeld(undefined);
+    phoneSeen = undefined;
+    if (held.key) phone.lease.release(held.key);
+    await phone.client.call("/release", {});
+    displace(held, key);
+  };
+  if (desktop) desktop.beforeUse = async (key) => {
+    const held = takeover;
+    if (!outranks(held, key)) return;
+    setTakeover(undefined);
+    if (held.key) desktop.lease.release(held.key);
+    await desktop.client.finishTakeover(true, "");
+    displace(held, key);
+  };
+  pc.beforeUse = async (key) => {
+    const held = pc.held;
+    if (!outranks(held, key)) return;
+    pc.held = undefined;
+    if (held.key) pc.lease.release(held.key);
+    await pc.call("release", {}, 8000);
+    displace(held, key);
+  };
   const mcp = new McpHub({ settings, registry: deps.registry, onChange: () => deps.runtime().rebindTools(), log });
   const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web");
   const novnc = path.resolve(path.dirname(createRequire(import.meta.url).resolve("@novnc/novnc")), "..");
@@ -217,7 +256,11 @@ export function createWebApp(deps: WebDeps) {
           if (parts[1] === "reset") chat.reset();
           else if (parts[1] === "stop") chat.stop();
           else if (!str(body.text)) return json(res, 400, { error: "empty" });
-          else chat.send(str(body.text));
+          else {
+            // The model may otherwise answer from an earlier refusal without trying again.
+            const held = takeover || phoneHeld || pc.held;
+            chat.send(str(body.text) + (held ? "\n\n[Dashboard: this message puts the phone, browser and computer at your disposal again. If the order needs one, use its tool now; do not ask the owner to let go of it.]" : ""), str(body.text));
+          }
           return json(res, 200, { ok: true });
         case "GET tasks": {
           const t = tasks.get(parts[1] ?? "");
@@ -255,7 +298,7 @@ export function createWebApp(deps: WebDeps) {
         case "POST desktop": {
           if (!desktop) return json(res, 404, { error: "no desktop" });
           if (parts[1] === "take") {
-            setTakeover({ reason: "", ...(desktop.lease.current() ? { key: desktop.lease.current() } : {}) });
+            setTakeover({ at: Date.now(), reason: "", ...(desktop.lease.current() ? { key: desktop.lease.current() } : {}) });
             await desktop.client.takeover("The owner took the browser");
           } else if (parts[1] === "release") {
             const success = body.success !== false;
@@ -318,7 +361,7 @@ export function createWebApp(deps: WebDeps) {
             const was = phoneHeld;
             if (verb === "take") {
               const by = phone.lease.current();
-              setPhoneHeld({ reason: "", ...(by ? { key: by } : {}) });
+              setPhoneHeld({ at: Date.now(), reason: "", ...(by ? { key: by } : {}) });
               await phone.client.call("/takeover", { reason: "" });
             } else {
               const success = body.success !== false;
@@ -334,6 +377,7 @@ export function createWebApp(deps: WebDeps) {
           const target = Object.hasOwn(routes, verb) ? routes[verb] : undefined;
           if (!target) return json(res, 404, { error: "not found" });
           if (verb === "action" && !phoneHeld) return json(res, 409, { error: "take the phone first" });
+          if (verb === "action" && phoneHeld && !phoneHeld.reason) phoneHeld.at = Date.now();
           const r = await phone.client.call(target, body);
           phoneSeen = undefined;
           return json(res, r.is_error ? 400 : 200, r);
@@ -449,11 +493,11 @@ export function createWebApp(deps: WebDeps) {
     handle, upgrade, tasks, budget, chat, mcp, auth, pc,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
-      setPhoneHeld({ key, reason });
+      setPhoneHeld({ key, reason, at: Date.now() });
       phoneSeen = undefined;
     },
     onTakeover(reason: string, key: string): void {
-      setTakeover({ key, reason });
+      setTakeover({ key, reason, at: Date.now() });
     },
     onOwnerMessage: (text: string, origin: string): boolean => {
       // Approval requests have their own cards; everything else shows up in the chat.

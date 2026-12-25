@@ -1,4 +1,4 @@
-import importlib.util, os, pathlib, tempfile, unittest
+import importlib.util, os, pathlib, tempfile, unittest, unittest.mock
 os.environ.update(PHONE_TOKEN="t", PHONE_STATE=tempfile.mkdtemp())
 spec = importlib.util.spec_from_file_location("phoned", pathlib.Path(__file__).with_name("phoned.py"))
 m = importlib.util.module_from_spec(spec)
@@ -12,6 +12,8 @@ class T(unittest.TestCase):
         p.connected = True
         p.sent = []
         def sh(*a, **k):
+            if a == ("dumpsys", "power"):
+                return "mWakefulness=Awake"
             if a[0] == "dumpsys":
                 return f"mCurrentFocus=Window{{abc u0 {focus}}}\nisKeyguardShowing={'true' if locked else 'false'}\n"
             p.sent.append(a)
@@ -20,6 +22,41 @@ class T(unittest.TestCase):
         p.look = lambda *a, **k: (p.check_screen(), {"ok": True})[1]
         p.size = ((1080, 2400), (576, 1280))
         return p
+
+    def regaining(self, screens, after, work, allowed):
+        """A phone whose foreground follows `screens`; returns it and the commands it was sent."""
+        p = m.Phone.__new__(m.Phone)
+        p.lock, p.connected, p.mode, p.after, p.work, sent = m.threading.RLock(), True, "agent", after, work, []
+        p.launcher = lambda: "com.home.launcher"
+        p.verdict = lambda x: "locked" if m.LOCKED.search(x or "") else "allowed" if x in allowed else "ask"
+        p.foreground = lambda: (screens[0], False) if len(screens) == 1 else (screens.pop(0), False)
+        p.sh = lambda *a, **k: "mWakefulness=Awake" if a == ("dumpsys", "power") else sent.append(" ".join(map(str, a))) or ""
+        p.point = lambda v: v
+        p.look = lambda *a: {"ok": True}
+        return p, sent
+
+    def test_wakes_only_a_lock_without_a_pin(self):
+        for policy, wakes in (("secure=false", True), ("secure=true", False), ("", False), ("secure=false secure=true", False)):
+            p, sent = self.regaining(["x.y"], None, None, set())
+            p.foreground = lambda: ("x.y", True)
+            p.sh = lambda *a, policy=policy: sent.append(a) or ("mWakefulness=Awake" if a[1:] == ("power",) else policy if a[0] == "dumpsys" else "")
+            with unittest.mock.patch.object(m.time, "sleep"):
+                p.unlock()
+            self.assertEqual(("wm", "dismiss-keyguard") in sent, wakes)
+
+    def test_takes_the_phone_back(self):
+        with unittest.mock.patch.object(m.time, "sleep"):
+            # Another app came to the front since the last step: ours returns and the stale tap is not made.
+            p, sent = self.regaining(["com.game.x", "com.game.x", "com.app.mine"], "com.app.mine", "com.app.mine", {"com.app.mine"})
+            r = p.act({"action": "tap", "at": [1, 1]})
+            self.assertIn("com.game.x", r["note"])
+            self.assertTrue(any(c.startswith("monkey -p com.app.mine") for c in sent))
+            self.assertFalse(any("input tap" in c for c in sent))
+            # What the agent's own last step opened is left for it to ask about.
+            p, sent = self.regaining(["com.other.y"], "com.other.y", "com.app.mine", {"com.app.mine"})
+            with self.assertRaisesRegex(m.PhoneError, "app_not_allowed"):
+                p.act({"action": "tap", "at": [1, 1]})
+            self.assertEqual(sent, [])
 
     def test_apps(self):
         p = self.phone()

@@ -183,6 +183,20 @@ export class TaskRunner {
     this.kick();
     return task;
   }
+  /** When this task was last given or continued. */
+  orderedAt(id: string): number {
+    const task = this.get(id);
+    const last = task?.messages.filter((m) => m.from === "owner").at(-1);
+    return last ? Date.parse(last.at) : 0;
+  }
+  /** A newer order took what this task was waiting for; it goes on when the owner says so. */
+  displaced(id: string, text: string): void {
+    const task = this.get(id);
+    if (!task || task.status !== "waiting") return;
+    task.waitingFor = "answer";
+    task.messages.push({ at: this.iso(), from: "agent", text });
+    this.save();
+  }
   /** The owner answered an approval this task was waiting on. */
   settled(id: string, approval: Approval, approved: boolean): Promise<void> {
     const work = (this.settling.get(id) ?? Promise.resolve()).then(() => this.settleOne(id, approval, approved)).catch((err: Error) => this.deps.log(`task ${id}: ${err.message}`));
