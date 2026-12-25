@@ -1,5 +1,5 @@
 """CI only: runs the phone image against an Android emulator and checks the real behaviour."""
-import base64, json, re, subprocess, time, urllib.request
+import base64, json, re, socket, subprocess, time, urllib.request
 
 T = "ci-token"
 def sh(*a, **k): return subprocess.run(a, check=True, capture_output=True, text=True, **k).stdout
@@ -70,4 +70,44 @@ state = lambda: [l.strip()[:200] for l in str(adb("shell", "dumpsys window; dump
 before = state()
 for i in range(3):
     r = act(action=("screenshot", "tap", "screenshot")[i], at=[300, 600]); check("stops at a locked phone", "phone_locked" in r.get("error", "") and "image_b64" not in r, str({k: v for k, v in r.items() if k != "image_b64"})[:400] + f"\nBEFORE {before}\nAFTER {state()}")
+
+def live(seconds, touches=()):
+    """Read the live stream for a while; returns the frames seen."""
+    s = socket.create_connection(("127.0.0.1", 5921)); s.settimeout(1)
+    s.sendall(f"GET /live HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {T}\r\nConnection: Upgrade\r\nUpgrade: instinct-live\r\n\r\n".encode())
+    raw, end, todo, t0 = b"", time.time() + seconds, list(touches), time.time()
+    while time.time() < end:
+        while todo and time.time() - t0 > todo[0][0]: s.sendall((json.dumps(todo.pop(0)[1]) + "\n").encode())
+        try: raw += s.recv(65536)
+        except TimeoutError: pass
+    s.close()
+    head, _, raw = raw.partition(b"\r\n\r\n"); parts = []
+    while len(raw) >= 5 and len(raw) >= 4 + (n := int.from_bytes(raw[:4], "big")): parts.append((raw[4], n)); raw = raw[4 + n:]
+    return head.decode(), parts
+locked = lambda: "isKeyguardShowing=true" in adb("shell", "dumpsys", "window")
+r = call("/unlock", {"kind": "pin", "value": "9999"}); check("a wrong PIN does not open it", "lock_wrong" in r.get("error", "") and locked(), r)
+def ids():
+    adb("shell", "uiautomator", "dump", "/data/local/tmp/ci.xml"); x = adb("shell", "cat", "/data/local/tmp/ci.xml")
+    return re.findall(r'text="([^"]*)" resource-id="([^"]*)" class="([^"]*)"', x)[:60]
+r = call("/unlock", {"kind": "pin", "value": "1234"}); check("the owner opens a PIN lock from the site", not r.get("is_error") and not locked(), (r, r.get("is_error") and ids()))
+check("a one-time PIN is not kept", call("/status")["unlock"] is None)
+adb("shell", "locksettings", "clear", "--old", "1234"); adb("shell", "locksettings", "set-pattern", "14789")
+adb("shell", "input", "keyevent", "223"); time.sleep(6)
+r = act(action="screenshot"); check("a pattern lock stops the agent", "phone_locked" in r.get("error", ""), str(r)[:300])
+r = call("/unlock", {"kind": "pattern", "value": "14789", "remember": True}); check("the owner draws the pattern from the site", not r.get("is_error") and not locked(), (r, r.get("is_error") and ids()))
+check("the saved pattern is not told to anyone", call("/status")["unlock"] == "pattern" and "14789" not in json.dumps(call("/status")))
+adb("shell", "input", "keyevent", "223"); time.sleep(6); check("it locks again", locked())
+r = act(action="screenshot"); check("the agent opens it by itself with the saved pattern", "image_b64" in r and not locked(), str({k: v for k, v in r.items() if k != "image_b64"})[:400])
+adb("shell", "locksettings", "clear", "--old", "14789"); adb("shell", "locksettings", "set-pattern", "3215"); adb("shell", "input", "keyevent", "223"); time.sleep(6)
+r = act(action="screenshot"); check("a saved pattern that is wrong is tried once and forgotten", "phone_locked" in r.get("error", "") and call("/status")["unlock"] is None, str(r)[:300])
+call("/unlock", {"kind": "pattern", "value": "3215"}); adb("shell", "locksettings", "clear", "--old", "3215")
+act(action="key", key="home")
+size = [int(v) for v in re.findall(r"(\d+)x(\d+)", adb("shell", "wm", "size"))[-1]]; k = 1280 / max(size); w, h = (int(v * k) // 8 * 8 for v in size)
+swipe = [(4 + i * .03, {"touch": [0 if i == 0 else 1 if i == 20 else 2, w // 2, int(h * .85 - h * .03 * i), w, h]}) for i in range(21)]
+head, parts = live(9, swipe); check("streams the screen as video", "101" in head and parts and parts[0][0] == 1 and any(f == 2 for f, _ in parts), (head, parts[:5]))
+quiet = len(parts); before = [e["text"] for e in act(action="screenshot")["elements"]]; act(action="key", key="home")
+home = [e["text"] for e in act(action="screenshot")["elements"]]
+call("/takeover", {"reason": ""}); head, parts = live(9, swipe); call("/release", {})
+check("a finger on the live screen moves it", len(parts) > quiet + 8, (quiet, len(parts)))
+check("fingers do nothing unless the owner holds the phone", before == home and len(home) > 3, (before, home))
 sh("docker", "rm", "-f", "phone-ci")

@@ -194,6 +194,81 @@ def adb(*args, timeout=20, serial=None, binary=False):
 KEYS = {"back": 4, "home": 3, "recent": 187, "enter": 66, "delete": 67, "tab": 61, "wake": 224, "volume_up": 24, "volume_down": 25, "search": 84}
 
 
+class Scrcpy:
+    """One run of scrcpy's server on the phone: a control socket and, when asked, the screen as H.264."""
+    pushed = set()
+
+    def __init__(self, serial, rate=0, size=1280):
+        self.serial, self.video, self.control, self.port = serial, None, None, None
+        self.lock = threading.Lock()
+        remote = f"/data/local/tmp/instinct-scrcpy-{SCRCPY_VERSION}.jar"
+        if serial not in Scrcpy.pushed:  # replacing the file would break a run that is using it
+            adb("push", SCRCPY, remote, serial=serial)
+            Scrcpy.pushed.add(serial)
+        scid = f"{int.from_bytes(os.urandom(4), 'big') & 0x7fffffff:08x}"
+        video = f"video=true video_codec=h264 max_size={size} max_fps=30 video_bit_rate={rate} send_codec_meta=true send_frame_meta=true" if rate else "video=false"
+        self.server = subprocess.Popen(["adb", "-s", serial, "shell", f"CLASSPATH={remote} app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} scid={scid} log_level=warn "
+                                        f"tunnel_forward=true {video} audio=false control=true cleanup=false send_device_meta=false send_dummy_byte=true clipboard_autosync=false power_on=false"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=ENV)
+        try:
+            self.port = adb("forward", "tcp:0", f"localabstract:scrcpy_{scid}", serial=serial)
+            deadline = time.time() + 15
+            while True:
+                first = None
+                try:
+                    first = socket.create_connection(("127.0.0.1", int(self.port)), 5)
+                    first.settimeout(5)
+                    # The byte proves the server is there: adb accepts before the phone side exists.
+                    if first.recv(1) == b"\x00":
+                        break
+                except OSError:
+                    pass
+                if first:
+                    first.close()
+                if time.time() > deadline or self.server.poll() is not None:
+                    raise PhoneError("could not reach the phone's screen helper")
+                time.sleep(0.3)
+            if rate:
+                self.video = first
+                self.control = socket.create_connection(("127.0.0.1", int(self.port)), 5)
+                self.video.settimeout(None)  # a still screen sends nothing
+            else:
+                self.control = first
+            self.control.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except BaseException:
+            self.close()
+            raise
+
+    def read(self, n):
+        out = bytearray()
+        while len(out) < n:
+            d = self.video.recv(n - len(out))
+            if not d:
+                raise EOFError
+            out += d
+        return bytes(out)
+
+    def touch(self, action, x, y, w, h):
+        with self.lock:
+            self.control.sendall(struct.pack(">BBqiiHHHII", 2, action, -2, x, y, w, h, 0 if action == 1 else 0xFFFF, 0, 0))
+
+    def close(self):
+        for s in (self.video, self.control):
+            if s:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)  # wakes a reader; close alone would leave it waiting
+                except OSError:
+                    pass
+                s.close()
+        self.server.kill()
+        if self.port:
+            try:
+                adb("forward", "--remove", f"tcp:{self.port}", serial=self.serial, timeout=5)
+            except PhoneError:
+                pass
+            self.port = None
+
+
 class Phone:
     def __init__(self):
         self.cfg = Config()
@@ -205,6 +280,7 @@ class Phone:
         self.reason = ""
         self.size = None
         self.labels = {}
+        self.locked_seen = (0, False)
         self.after = None  # the app in front when the agent's last step ended
         self.work = None   # the allowed app the agent is working in
         threading.Thread(target=self.watch, daemon=True).start()
@@ -441,6 +517,13 @@ class Phone:
         if self.foreground()[1] and set(re.findall(r"\bsecure=(true|false)", self.sh("dumpsys", "window", "policy"))) == {"false"}:
             self.sh("wm", "dismiss-keyguard")
             time.sleep(1.5)
+        elif (saved := self.cfg.data.get("unlock")) and self.foreground()[1]:
+            # The owner saved it for exactly this. A wrong one is forgotten at once, so it is never tried again.
+            try:
+                self.open_lock(saved["kind"], saved["value"])
+            except PhoneError as e:
+                if str(e).startswith("lock_wrong"):
+                    self.cfg.save(unlock=None)
 
     def regain(self):
         """Someone opened another app between two steps: bring the agent's own app back, and say which it was."""
@@ -483,52 +566,146 @@ class Phone:
 
     def paste(self, text):
         """Arabic and symbols: `input text` cannot type them, so scrcpy's server pastes them."""
-        s = self.serial
-        remote = "/data/local/tmp/instinct-scrcpy.jar"
-        adb("push", SCRCPY, remote, serial=s)
-        scid = f"{int.from_bytes(os.urandom(4), 'big') & 0x7fffffff:08x}"
-        server = subprocess.Popen(["adb", "-s", s, "shell", f"CLASSPATH={remote} app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} scid={scid} log_level=warn "
-                                   "tunnel_forward=true video=false audio=false control=true cleanup=false send_device_meta=false send_dummy_byte=true clipboard_autosync=false power_on=false"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=ENV)
-        port = None
+        c = Scrcpy(self.serial)
         try:
-            port = adb("forward", "tcp:0", f"localabstract:scrcpy_{scid}", serial=s)
-            deadline = time.time() + 15
-            while True:
-                c = None
-                try:
-                    c = socket.create_connection(("127.0.0.1", int(port)), 5)
-                    c.settimeout(5)
-                    # The byte proves the server is there: adb accepts before the phone side exists.
-                    if c.recv(1) == b"\x00":
-                        break
-                except OSError:
-                    pass
-                if c:
-                    c.close()
-                if time.time() > deadline or server.poll() is not None:
-                    raise PhoneError("could not type this text on the phone")
-                time.sleep(0.3)
             raw = text.encode()
-            c.sendall(struct.pack(">BQ?I", 9, 1, True, len(raw)) + raw)
+            c.control.settimeout(5)
+            c.control.sendall(struct.pack(">BQ?I", 9, 1, True, len(raw)) + raw)
             # Wait for the acknowledgement (type 1 + the same sequence number).
             ack = b""
             try:
-                while len(ack) < 9 and (d := c.recv(9 - len(ack))):
+                while len(ack) < 9 and (d := c.control.recv(9 - len(ack))):
                     ack += d
             except OSError:
                 pass
             time.sleep(0.5)
-            c.close()
             if ack != struct.pack(">BQ", 1, 1):
                 raise PhoneError("the phone did not confirm the text; check the field before typing again")
         finally:
-            server.kill()
-            if port:
+            c.close()
+
+    # the lock ---------------------------------------------------------------
+    def nodes(self):
+        out = self.sh("uiautomator", "dump", "/data/local/tmp/instinct.xml", timeout=15)
+        if "dumped" not in out:
+            return []
+        xml = adb("exec-out", "cat /data/local/tmp/instinct.xml", serial=self.serial, binary=True)
+        if len(xml) > 3_000_000 or b"<!DOCTYPE" in xml:
+            return []
+        try:
+            return list(ET.fromstring(xml).iter("node"))
+        except ET.ParseError:
+            return []
+
+    def pattern_box(self):
+        """Where the 3x3 dots are, in the phone's own pixels."""
+        boxes = []
+        for n in self.nodes():
+            if re.search(r"pattern_?view|lock_?pattern", f"{n.get('resource-id')} {n.get('class')}", re.I):
+                m = [int(v) for v in re.findall(r"-?\d+", n.get("bounds") or "")]
+                if len(m) == 4 and m[2] - m[0] > 150 and m[3] - m[1] > 150:
+                    boxes.append(m)
+        return min(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), default=None)
+
+    def lift(self):
+        """Swipe the lock screen's clock away, to get to the pattern or PIN."""
+        w, h = (int(v) for v in re.findall(r"(\d+)x(\d+)", self.sh("wm", "size"))[-1])
+        self.sh("input", "swipe", w // 2, h * 8 // 10, w // 2, h * 2 // 10, 250)
+        time.sleep(1.5)
+
+    def pin_keys(self):
+        """The lock screen's own number keys, in the phone's own pixels."""
+        keys = {}
+        for n in self.nodes():
+            m = [int(v) for v in re.findall(r"-?\d+", n.get("bounds") or "")]
+            name = (n.get("resource-id") or "").split("/")[-1]
+            d = re.fullmatch(r"(?:key|num|digit|button|btn)_?(\d)", name, re.I)
+            text = (n.get("text") or n.get("content-desc") or "").strip()
+            key = d[1] if d else text if re.fullmatch(r"\d", text) else "enter" if re.search(r"key_?enter", name, re.I) else None
+            if key and len(m) == 4 and m[2] > m[0] and m[3] > m[1]:
+                keys.setdefault(key, ((m[0] + m[2]) // 2, (m[1] + m[3]) // 2))
+        return keys if all(str(i) in keys for i in range(10)) else None
+
+    def open_lock(self, kind, value):
+        """Unlock with the owner's own pattern or PIN. One try per call: phones punish wrong ones."""
+        with self.lock:
+            self.light()
+            if not self.foreground()[1]:
+                return False
+            self.sh("wm", "dismiss-keyguard")
+            time.sleep(1.5)
+            if kind == "pattern":
+                box = self.pattern_box() or self.lift() or self.pattern_box()
+                if not box:
+                    raise PhoneError("lock_unseen: the pattern is not on the screen")
+                dots = [(box[0] + (box[2] - box[0]) * (2 * ((int(d) - 1) % 3) + 1) // 6, box[1] + (box[3] - box[1]) * (2 * ((int(d) - 1) // 3) + 1) // 6) for d in value]
+                w, h = (int(v) for v in re.findall(r"(\d+)x(\d+)", self.sh("wm", "size"))[-1])
+                c = Scrcpy(self.serial)
                 try:
-                    adb("forward", "--remove", f"tcp:{port}", serial=s, timeout=5)
-                except PhoneError:
-                    pass
+                    c.touch(0, *dots[0], w, h)
+                    for a, b in zip(dots, dots[1:]):
+                        for k in range(1, 9):
+                            time.sleep(0.012)
+                            c.touch(2, a[0] + (b[0] - a[0]) * k // 8, a[1] + (b[1] - a[1]) * k // 8, w, h)
+                    time.sleep(0.05)
+                    c.touch(1, *dots[-1], w, h)
+                    time.sleep(0.5)
+                finally:
+                    c.close()
+            else:
+                keys = value.isdigit() and (self.pin_keys() or self.lift() or self.pin_keys())
+                if keys:
+                    for d in value:
+                        self.sh("input", "tap", *keys[d])
+                        time.sleep(0.15)
+                else:
+                    self.sh("input", "text", value)
+                time.sleep(0.6)
+                if self.foreground()[1]:
+                    if keys and "enter" in keys:
+                        self.sh("input", "tap", *keys["enter"])
+                    else:
+                        self.sh("input", "keyevent", KEYS["enter"])
+            for _ in range(14):
+                time.sleep(0.5)
+                if not self.foreground()[1]:
+                    return True
+            raise PhoneError("lock_wrong: the phone did not open with this pattern or PIN")
+
+    def unlock_with(self, kind, value, remember):
+        value = str(value or "")
+        if not kind:
+            saved = self.cfg.data.get("unlock")
+            if not saved:
+                raise PhoneError("no pattern or PIN is saved")
+            kind, value = saved["kind"], saved["value"]
+        elif not (kind == "pattern" and re.fullmatch(r"[1-9]{4,9}", value) and len(set(value)) == len(value)) and not (kind == "pin" and re.fullmatch(r"[A-Za-z0-9]{4,16}", value)):
+            raise PhoneError("lock_format: a pattern joins 4 dots or more; a PIN has 4 characters or more")
+        if not self.connected:
+            raise PhoneError("phone_offline: the phone is not connected right now")
+        with self.lock:
+            if remember and not self.foreground()[1]:
+                # Saving something wrong would fail later, when nobody is looking: lock the phone and try it.
+                self.sh("input", "keyevent", 223)
+                time.sleep(2)
+            self.open_lock(kind, value)
+        self.locked_seen = (0, False)
+        if remember:
+            self.cfg.save(unlock={"kind": kind, "value": value})
+
+    def light(self):
+        if "mWakefulness=Awake" not in self.sh("dumpsys", "power"):
+            self.sh("input", "keyevent", KEYS["wake"])
+            time.sleep(1.5)
+
+    def is_locked(self):
+        """For the owner's page; asked of the phone at most every five seconds."""
+        if self.connected and time.time() - self.locked_seen[0] > 5:
+            try:
+                self.locked_seen = (time.time(), self.foreground()[1])
+            except PhoneError:
+                self.locked_seen = (time.time(), False)
+        return self.connected and self.locked_seen[1]
 
     def act(self, a, owner=False):
         name = a.get("action")
@@ -611,7 +788,7 @@ class Phone:
     def status(self):
         c = self.cfg.data
         return {"tailscale": ts_status(), "connected": self.connected, "mode": self.mode, "reason": self.reason, "host": c.get("host"), "port": c.get("port"),
-                "allowed": c["allowed"], **{k: self.info.get(k) for k in ("model", "android")}}
+                "locked": self.is_locked(), "unlock": (c.get("unlock") or {}).get("kind"), "allowed": c["allowed"], **{k: self.info.get(k) for k in ("model", "android")}}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -648,6 +825,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.run(phone.status)
         if path == "/apps":
             return self.run(lambda: {"apps": phone.apps()})
+        if path == "/live":
+            return self.live()
         if path == "/screen":  # the owner's live view; the agent uses /action
             try:
                 if not phone.connected:
@@ -656,6 +835,59 @@ class Handler(BaseHTTPRequestHandler):
             except PhoneError as e:
                 return self.reply({"error": str(e)}, 503)
         self.reply({"error": "not found"}, 404)
+
+    def live(self):
+        """The screen as H.264 and the owner's fingers back, over one upgraded connection.
+        Out: length, a flag byte (1 configuration, 2 key frame, 0 other), the data. In: a JSON line per message."""
+        self.close_connection = True
+        if not phone.connected or self.headers.get("upgrade") != "instinct-live":
+            return self.reply({"error": "offline"}, 503)
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: instinct-live\r\n\r\n")
+        box = {"cast": None, "open": True}
+
+        def listen():
+            try:
+                while line := self.rfile.readline(2048):
+                    m, c = json.loads(line), box["cast"]
+                    if not c:
+                        continue
+                    if m.get("reset"):
+                        c.control.sendall(b"\x11")
+                    elif "touch" in m and phone.mode == "human":
+                        a, x, y, w, h = (int(v) for v in m["touch"])
+                        if a in (0, 1, 2) and 0 < w < 10000 and 0 < h < 10000 and 0 <= x < w and 0 <= y < h:
+                            c.touch(a, x, y, w, h)
+            except (OSError, ValueError, TypeError, struct.error):
+                pass
+            box["open"] = False
+            if box["cast"]:
+                box["cast"].close()
+        threading.Thread(target=listen, daemon=True).start()
+        rate, size = 3_000_000, 1280
+        try:
+            while box["open"]:
+                c = box["cast"] = Scrcpy(phone.serial, rate, size)
+                base = None
+                try:
+                    c.read(12)  # codec and size; every frame carries its own size
+                    while True:
+                        pts, n = struct.unpack(">QI", c.read(12))
+                        data = c.read(n)
+                        config = pts >> 63
+                        self.wfile.write(struct.pack(">IB", n + 1, 1 if config else 2 if pts >> 62 & 1 else 0) + data)
+                        if config:
+                            continue
+                        # Falling behind means the link is slower than the picture: send a lighter one.
+                        drift = time.monotonic() - (pts & (1 << 62) - 1) / 1e6
+                        base = drift if base is None else min(base, drift)
+                        if drift - base > 2 and rate > 400_000:
+                            rate, size = rate // 2, 960
+                            break
+                finally:
+                    c.close()
+        except (OSError, PhoneError, EOFError):
+            pass
 
     def do_POST(self):
         length = int(self.headers.get("content-length") or 0)
@@ -678,6 +910,8 @@ class Handler(BaseHTTPRequestHandler):
             "/action": lambda: phone.act(b),
             "/owner/action": lambda: phone.act(b, owner=True),
             "/allow": lambda: phone.allow(b.get("package"), b.get("allowed") is True),
+            "/unlock": lambda: phone.unlock_with(b.get("kind"), b.get("value"), b.get("remember") is True),
+            "/unlock/forget": lambda: phone.cfg.save(unlock=None),
             "/takeover": lambda: self.mode("human", str(b.get("reason") or "")[:300]),
             "/release": lambda: self.mode("agent", ""),
         }

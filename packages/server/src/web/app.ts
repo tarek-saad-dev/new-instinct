@@ -1,7 +1,7 @@
 /** The dashboard: login, chat, task board, approvals, live browser, connectors and settings. */
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
-import type http from "node:http";
+import http from "node:http";
 import { createRequire } from "node:module";
 import net from "node:net";
 import path from "node:path";
@@ -11,7 +11,7 @@ import type { DesktopLease, Handoff, Phone, SelfHostedDesktop } from "@open-inst
 import { desktopdToolResult } from "@open-instinct/computer";
 import type { AgentRuntime, Approval, ApprovalStore, AuditLog, InstinctConfig, MemoryStore, Policy, Scheduler, StateDir, ToolRegistry } from "@open-instinct/core";
 import { resolveModel, saveConfig, textResult } from "@open-instinct/core";
-import { WebSocketServer } from "ws";
+import { WebSocketServer, type WebSocket } from "ws";
 import { resolveInsideWorkspace } from "../file-tools.js";
 import { readBody } from "../http.js";
 import { WebAuth, MIN_PASSWORD } from "./auth.js";
@@ -310,7 +310,7 @@ export function createWebApp(deps: WebDeps) {
       phone: phone
         ? await phoneStatus().then((s) => {
             const by = phone.lease.current();
-            return s.is_error ? { online: false } : { online: true, connected: s.connected, model: s.model, mode: s.mode, reason: phoneHeld?.reason, task: phoneHeld?.key ? taskIdOf(phoneHeld.key) : undefined, holder: by ? taskIdOf(by) ?? "chat" : undefined };
+            return s.is_error ? { online: false } : { online: true, connected: s.connected, model: s.model, mode: s.mode, locked: s.locked, unlock: s.unlock, reason: phoneHeld?.reason, task: phoneHeld?.key ? taskIdOf(phoneHeld.key) : undefined, holder: by ? taskIdOf(by) ?? "chat" : undefined };
           })
         : undefined,
       pc: (() => {
@@ -525,12 +525,25 @@ export function createWebApp(deps: WebDeps) {
             }
             return json(res, 200, { ok: true });
           }
+          if (verb === "unlock") {
+            // Passed on to the phone service and never logged, stored here or shown to the model.
+            const r = await phone.client.call("/unlock", { kind: body.kind, value: body.value, remember: body.remember === true });
+            phoneSeen = undefined;
+            // The step the agent was waiting for may be exactly this one.
+            const was = phoneHeld;
+            if (!r.is_error && was?.key && /قفل|نقش|مقفول|رمز|unlock|locked|pin|pattern/i.test(was.reason)) {
+              setPhoneHeld(undefined);
+              await phone.client.call("/release", {});
+              handBack(was.key, true, "The owner unlocked the phone. It is yours again. Take a screenshot and continue.", "✓");
+            }
+            return json(res, r.is_error ? 400 : 200, r);
+          }
           if (verb === "allow-all") {
             const r = await switchAll("phone", body.allowed === true);
             return json(res, r.is_error ? 400 : 200, r);
           }
           if (verb === "allow" && body.allowed !== true) setAll("phone", false);
-          const routes: Record<string, string> = { "tailscale/login": "/tailscale/login", "tailscale/logout": "/tailscale/logout", pair: "/pair", connect: "/connect", disconnect: "/disconnect", keep: "/keep", allow: "/allow", action: "/owner/action" };
+          const routes: Record<string, string> = { "tailscale/login": "/tailscale/login", "tailscale/logout": "/tailscale/logout", pair: "/pair", connect: "/connect", disconnect: "/disconnect", keep: "/keep", allow: "/allow", "unlock/forget": "/unlock/forget", action: "/owner/action" };
           const target = Object.hasOwn(routes, verb) ? routes[verb] : undefined;
           if (!target) return json(res, 404, { error: "not found" });
           if (verb === "action" && !phoneHeld) return json(res, 409, { error: "take the phone first" });
@@ -609,6 +622,57 @@ export function createWebApp(deps: WebDeps) {
   }
 
   /** The live browser: a WebSocket from the signed-in page to the VNC port of the desktop container. */
+  /** The phone's screen as video, and the owner's touches back. */
+  function phoneLive(ws: WebSocket): void {
+    const up = http.request(env.INSTINCT_PHONE_URL + "/live", { headers: { authorization: `Bearer ${env.INSTINCT_PHONE_TOKEN ?? ""}`, connection: "Upgrade", upgrade: "instinct-live" } });
+    const fail = (): void => ws.close(4000, "offline");
+    up.on("response", (r) => { r.resume(); fail(); });
+    up.on("error", fail);
+    ws.on("error", () => ws.terminate());
+    ws.on("close", () => up.destroy());
+    up.on("upgrade", (_res, live, first) => {
+      let rest: Buffer = Buffer.from(first);
+      let skipping = false;
+      const ask = (m: unknown): void => void live.write(JSON.stringify(m) + "\n");
+      const feed = (d: Buffer): void => {
+        rest = rest.length ? Buffer.concat([rest, d]) : d;
+        while (rest.length >= 4) {
+          const n = rest.readUInt32BE(0);
+          if (n > 8 * 1024 * 1024) return void live.destroy();
+          if (rest.length < 4 + n) break;
+          const part = rest.subarray(4, 4 + n);
+          rest = rest.subarray(4 + n);
+          // A slow page gets a fresh picture later instead of an ever older one.
+          if (!skipping && ws.bufferedAmount > 600_000) skipping = true;
+          if (skipping && part[0] !== 1) {
+            if (ws.bufferedAmount > 100_000) continue;
+            if (part[0] !== 2) { ask({ reset: 1 }); continue; }
+            skipping = false;
+          }
+          ws.send(part);
+        }
+      };
+      live.on("data", feed);
+      live.on("error", fail);
+      live.on("close", fail);
+      ws.on("close", () => live.destroy());
+      ws.on("message", (d) => {
+        try {
+          const m = JSON.parse(String(d)) as { touch?: unknown; reset?: unknown };
+          if (m.reset) ask({ reset: 1 });
+          else if (phoneHeld && Array.isArray(m.touch) && m.touch.length === 5 && m.touch.every((v) => Number.isInteger(v))) {
+            if (!phoneHeld.reason) phoneHeld.at = Date.now();
+            ask({ touch: m.touch });
+          }
+        } catch {
+          /* not one of ours */
+        }
+      });
+      if (rest.length) feed(Buffer.alloc(0));
+    });
+    up.end();
+  }
+
   function upgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
     if (req.url?.split("?")[0] === "/pc") return pc.upgrade(req, socket, head);
     const refuse = (): void => void socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
@@ -618,7 +682,10 @@ export function createWebApp(deps: WebDeps) {
     } catch {
       return refuse();
     }
-    if (req.url?.split("?")[0] !== "/vnc" || origin !== req.headers.host || !auth.authenticated(req) || !env.INSTINCT_VNC_HOST) return refuse();
+    const target = req.url?.split("?")[0];
+    if (origin !== req.headers.host || !auth.authenticated(req)) return refuse();
+    if (target === "/phone-live" && env.INSTINCT_PHONE_URL) return sockets.handleUpgrade(req, socket, head, (ws) => phoneLive(ws));
+    if (target !== "/vnc" || !env.INSTINCT_VNC_HOST) return refuse();
     const [host, port] = env.INSTINCT_VNC_HOST.split(":");
     sockets.handleUpgrade(req, socket, head, (ws) => {
       const up = net.connect(Number(port ?? 5901), host);

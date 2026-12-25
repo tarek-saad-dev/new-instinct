@@ -26,6 +26,7 @@ class T(unittest.TestCase):
     def regaining(self, screens, after, work, allowed):
         """A phone whose foreground follows `screens`; returns it and the commands it was sent."""
         p = m.Phone.__new__(m.Phone)
+        p.cfg = unittest.mock.Mock(data={})
         p.lock, p.connected, p.mode, p.after, p.work, sent = m.threading.RLock(), True, "agent", after, work, []
         p.launcher = lambda: "com.home.launcher"
         p.verdict = lambda x: "locked" if m.LOCKED.search(x or "") else "allowed" if x in allowed else "ask"
