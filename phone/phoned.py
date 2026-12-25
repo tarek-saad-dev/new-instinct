@@ -426,7 +426,16 @@ class Phone:
     # acting ----------------------------------------------------------------
     def unlock(self):
         """Light the screen, and pass the lock only when Android says it has no PIN or pattern. Any doubt leaves it locked."""
-        if "mWakefulness=Awake" not in self.sh("dumpsys", "power"):
+        for left in range(12, -1, -1):
+            try:
+                power = self.sh("dumpsys", "power")
+                break
+            except PhoneError as e:
+                # A sleeping phone can drop its Wi-Fi for a moment; the link comes back by itself.
+                if not left or not re.search(r"offline|not found|closed|no phone is connected", str(e)):
+                    raise
+                time.sleep(1.5)
+        if "mWakefulness=Awake" not in power:
             self.sh("input", "keyevent", KEYS["wake"])
             time.sleep(1.5)
         if self.foreground()[1] and set(re.findall(r"\bsecure=(true|false)", self.sh("dumpsys", "window", "policy"))) == {"false"}:

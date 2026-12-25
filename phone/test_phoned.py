@@ -12,6 +12,8 @@ class T(unittest.TestCase):
         p.connected = True
         p.sent = []
         def sh(*a, **k):
+            if a == ("dumpsys", "power"):
+                return "mWakefulness=Awake"
             if a[0] == "dumpsys":
                 return f"mCurrentFocus=Window{{abc u0 {focus}}}\nisKeyguardShowing={'true' if locked else 'false'}\n"
             p.sent.append(a)
