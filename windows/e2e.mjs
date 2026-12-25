@@ -32,6 +32,11 @@ let app;
 const launch = (...args) => (app = spawn(exe, args, { env: { ...process.env, INSTINCT_HOME: home }, stdio: "ignore" }));
 const online = async (want = true) => { for (let i = 0; i < 80; i++) { if (hub.status().online === want) return true; await sleep(250); } return false; };
 const brief = (r) => JSON.stringify({ ...r, image_b64: r.image_b64 ? `${r.image_b64.length} chars` : undefined }).slice(0, 1800);
+/** Puts a picture of the program's own window in the log, so its layout can be checked without a Windows machine. */
+const portrait = (name) => {
+  const ps = `Add-Type -AssemblyName System.Windows.Forms,System.Drawing;$b=[Windows.Forms.Screen]::PrimaryScreen.Bounds;$i=New-Object Drawing.Bitmap $b.Width,$b.Height;$g=[Drawing.Graphics]::FromImage($i);$g.CopyFromScreen(0,0,0,0,$i.Size);$w=[int]($b.Width/2)-250;$h=[int]($b.Height/2)-280;$c=$i.Clone((New-Object Drawing.Rectangle $w,$h,500,560),$i.PixelFormat);$m=New-Object IO.MemoryStream;$c.Save($m,[Drawing.Imaging.ImageFormat]::Jpeg);[Convert]::ToBase64String($m.ToArray())`;
+  try { console.log(`PORTRAIT ${name} ${execSync(`powershell -NoProfile -EncodedCommand ${Buffer.from(ps, "utf16le").toString("base64")}`, { stdio: ["ignore", "pipe", "ignore"] }).toString().trim()}`); } catch { console.log("no portrait"); }
+};
 let failed = 0;
 const check = (name, ok, r) => { console.log(`${ok ? "PASS" : "FAIL"} ${name}${ok || r === undefined ? "" : " " + brief(r)}`); if (!ok) failed++; return ok; };
 const act = async (a) => { const r = await hub.call("act", a); if (r.image_b64) fs.writeFileSync(`shot-${String(++act.n).padStart(2, "0")}-${a.action}.jpg`, Buffer.from(r.image_b64, "base64")); return r; };
@@ -42,12 +47,13 @@ const seen = (r) => JSON.stringify([r.title, r.elements ?? []]);
 try {
   launch("--server", "http://127.0.0.1:8123", "--code", "WRONGONE");
   check("a wrong code does not connect", !(await (async () => { await sleep(4000); return hub.status().online; })()));
-  app.kill(); await sleep(500);
+  portrait("pairing"); app.kill(); await sleep(500);
   launch("--server", "http://127.0.0.1:8123", "--code", hub.newCode());
   if (!check("connects with the code", await online())) throw new Error("no connection");
   const saved = fs.readFileSync(path.join(home, "desktop.json"), "utf8");
   check("the key is stored encrypted", /"Key":"AQAA/.test(saved), saved.length);
 
+  await sleep(1500); portrait("linked");
   const { apps = [] } = await hub.call("apps");
   const access = Object.fromEntries(apps.map((a) => [a.app, a.access]));
   console.log("programs:", JSON.stringify(access));
