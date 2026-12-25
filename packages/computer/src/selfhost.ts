@@ -37,6 +37,8 @@ export interface SelfHostedDesktopOptions extends DesktopdClientOptions {
 export class SelfHostedDesktop {
   readonly client: DesktopdClient;
   readonly lease = new DesktopLease();
+  /** Called before a conversation uses the browser, so a newer order from the owner can take it back. */
+  beforeUse?: (key: string) => Promise<void>;
   constructor(private readonly opts: SelfHostedDesktopOptions) {
     this.client = new DesktopdClient(opts);
   }
@@ -57,6 +59,7 @@ export class SelfHostedDesktop {
       spec: {
         ...tool.spec,
         execute: async (args: any, ctx: ToolContext, signal?: AbortSignal): Promise<ToolResultLike> => {
+          await this.beforeUse?.(ctx.conversationKey);
           if (!this.lease.acquire(ctx.conversationKey)) {
             return errorResult("The browser is in use by another task right now. Do not retry in a loop: use task_create to queue this work, or tell the owner it is waiting.");
           }
@@ -77,6 +80,7 @@ export class SelfHostedDesktop {
       parameters: Type.Object({ reason: Type.String({ description: "What the owner must do, one short sentence in the owner's language." }) }),
       meta: { capabilities: ["computer.use"], group: "computer", describe: (a) => `takeover: ${(a as { reason?: string })?.reason ?? ""}` },
       execute: async ({ reason }, ctx) => {
+        await this.beforeUse?.(ctx.conversationKey);
         if (!this.lease.acquire(ctx.conversationKey)) return errorResult("Another task is using the browser. Queue this work with task_create.");
         const r = await this.client.takeover(reason);
         if (isDesktopdError(r)) return errorResult(String(r.error));

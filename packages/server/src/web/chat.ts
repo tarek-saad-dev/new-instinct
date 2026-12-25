@@ -18,7 +18,9 @@ interface Saved {
 export class WebChat {
   private saved: Saved;
   private inflight = 0;
-  constructor(private readonly state: StateDir, private readonly runtime: () => Pick<AgentRuntime, "handleInbound" | "abort">) {
+  /** When the owner last wrote here. */
+  orderedAt = 0;
+  constructor(private readonly state: StateDir, private readonly runtime: () => Pick<AgentRuntime, "handleInbound" | "abort">, private readonly onIdle?: (key: string) => void) {
     this.saved = state.readJson<Saved>(FILE, { key: "chat:main", seq: 0, lines: [] });
   }
   get key(): string {
@@ -38,6 +40,7 @@ export class WebChat {
   }
   /** Show the owner's line now; the reply is added when it is ready. */
   send(text: string, shown = text): void {
+    this.orderedAt = Date.now();
     this.add("owner", shown);
     void this.track(async () => {
       const key = this.key;
@@ -55,7 +58,7 @@ export class WebChat {
     } catch (err) {
       this.add("notice", `Error: ${(err as Error).message}`);
     } finally {
-      this.inflight--;
+      if (--this.inflight === 0) this.onIdle?.(this.key);
     }
   }
   stop(): boolean {

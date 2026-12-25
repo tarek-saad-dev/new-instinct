@@ -261,6 +261,36 @@ describe("chat and tasks", () => {
     expect(await until(async () => !(await h.call("state")).body.pc.online)).toBe(true);
   });
 
+  it("gives the phone back to the agent when the owner writes a newer order", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    const use = () => fauxAssistantMessage([fauxToolCall("phone", { action: "screenshot" })], { stopReason: "toolUse" });
+    const calls = () => h.desktop.calls.filter((c) => /takeover|release|action/.test(c)).map((c) => c.split(" ")[1]);
+    const settled = () => until(async () => { const s = (await h.call("state")).body; return !s.chat.busy && s; });
+    // The agent asked for a step on the phone; no button is pressed, the owner just answers.
+    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "افتح القفل" })], { stopReason: "toolUse" }), fauxAssistantMessage("افتح القفل"), use(), fauxAssistantMessage("كملت")]);
+    await h.call("chat", { text: "على الموبايل" });
+    expect((await settled()).phone).toMatchObject({ mode: "human", reason: "افتح القفل" });
+    await new Promise((r) => setTimeout(r, 5));
+    await h.call("chat", { text: "اتفضل" });
+    const s = await settled();
+    expect(calls()).toEqual(["/takeover", "/release", "/action"]);
+    expect(s.phone.mode).toBe("agent");
+    expect(s.chat.lines.map((l: any) => l.text)).toContain("اتفضل");
+    // A task waiting for the phone steps aside for a newer order in the chat.
+    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "الكود" })], { stopReason: "toolUse" }), fauxAssistantMessage("الكود"), use(), fauxAssistantMessage("تمام")]);
+    const id = (await h.call("tasks", { prompt: "على الموبايل" })).body.id;
+    expect((await task(h, id, "waiting")).waitingFor).toBe("phone");
+    await new Promise((r) => setTimeout(r, 5));
+    await h.call("chat", { text: "افتح يوتيوب" });
+    await settled();
+    expect(calls().slice(3)).toEqual(["/takeover", "/release", "/action"]);
+    expect((await h.call(`tasks/${id}`)).body).toMatchObject({ status: "waiting", waitingFor: "answer" });
+    // Taking it after the order was given still holds.
+    await h.call("phone/take", {});
+    expect((await h.call("state")).body.phone.mode).toBe("human");
+  });
+
   it("takes two approvals given at once without clashing", async () => {
     const h = await start();
     await h.call("setup", { code: CODE, password: PASSWORD });

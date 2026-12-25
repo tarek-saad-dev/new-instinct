@@ -205,6 +205,8 @@ class Phone:
         self.reason = ""
         self.size = None
         self.labels = {}
+        self.after = None  # the app in front when the agent's last step ended
+        self.work = None   # the allowed app the agent is working in
         threading.Thread(target=self.watch, daemon=True).start()
 
     # connection ------------------------------------------------------------
@@ -354,7 +356,7 @@ class Phone:
     def check_screen(self):
         package, locked = self.foreground()
         if locked:
-            raise PhoneError("phone_locked: the phone is locked. Call phone_takeover so the owner unlocks it.")
+            raise PhoneError("phone_locked: the phone is locked. It needs its PIN or pattern, which only the owner has. Call phone_takeover and say it must be unlocked.")
         v = self.verdict(package)
         if "permissioncontroller" in package:
             raise PhoneError("permission_request: Android is asking for a permission, which only the owner can answer. Call phone_takeover and say so.")
@@ -422,6 +424,34 @@ class Phone:
         return {"ok": True, "app": package, "image_b64": base64.b64encode(jpg).decode(), "format": "jpeg", "mime": "image/jpeg", "width": frame[0], "height": frame[1], "elements": items}
 
     # acting ----------------------------------------------------------------
+    def unlock(self):
+        """Wake a sleeping screen. Android only lets this pass a lock without a PIN or pattern."""
+        if self.foreground()[1]:
+            self.sh("input", "keyevent", KEYS["wake"])
+            self.sh("wm", "dismiss-keyguard")
+            time.sleep(1.5)
+
+    def regain(self):
+        """Someone opened another app between two steps: bring the agent's own app back, and say which it was."""
+        now, locked = self.foreground()
+        if locked or self.after is None or now == self.after or self.verdict(now) == "allowed" or "permissioncontroller" in now:
+            return None
+        self.sh("cmd", "statusbar", "collapse")
+        if self.work and self.verdict(self.work) == "allowed":
+            self.sh("monkey", "-p", self.work, "-c", "android.intent.category.LAUNCHER", "1")
+        else:
+            self.sh("input", "keyevent", KEYS["home"])
+        time.sleep(2)
+        return now
+
+    def settle(self):
+        try:
+            self.after = self.foreground()[0]
+            if self.verdict(self.after) == "allowed":
+                self.work = None if self.after == self.launcher() else self.after
+        except PhoneError:
+            self.after = None
+
     def point(self, v):
         if not (isinstance(v, list) and len(v) == 2 and all(isinstance(i, (int, float)) for i in v)):
             raise PhoneError("a position must be [x, y]")
@@ -496,49 +526,62 @@ class Phone:
         if not owner and self.mode == "human":
             raise PhoneError("human_in_control: the owner holds the phone. End your turn; you will be told when they finish.")
         with self.lock:
-            if name == "key" and a.get("key") in ("home", "wake"):
-                self.sh("input", "keyevent", KEYS[a["key"]])
-            elif name == "open_app":
-                package = str(a.get("package") or "")
-                if not PACKAGE.match(package):
-                    raise PhoneError("package must look like com.example.app")
-                v = self.verdict(package)
-                if not owner and v != "allowed":
-                    raise PhoneError(f"app_locked: {package} can never be opened" if v == "locked" else f"app_not_allowed: ask with phone_request_app for {package} first")
-                if self.foreground()[1] and not owner:
-                    raise PhoneError("phone_locked: the phone is locked. Call phone_takeover so the owner unlocks it.")
-                out = self.sh("monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1")
-                if "No activities found" in out or "aborted" in out:
-                    raise PhoneError("that app is not installed or has no screen")
-                time.sleep(1.5)
-            else:
-                if not owner:
-                    self.check_screen()
-                if name == "screenshot":
-                    pass
-                elif name == "tap":
-                    self.sh("input", "tap", *self.point(a.get("at")))
-                elif name == "long_press":
-                    p = self.point(a.get("at"))
-                    self.sh("input", "swipe", *p, *p, 800)
-                elif name == "swipe":
-                    ms = max(100, min(3000, int(a.get("ms") or 400)))
-                    self.sh("input", "swipe", *self.point(a.get("from")), *self.point(a.get("to")), ms)
-                elif name == "type":
-                    self.type_text(a.get("text"))
-                elif name == "key":
-                    if a.get("key") not in KEYS:
-                        raise PhoneError(f"key must be one of {', '.join(KEYS)}")
-                    self.sh("input", "keyevent", KEYS[a["key"]])
-                elif name == "wait":
-                    time.sleep(max(0, min(30, float(a.get("seconds") or 1))))
-                else:
-                    raise PhoneError("unknown action")
             if owner:
-                return {"ok": True}
-            if name not in ("screenshot", "wait"):
-                time.sleep(1)
-            return self.look()
+                return self.step(name, a, True)
+            try:
+                self.unlock()
+                other = None if name == "open_app" or (name == "key" and a.get("key") in ("home", "wake")) else self.regain()
+                if other:
+                    # The step was meant for the screen before that, so show the screen instead of guessing.
+                    return {**self.look(), "note": f"{other} had come to the front and your app was brought back. Your step was NOT done: look at this screen and do it again if it still fits."}
+                return self.step(name, a, False)
+            finally:
+                self.settle()
+
+    def step(self, name, a, owner):
+        if name == "key" and a.get("key") in ("home", "wake"):
+            self.sh("input", "keyevent", KEYS[a["key"]])
+        elif name == "open_app":
+            package = str(a.get("package") or "")
+            if not PACKAGE.match(package):
+                raise PhoneError("package must look like com.example.app")
+            v = self.verdict(package)
+            if not owner and v != "allowed":
+                raise PhoneError(f"app_locked: {package} can never be opened" if v == "locked" else f"app_not_allowed: ask with phone_request_app for {package} first")
+            if self.foreground()[1] and not owner:
+                raise PhoneError("phone_locked: the phone is locked. Call phone_takeover so the owner unlocks it.")
+            out = self.sh("monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1")
+            if "No activities found" in out or "aborted" in out:
+                raise PhoneError("that app is not installed or has no screen")
+            time.sleep(1.5)
+        else:
+            if not owner:
+                self.check_screen()
+            if name == "screenshot":
+                pass
+            elif name == "tap":
+                self.sh("input", "tap", *self.point(a.get("at")))
+            elif name == "long_press":
+                p = self.point(a.get("at"))
+                self.sh("input", "swipe", *p, *p, 800)
+            elif name == "swipe":
+                ms = max(100, min(3000, int(a.get("ms") or 400)))
+                self.sh("input", "swipe", *self.point(a.get("from")), *self.point(a.get("to")), ms)
+            elif name == "type":
+                self.type_text(a.get("text"))
+            elif name == "key":
+                if a.get("key") not in KEYS:
+                    raise PhoneError(f"key must be one of {', '.join(KEYS)}")
+                self.sh("input", "keyevent", KEYS[a["key"]])
+            elif name == "wait":
+                time.sleep(max(0, min(30, float(a.get("seconds") or 1))))
+            else:
+                raise PhoneError("unknown action")
+        if owner:
+            return {"ok": True}
+        if name not in ("screenshot", "wait"):
+            time.sleep(1)
+        return self.look()
 
     def apps(self):
         out = self.sh("cmd", "package", "query-activities", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER")

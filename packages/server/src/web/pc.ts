@@ -28,7 +28,8 @@ export class PcHub {
   private readonly server = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
   private readonly beat: NodeJS.Timeout;
   readonly lease = new DesktopLease();
-  held: { key?: string; reason: string } | undefined;
+  beforeUse?: (key: string) => Promise<void>;
+  held: { key?: string; reason: string; at?: number } | undefined;
   paused = false;
   /** Programs the computer said are on its list, so an approved one is not asked for twice. */
   private readonly granted = new Set<string>();
@@ -172,8 +173,10 @@ export class PcHub {
   tools(): RegisteredTool[] {
     const meta = { capabilities: ["computer.use" as const], group: "computer" as const };
     const point = (description: string) => Type.Unsafe<[number, number]>({ type: "array", items: { type: "integer" }, minItems: 2, maxItems: 2, description });
-    const leased = (run: (args: any, ctx: ToolContext) => Promise<ToolResultLike>) => async (args: any, ctx: ToolContext): Promise<ToolResultLike> =>
-      this.lease.acquire(ctx.conversationKey) ? run(args, ctx) : { content: [{ type: "text", text: "The computer is in use by another task right now. Queue this work with task_create." }], isError: true };
+    const leased = (run: (args: any, ctx: ToolContext) => Promise<ToolResultLike>) => async (args: any, ctx: ToolContext): Promise<ToolResultLike> => {
+      await this.beforeUse?.(ctx.conversationKey);
+      return this.lease.acquire(ctx.conversationKey) ? run(args, ctx) : { content: [{ type: "text", text: "The computer is in use by another task right now. Queue this work with task_create." }], isError: true };
+    };
     return [
       defineTool({
         name: "pc",
@@ -250,7 +253,7 @@ export class PcHub {
         execute: leased(async (args, ctx) => {
           const r = await this.call("takeover", { reason: args.reason });
           if (r.is_error) return desktopdToolResult(r);
-          this.held = { key: ctx.conversationKey, reason: args.reason };
+          this.held = { key: ctx.conversationKey, reason: args.reason, at: Date.now() };
           return textResult("The owner has the computer now. Tell them what to do in one sentence and end your turn.");
         }),
       }),
