@@ -1,6 +1,5 @@
-import re
 """CI only: runs the phone image against an Android emulator and checks the real behaviour."""
-import base64, json, subprocess, time, urllib.request
+import base64, json, re, subprocess, time, urllib.request
 
 T = "ci-token"
 def sh(*a, **k): return subprocess.run(a, check=True, capture_output=True, text=True, **k).stdout
@@ -61,10 +60,12 @@ adb("shell", "cmd", "statusbar", "collapse"); time.sleep(1)
 call("/takeover", {"reason": "x"}); r = act(action="screenshot"); check("stops while the owner holds it", "human_in_control" in r.get("error", ""), r)
 r = call("/owner/action", {"action": "key", "key": "home"}); check("the owner can act", r.get("ok"), r)
 call("/release", {})
-adb("shell", "input", "keyevent", "26"); time.sleep(3)
-r = act(action="screenshot"); check("wakes a sleeping phone that has no PIN", "image_b64" in r, str(r)[:300])
+adb("shell", "input", "keyevent", "223"); time.sleep(3)
+awake = lambda: "mWakefulness=Awake" in adb("shell", "dumpsys", "power")
+check("the screen is off", not awake())
+r = act(action="screenshot"); check("wakes a sleeping phone that has no PIN", "image_b64" in r and awake(), str({k: v for k, v in r.items() if k != "image_b64"})[:400])
 # Locks with a PIN: the agent must ask, not try.
-adb("shell", "locksettings", "set-pin", "1234"); adb("shell", "input", "keyevent", "26"); time.sleep(2); adb("shell", "input", "keyevent", "224"); time.sleep(2)
+adb("shell", "locksettings", "set-pin", "1234"); adb("shell", "input", "keyevent", "223"); time.sleep(6); adb("shell", "input", "keyevent", "224"); time.sleep(2)
 state = lambda: [l.strip()[:200] for l in str(adb("shell", "dumpsys window; dumpsys window policy")).splitlines() if re.search(r"secure=|eyguardShowing|DreamingLock|mCurrentFocus|showing=", l)][:30]
 before = state()
 for i in range(3):

@@ -28,7 +28,7 @@ class T(unittest.TestCase):
         p.launcher = lambda: "com.home.launcher"
         p.verdict = lambda x: "locked" if m.LOCKED.search(x or "") else "allowed" if x in allowed else "ask"
         p.foreground = lambda: (screens[0], False) if len(screens) == 1 else (screens.pop(0), False)
-        p.sh = lambda *a, **k: sent.append(" ".join(map(str, a))) or ""
+        p.sh = lambda *a, **k: "mWakefulness=Awake" if a == ("dumpsys", "power") else sent.append(" ".join(map(str, a))) or ""
         p.point = lambda v: v
         p.look = lambda *a: {"ok": True}
         return p, sent
@@ -37,7 +37,7 @@ class T(unittest.TestCase):
         for policy, wakes in (("secure=false", True), ("secure=true", False), ("", False), ("secure=false secure=true", False)):
             p, sent = self.regaining(["x.y"], None, None, set())
             p.foreground = lambda: ("x.y", True)
-            p.sh = lambda *a, policy=policy: sent.append(a) or (policy if a[0] == "dumpsys" else "")
+            p.sh = lambda *a, policy=policy: sent.append(a) or ("mWakefulness=Awake" if a[1:] == ("power",) else policy if a[0] == "dumpsys" else "")
             with unittest.mock.patch.object(m.time, "sleep"):
                 p.unlock()
             self.assertEqual(("wm", "dismiss-keyguard") in sent, wakes)
