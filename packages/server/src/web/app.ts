@@ -120,6 +120,33 @@ export function createWebApp(deps: WebDeps) {
     const id = held.key && held.key !== key ? taskIdOf(held.key) : undefined;
     if (id) tasks.displaced(id, "أمر أحدث منك أخد مكان المهمة دي. اكتب «كمّل» لما تحب أرجع لها.");
   };
+  const all = { pc: false, phone: false, ...state.readJson<{ pc?: boolean; phone?: boolean }>("allow-all.json", {}) };
+  const setAll = (which: "pc" | "phone", on: boolean): void => {
+    all[which] = on;
+    state.writeJson("allow-all.json", all);
+    pc.allowAll = all.pc;
+    if (phone) phone.allowAll = all.phone;
+  };
+  setAll("pc", all.pc);
+  /** Open or close everything on a device's list. The device itself keeps its locked kinds locked. */
+  const switchAll = async (which: "pc" | "phone", on: boolean): Promise<Record<string, unknown>> => {
+    const field = which === "pc" ? "app" : "package";
+    const send = (op: string, args?: Record<string, unknown>) => (which === "pc" ? pc.call(op, args) : phone!.client.call(`/${op}`, args));
+    const list = await send("apps");
+    if (list.is_error || !Array.isArray(list.apps)) return list;
+    // Closing takes effect for new requests even if the device drops out half way.
+    if (!on) setAll(which, false);
+    let changed = 0;
+    for (const a of list.apps as Array<Record<string, string>>) {
+      if (a.access !== (on ? "ask" : "allowed")) continue;
+      const r = await send("allow", { [field]: a[field], allowed: on });
+      if (!r.is_error) changed++;
+      else if (/offline|unreachable|not connected/i.test(String(r.error))) return r;
+    }
+    if (on) setAll(which, true);
+    deps.audit.append({ kind: "approval", conversationKey: "dashboard", principal: "owner", detail: { status: on ? "approved" : "revoked", summary: `all ${which} apps`, via: "dashboard" } });
+    return { ok: true, changed };
+  };
   if (phone) phone.beforeUse = async (key) => {
     const held = phoneHeld;
     if (!outranks(held, key)) return;
@@ -329,14 +356,23 @@ export function createWebApp(deps: WebDeps) {
             fs.createReadStream(exe).pipe(res);
             return true;
           }
-          return json(res, 200, parts[1] === "apps" ? await pc.call("apps") : { ...pc.status(), ...(pc.status().online ? { app: await pc.call("status", {}, 5000) } : {}) });
+          return json(res, 200, parts[1] === "apps" ? { ...(await pc.call("apps")), all: all.pc } : { ...pc.status(), ...(pc.status().online ? { app: await pc.call("status", {}, 5000) } : {}) });
         }
         case "POST pc": {
           if (pc.suspicious(ip) && parts[1] !== "release") return json(res, 409, { error: "pc_busy" });
           if (parts[1] === "code") return json(res, 200, { code: pc.newCode() });
-          if (parts[1] === "unpair") pc.unpair();
+          if (parts[1] === "allow-all") {
+            const r = await switchAll("pc", body.allowed === true);
+            return json(res, r.is_error ? 400 : 200, r);
+          }
+          if (parts[1] === "unpair") {
+            setAll("pc", false);
+            pc.unpair();
+          }
           else if (parts[1] === "release") await pc.release(body.success !== false);
           else if (parts[1] === "allow") {
+            // Closing one program means "all" no longer holds.
+            if (body.allowed !== true) setAll("pc", false);
             const r = await pc.call("allow", { app: str(body.app), allowed: body.allowed === true });
             return json(res, r.is_error ? 400 : 200, r);
           } else return json(res, 404, { error: "not found" });
@@ -351,7 +387,7 @@ export function createWebApp(deps: WebDeps) {
             res.end(jpg);
             return true;
           }
-          return json(res, 200, await phone.client.call(parts[1] === "apps" ? "/apps" : "/status"));
+          return json(res, 200, parts[1] === "apps" ? { ...(await phone.client.call("/apps")), all: all.phone } : await phone.client.call("/status"));
         }
         case "POST phone": {
           if (!phone) return json(res, 404, { error: "no phone" });
@@ -373,6 +409,11 @@ export function createWebApp(deps: WebDeps) {
             }
             return json(res, 200, { ok: true });
           }
+          if (verb === "allow-all") {
+            const r = await switchAll("phone", body.allowed === true);
+            return json(res, r.is_error ? 400 : 200, r);
+          }
+          if (verb === "allow" && body.allowed !== true) setAll("phone", false);
           const routes: Record<string, string> = { "tailscale/login": "/tailscale/login", "tailscale/logout": "/tailscale/logout", pair: "/pair", connect: "/connect", disconnect: "/disconnect", keep: "/keep", allow: "/allow", action: "/owner/action" };
           const target = Object.hasOwn(routes, verb) ? routes[verb] : undefined;
           if (!target) return json(res, 404, { error: "not found" });

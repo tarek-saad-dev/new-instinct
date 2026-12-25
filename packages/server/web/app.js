@@ -257,18 +257,25 @@ async function loadPrograms() {
   try {
     const r = await api("pc/apps");
     if (r.is_error) throw new Error(r.error);
-    checklist(box, r.apps.map((a) => ({ id: a.app, access: a.access })), (id, on) => api("pc/allow", { app: id, allowed: on }), "دور على برنامج");
+    checklist(box, r.apps.map((a) => ({ id: a.app, access: a.access })), (id, on) => api("pc/allow", { app: id, allowed: on }), "دور على برنامج", r.all, async (on) => { await api("pc/allow-all", { allowed: on }); await loadPrograms(); });
   } catch (e) { box.textContent = e.message; }
 }
+const ALL_NOTE = "يشمل أي برنامج جديد من غير ما يسألك. المقفول يفضل مقفول.";
 /** A searchable list of apps with a switch each; locked ones cannot be switched on. */
-function checklist(box, items, save, label) {
+function checklist(box, items, save, label, all, saveAll) {
+  const every = h("input", { type: "checkbox", checked: Boolean(all), onchange: async (e) => {
+    const on = e.target.checked;
+    e.target.disabled = true; note.textContent = "بيحفظ…";
+    try { await saveAll(on); toast(on ? "اتفتح الكل" : "اتقفل الكل"); } catch (x) { e.target.checked = !on; e.target.disabled = false; note.textContent = ALL_NOTE; toast(x.message); }
+  } });
+  const note = h("p", { class: "hint" }, ALL_NOTE);
   const order = { allowed: 0, ask: 1, locked: 2 };
   const filter = h("input", { "aria-label": label, placeholder: label, oninput: () => draw() });
   const list = h("ul", { class: "list apps" });
   const draw = () => list.replaceChildren(...items.filter((a) => a.id.toLowerCase().includes(filter.value.trim().toLowerCase())).sort((a, b) => order[a.access] - order[b.access] || a.id.localeCompare(b.id)).map((a) => h("li", {}, h("label", { class: "app" },
-    h("input", { type: "checkbox", checked: a.access === "allowed", disabled: a.access === "locked", onchange: async (e) => { const on = e.target.checked; try { await save(a.id, on); a.access = on ? "allowed" : "ask"; } catch (x) { e.target.checked = !on; toast(x.message); } } }), h("bdi", {}, a.id), a.access === "locked" && h("span", { class: "tag" }, "مقفول")))));
+    h("input", { type: "checkbox", checked: a.access === "allowed", disabled: a.access === "locked", onchange: async (e) => { const on = e.target.checked; try { await save(a.id, on); a.access = on ? "allowed" : "ask"; if (!on) every.checked = false; } catch (x) { e.target.checked = !on; toast(x.message); } } }), h("bdi", {}, a.id), a.access === "locked" && h("span", { class: "tag" }, "مقفول")))));
   draw();
-  box.replaceChildren(filter, list);
+  box.replaceChildren(h("label", { class: "app all" }, every, h("strong", {}, "اسمح بالكل")), note, filter, list);
 }
 
 /* ---------- phone ---------- */
@@ -355,7 +362,7 @@ function phoneBar() {
 }
 async function loadApps() {
   const box = document.getElementById("papps");
-  try { checklist(box, ((await phoneCall("apps")).apps || []).map((a) => ({ id: a.package, access: a.access })), (id, on) => phoneCall("allow", { package: id, allowed: on }), "دور على تطبيق"); } catch (e) { box.textContent = e.message; }
+  try { const r = await phoneCall("apps"); checklist(box, (r.apps || []).map((a) => ({ id: a.package, access: a.access })), (id, on) => phoneCall("allow", { package: id, allowed: on }), "دور على تطبيق", r.all, async (on) => { await phoneCall("allow-all", { allowed: on }); await loadApps(); }); } catch (e) { box.textContent = e.message; }
 }
 
 const MODES = { smart: "اسأل قبل أي تعديل", ask: "اسأل كل مرة", auto: "ماتسألش" };

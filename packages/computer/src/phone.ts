@@ -52,6 +52,8 @@ export class Phone {
   readonly lease = new DesktopLease();
   /** Called before a conversation uses the phone, so a newer order from the owner can take it back. */
   beforeUse?: (key: string) => Promise<void>;
+  /** The owner opened every app that is not locked, so new ones need no question. */
+  allowAll = false;
   constructor(private readonly opts: PhoneOptions) {
     this.client = new PhoneClient(opts);
   }
@@ -107,6 +109,8 @@ export class Phone {
           capabilities: ["computer.use", "phone.app"],
           group: "computer",
           approvalKey: (a) => (isRecord(a) ? a.package : a),
+          // The notification shade shows other apps' codes and messages, so it is never part of "all".
+          alreadyGranted: (a) => this.allowAll && isRecord(a) && a.package !== "com.android.systemui",
           describe: (a) => (isRecord(a) ? `📱 ${String(a.package)} — ${String(a.reason).slice(0, 200)}` : "phone app"),
         },
         // Runs only once the owner has approved this exact call.
