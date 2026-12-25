@@ -109,9 +109,33 @@ export class TaskRunner {
     void this.run(task)
       .catch((err: Error) => this.deps.log(`task ${task.id}: ${err.message}`))
       .finally(() => {
-        this.running = undefined;
+        if (this.running === task.id) this.running = undefined;
         this.kick();
       });
+  }
+  private readonly clocks = new Map<string, { pause: () => void; go: () => void }>();
+  /** The running turn waits for the owner: show it, stop its clock, and let the next task start. */
+  pause(id: string, waitingFor: NonNullable<Task["waitingFor"]>, text?: string): void {
+    const task = this.get(id);
+    if (!task || task.status !== "running") return;
+    this.clocks.get(id)?.pause();
+    Object.assign(task, { status: "waiting", waitingFor });
+    if (text) task.messages.push({ at: this.iso(), from: "agent", text });
+    this.save();
+    this.deps.onSettled?.(task);
+    if (this.running === id) this.running = undefined;
+    this.kick();
+  }
+  /** The same turn goes on. */
+  unpause(id: string, shown?: string): void {
+    const task = this.get(id);
+    if (!task || task.status !== "waiting") return;
+    this.clocks.get(id)?.go();
+    task.status = "running";
+    delete task.waitingFor;
+    if (shown) task.messages.push({ at: this.iso(), from: "owner", text: shown });
+    this.running ??= id;
+    this.save();
   }
   private async run(task: Task): Promise<void> {
     const first = !task.startedAt;
@@ -142,17 +166,27 @@ export class TaskRunner {
     const key = taskKey(task.id);
     this.outcomes.delete(task.id);
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      this.deps.runtime().abort(key);
-    }, this.deps.timeoutMs ?? 45 * 60 * 1000);
+    // Time spent waiting for the owner does not count.
+    let left = this.deps.timeoutMs ?? 45 * 60 * 1000;
+    let since = Date.now();
+    let timer: NodeJS.Timeout;
+    const go = (): void => {
+      since = Date.now();
+      timer = setTimeout(() => {
+        timedOut = true;
+        this.deps.runtime().abort(key);
+      }, left);
+    };
+    go();
+    this.clocks.set(task.id, { go, pause: () => { clearTimeout(timer); left = Math.max(1000, left - (Date.now() - since)); } });
     let result: { text: string; failed: boolean };
     try {
       result = await turn();
     } catch (err) {
       result = { text: (err as Error).message, failed: true };
     } finally {
-      clearTimeout(timer);
+      clearTimeout(timer!);
+      this.clocks.delete(task.id);
     }
     if (timedOut) result = { text: "The task ran past its time limit and was stopped.", failed: true };
     this.deps.onIdle?.(key);
@@ -192,6 +226,8 @@ export class TaskRunner {
   /** A newer order took what this task was waiting for; it goes on when the owner says so. */
   displaced(id: string, text: string): void {
     const task = this.get(id);
+    // A turn that is still open ends by itself and must not look finished.
+    if (this.clocks.has(id)) this.outcomes.set(id, "waiting");
     if (!task || task.status !== "waiting") return;
     task.waitingFor = "answer";
     task.messages.push({ at: this.iso(), from: "agent", text });

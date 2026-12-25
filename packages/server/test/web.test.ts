@@ -20,9 +20,10 @@ interface FakeDesktop {
   url: string;
   mode: string;
   calls: string[];
+  screen: Record<string, unknown>;
 }
 async function fakeDesktop(): Promise<FakeDesktop> {
-  const d: FakeDesktop = { url: "", mode: "agent", calls: [] };
+  const d: FakeDesktop = { url: "", mode: "agent", calls: [], screen: { ok: true } };
   const s = http.createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
@@ -35,6 +36,7 @@ async function fakeDesktop(): Promise<FakeDesktop> {
       if (req.url === "/takeover") d.mode = "human";
       if (req.url === "/takeover/finish") d.mode = "agent";
       if (req.url === "/exec") return reply({ exit_code: 0, output: "hi from desktop" });
+      if (req.url === "/action") return reply(d.screen);
       reply({ ok: true, mode: d.mode });
     });
   });
@@ -156,7 +158,7 @@ describe("chat and tasks", () => {
     const send = defineTool({ name: "send_mail", label: "s", description: "s", parameters: Type.Object({ to: Type.String() }), meta: { capabilities: ["email.send"], group: "apps", describe: () => "email to x@y.z" }, execute: async () => { ran++; return "sent"; } });
     (h.app.runtime as any).deps.registry.register(send);
     const callIt = () => fauxAssistantMessage([fauxToolCall("send_mail", { to: "x@y.z" })], { stopReason: "toolUse" });
-    h.faux.setResponses([callIt(), fauxAssistantMessage("waiting for your approval"), callIt(), fauxAssistantMessage("sent it")]);
+    h.faux.setResponses([callIt(), fauxAssistantMessage("sent it")]);
     const id = (await h.call("tasks", { prompt: "mail them" })).body.id;
     const t = await task(h, id, "waiting");
     expect(t.waitingFor).toBe("approval");
@@ -187,7 +189,6 @@ describe("chat and tasks", () => {
     await h.call("setup", { code: CODE, password: PASSWORD });
     h.faux.setResponses([
       fauxAssistantMessage([fauxToolCall("request_takeover", { reason: "سجل دخول" })], { stopReason: "toolUse" }),
-      fauxAssistantMessage("محتاجك تسجل دخول"),
       fauxAssistantMessage("كملت"),
     ]);
     const id = (await h.call("tasks", { prompt: "login" })).body.id;
@@ -202,7 +203,7 @@ describe("chat and tasks", () => {
     const h = await start();
     await h.call("setup", { code: CODE, password: PASSWORD });
     const ask = () => fauxAssistantMessage([fauxToolCall("phone_request_app", { package: "com.whatsapp", reason: "ارد على رسالة" })], { stopReason: "toolUse" });
-    h.faux.setResponses([ask(), fauxAssistantMessage("مستني"), ask(), fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "افتح القفل" })], { stopReason: "toolUse" }), fauxAssistantMessage("افتحه"), fauxAssistantMessage("تمام")]);
+    h.faux.setResponses([ask(), fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "افتح القفل" })], { stopReason: "toolUse" }), fauxAssistantMessage("تمام")]);
     const id = (await h.call("tasks", { prompt: "رد" })).body.id;
     await task(h, id, "waiting");
     expect(h.desktop.calls.some((c) => c.includes("/allow"))).toBe(false);
@@ -237,12 +238,10 @@ describe("chat and tasks", () => {
     });
     cleanups.push(() => ws.terminate());
     await until(async () => (await h.call("state")).body.pc.online);
-    let said = 0;
-    // The model words its reason differently the second time; the approval must still count.
-    const ask = () => fauxAssistantMessage([fauxToolCall("pc_command", { command: "Get-Date", why: `التاريخ ${++said}` })], { stopReason: "toolUse" });
+    const ask = () => fauxAssistantMessage([fauxToolCall("pc_command", { command: "Get-Date", why: "التاريخ" })], { stopReason: "toolUse" });
     h.faux.setResponses([
-      fauxAssistantMessage([fauxToolCall("pc", { action: "screenshot" })], { stopReason: "toolUse" }), ask(), fauxAssistantMessage("مستني"),
-      ask(), fauxAssistantMessage([fauxToolCall("pc_takeover", { reason: "سجل دخول" })], { stopReason: "toolUse" }), fauxAssistantMessage("سجل"), fauxAssistantMessage("تمام"),
+      fauxAssistantMessage([fauxToolCall("pc", { action: "screenshot" })], { stopReason: "toolUse" }), ask(),
+      fauxAssistantMessage([fauxToolCall("pc_takeover", { reason: "سجل دخول" })], { stopReason: "toolUse" }), fauxAssistantMessage("تمام"),
     ]);
     const id = (await h.call("tasks", { prompt: "على جهازي" })).body.id;
     await task(h, id, "waiting");
@@ -268,9 +267,9 @@ describe("chat and tasks", () => {
     const calls = () => h.desktop.calls.filter((c) => /takeover|release|action/.test(c)).map((c) => c.split(" ")[1]);
     const settled = () => until(async () => { const s = (await h.call("state")).body; return !s.chat.busy && s; });
     // The agent asked for a step on the phone; no button is pressed, the owner just answers.
-    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "افتح القفل" })], { stopReason: "toolUse" }), fauxAssistantMessage("افتح القفل"), use(), fauxAssistantMessage("كملت")]);
+    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "افتح القفل" })], { stopReason: "toolUse" }), fauxAssistantMessage("كملت")]);
     await h.call("chat", { text: "على الموبايل" });
-    expect((await settled()).phone).toMatchObject({ mode: "human", reason: "افتح القفل" });
+    expect((await until(async () => { const s = (await h.call("state")).body; return s.chat.waiting && s; })).phone).toMatchObject({ mode: "human", reason: "افتح القفل" });
     await new Promise((r) => setTimeout(r, 5));
     await h.call("chat", { text: "اتفضل" });
     const s = await settled();
@@ -278,7 +277,7 @@ describe("chat and tasks", () => {
     expect(s.phone.mode).toBe("agent");
     expect(s.chat.lines.map((l: any) => l.text)).toContain("اتفضل");
     // A task waiting for the phone steps aside for a newer order in the chat.
-    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "الكود" })], { stopReason: "toolUse" }), fauxAssistantMessage("الكود"), use(), fauxAssistantMessage("تمام")]);
+    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "الكود" })], { stopReason: "toolUse" }), use(), fauxAssistantMessage("تمام"), fauxAssistantMessage("وقفت")]);
     const id = (await h.call("tasks", { prompt: "على الموبايل" })).body.id;
     expect((await task(h, id, "waiting")).waitingFor).toBe("phone");
     await new Promise((r) => setTimeout(r, 5));
@@ -320,9 +319,11 @@ describe("chat and tasks", () => {
     expect((await quiet()).approvals).toEqual([]);
     expect(access).toMatchObject({ NewApp: "allowed", PowerShell: "locked" });
     // A command still asks each time.
-    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("pc_command", { command: "dir", why: "x" })], { stopReason: "toolUse" }), fauxAssistantMessage("مستني")]);
+    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("pc_command", { command: "dir", why: "x" })], { stopReason: "toolUse" }), fauxAssistantMessage("ماشي")]);
     await h.call("chat", { text: "نفذ" });
-    expect((await quiet()).approvals).toHaveLength(1);
+    expect((await until(async () => { const s = (await h.call("state")).body; return s.chat.waiting && s; })).approvals).toHaveLength(1);
+    await h.call("chat", { text: "لا" });
+    expect((await quiet()).approvals).toEqual([]);
     // Closing one ends "all".
     (h.app.web!.pc as any).lastAction = 0;
     await h.call("pc/allow", { app: "Edge", allowed: false });
@@ -331,7 +332,7 @@ describe("chat and tasks", () => {
     expect(Object.values(access).filter((a) => a === "allowed")).toEqual([]);
   });
 
-  it("takes two approvals given at once without clashing", async () => {
+  it("takes approvals one after the other in the same turn", async () => {
     const h = await start();
     await h.call("setup", { code: CODE, password: PASSWORD });
     const token = h.app.web!.pc.pair(h.app.web!.pc.newCode(), "PC")!;
@@ -340,19 +341,82 @@ describe("chat and tasks", () => {
     ws.on("message", (d) => { const m = JSON.parse(String(d)); if (m.op === "allow") allowed.push(m.args.app); ws.send(JSON.stringify({ id: m.id, result: { ok: true } })); });
     cleanups.push(() => ws.terminate());
     await until(async () => (await h.call("state")).body.pc.online);
-    const want = (app: string, n: number) => fauxToolCall("pc_request_app", { app, reason: `سبب ${n}` });
-    h.faux.setResponses([
-      fauxAssistantMessage([want("Microsoft Edge", 1), want("Notepad", 1)], { stopReason: "toolUse" }), fauxAssistantMessage("مستني"),
-      fauxAssistantMessage([want("Microsoft Edge", 2), want("Notepad", 2)], { stopReason: "toolUse" }), fauxAssistantMessage("فتحت الاتنين"),
-      fauxAssistantMessage([want("Notepad", 3)], { stopReason: "toolUse" }), fauxAssistantMessage("تمام"),
-    ]);
+    const want = (app: string) => fauxToolCall("pc_request_app", { app, reason: "سبب" });
+    h.faux.setResponses([fauxAssistantMessage([want("Microsoft Edge"), want("Notepad")], { stopReason: "toolUse" }), fauxAssistantMessage([want("Notepad")], { stopReason: "toolUse" }), fauxAssistantMessage("تمام")]);
     await h.call("chat", { text: "على جهازي" });
-    const pending = await until(async () => { const s = (await h.call("state")).body; return !s.chat.busy && s.approvals.length === 2 && s.approvals; });
-    await Promise.all(pending.map((a: any) => h.call(`approvals/${a.token}`, { approved: true })));
-    const s = await until(async () => { const x = (await h.call("state")).body; return !x.chat.busy && x.chat.lines.at(-1).text === "تمام" && x; });
-    expect(allowed.slice(0, 2).sort()).toEqual(["Microsoft Edge", "Notepad"]);
-    expect(s.approvals).toEqual([]);
+    for (const app of ["Edge", "Notepad"]) {
+      const [a] = await until(async () => { const s = (await h.call("state")).body; return s.approvals[0]?.summary.includes(app) && s.approvals; });
+      await h.call(`approvals/${a.token}`, { approved: true });
+    }
+    const s = await until(async () => { const x = (await h.call("state")).body; return !x.chat.busy && x; });
+    expect(s.chat.lines.at(-1).text).toBe("تمام");
+    expect(allowed.slice(0, 2)).toEqual(["Microsoft Edge", "Notepad"]);
+    expect(h.faux.state.callCount).toBe(3);
     expect(JSON.stringify(s.chat.lines)).not.toContain("busy");
+  });
+
+  it("keeps the turn open while the owner does a step, and spends nothing on the model meanwhile", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    let seen = "";
+    h.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "اكتب الباسورد" })], { stopReason: "toolUse" }),
+      (ctx: any) => { seen = JSON.stringify(ctx.messages.at(-1)); return fauxAssistantMessage("خلصت المهمة"); },
+      fauxAssistantMessage("المهمة التانية"),
+    ]);
+    const a = (await h.call("tasks", { prompt: "حساب جديد" })).body.id;
+    expect((await task(h, a, "waiting")).waitingFor).toBe("phone");
+    expect(h.faux.state.callCount).toBe(1);
+    // Done, but the screen is still one the agent may not see: it keeps waiting without asking the model.
+    h.desktop.screen = { error: "app_locked: closed", is_error: true };
+    await h.call("phone/release", { success: true });
+    const again = await until(async () => { const t = (await h.call(`tasks/${a}`)).body; return t.status === "waiting" && t.messages.filter((m: any) => m.from === "agent").length === 2 && t; });
+    expect(again.messages.at(-1).text).toContain("مقفولة");
+    expect((await h.call("state")).body.phone).toMatchObject({ mode: "human", task: a });
+    expect(h.faux.state.callCount).toBe(1);
+    h.desktop.screen = { ok: true, app: "com.google.gm" };
+    // "Done" in the chat reaches the task that waits.
+    await h.call("chat", { text: "خلصت" });
+    expect((await task(h, a, "done")).messages.at(-1).text).toBe("خلصت المهمة");
+    expect(seen).toContain("com.google.gm");
+    expect(seen).toContain("do not start over");
+    expect(h.faux.state.callCount).toBe(2);
+    expect((await h.call("state")).body.phone.mode).toBe("agent");
+  });
+
+  it("starts the next task while one waits, passes the owner's words on, and frees the device when stopped", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    let seen = "";
+    const ask = () => fauxAssistantMessage([fauxToolCall("request_takeover", { reason: "سجل دخول" })], { stopReason: "toolUse" });
+    h.faux.setResponses([ask(), fauxAssistantMessage("التانية"), (ctx: any) => { seen = JSON.stringify(ctx.messages.at(-1)); return fauxAssistantMessage("بحساب الشغل"); }, ask()]);
+    const a = (await h.call("tasks", { prompt: "a" })).body.id;
+    await task(h, a, "waiting");
+    await task(h, (await h.call("tasks", { prompt: "b" })).body.id, "done");
+    await h.call(`tasks/${a}/reply`, { text: "استخدم حساب الشغل" });
+    await task(h, a, "done");
+    expect(seen).toContain("استخدم حساب الشغل");
+    const c = (await h.call("tasks", { prompt: "c" })).body.id;
+    await task(h, c, "waiting");
+    await h.call(`tasks/${c}/cancel`, {});
+    await until(async () => (await h.call("state")).body.desktop.mode === "agent");
+    expect((await h.call(`tasks/${c}`)).body.status).toBe("cancelled");
+  });
+
+  it("still continues after a restart in the middle of a wait", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: "echo step-one" })], { stopReason: "toolUse" }), fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "الكود" })], { stopReason: "toolUse" })]);
+    const id = (await h.call("tasks", { prompt: "x" })).body.id;
+    await task(h, id, "waiting");
+    const again = await start({ dir: h.dir });
+    await again.call("login", { password: PASSWORD });
+    let seen = "";
+    again.faux.setResponses([(ctx: any) => { seen = JSON.stringify(ctx.messages); return fauxAssistantMessage("كملت"); }]);
+    expect((await again.call(`tasks/${id}`)).body).toMatchObject({ status: "waiting", waitingFor: "phone" });
+    await again.call("phone/release", { success: true });
+    await task(again, id, "done");
+    expect(seen).toContain("step-one");
   });
 
   it("reports failures, stops at the daily budget and marks interrupted work after a restart", async () => {

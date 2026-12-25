@@ -38,6 +38,11 @@ export class WebChat {
     this.saved.lines = this.saved.lines.slice(-500);
     this.state.writeJson(FILE, this.saved);
   }
+  /** What the owner wrote to a turn that is waiting for it. */
+  answer(text: string): void {
+    this.orderedAt = Date.now();
+    this.add("owner", text);
+  }
   /** Show the owner's line now; the reply is added when it is ready. */
   send(text: string, shown = text): void {
     this.orderedAt = Date.now();

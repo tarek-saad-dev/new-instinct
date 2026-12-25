@@ -85,6 +85,12 @@ export interface RuntimeDeps {
    */
   onOwnerMessage?: (text: string, originKey: string) => boolean;
   onChatReply?: (conversationKey: string, text: string) => boolean;
+  /**
+   * Holds the turn open until the owner answers an approval, for places where they can answer at once.
+   * Undefined (or "later"): the turn ends and the answer starts a new one. A `text` answer is what the
+   * owner wrote instead of deciding; it never counts as an approval.
+   */
+  waitForOwner?: (approval: Approval, signal?: AbortSignal) => Promise<"approved" | "denied" | "later" | { text: string } | undefined>;
   a2aStore?: A2AStore;
   loadA2ATask?: (taskId: string) => Promise<unknown>;
 }
@@ -362,9 +368,17 @@ export class AgentRuntime {
       getApiKey: this.deps.getApiKey,
       toolExecution: "sequential",
       transformContext: async (messages) => trimContext(messages, this.now()),
-      beforeToolCall: async ({ toolCall, args }) => this.guard(conv, toolCall.name, args),
-      afterToolCall: async ({ toolCall, args, isError, result }) => {
+      beforeToolCall: async ({ toolCall, args }, signal) => this.guard(conv, toolCall.name, args, signal),
+      afterToolCall: async ({ toolCall, args, isError, result }, signal) => {
         this.recordToolCall(conv, toolCall.name, args, isError, result?.content);
+        if (toolCall.name === "ask_owner" && !isError) {
+          const asked = this.deps.approvals.pending().filter((a) => a.conversationKey === conv.key && a.capability === "owner.relay").at(-1);
+          const answer = asked && (await this.deps.waitForOwner?.(asked, signal));
+          if (answer && answer !== "later") {
+            const text = typeof answer === "object" ? `The owner answered in words: "${answer.text}". Follow that.` : `The owner ${answer}: ${asked.summary}. Continue from where you are.`;
+            return { content: [{ type: "text", text }] };
+          }
+        }
         return undefined;
       },
     });
@@ -604,6 +618,11 @@ export class AgentRuntime {
     return true;
   }
 
+  /** Save a conversation in the middle of its turn, so a restart does not lose what it did so far. */
+  checkpoint(key: string): void {
+    this.conversations.get(key)?.persist();
+  }
+
   /** Give live conversations the registry's current tools, after a connector was added or removed. */
   rebindTools(): void {
     for (const conv of this.conversations.values()) conv.agent.state.tools = this.bindTools(conv);
@@ -749,7 +768,7 @@ export class AgentRuntime {
     }
   }
 
-  private async guard(conv: Conversation, toolName: string, args: unknown): Promise<BeforeToolCallResult | undefined> {
+  private async guard(conv: Conversation, toolName: string, args: unknown, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
     if (conv.channel === "a2a") {
       try { await this.assertA2AActive(conv); }
       catch (error) {
@@ -813,6 +832,13 @@ export class AgentRuntime {
       audit.append({ kind: "approval", conversationKey: conv.key, principal: principal.id, detail: { token: approval.token, status: "pending", summary: approval.summary, tool: toolName } });
       await this.sendToOwner(approvalText(approval, principal, config), this.ownerPrincipal(), conv.key, { approvalToken: approval.token });
     }
+    const answer = await this.deps.waitForOwner?.(approval, signal);
+    if (answer === "approved") {
+      audit.append({ kind: "policy", conversationKey: conv.key, principal: principal.id, detail: { tool: toolName, outcome: "allow", reason: `owner approved ${approval.token}: ${approval.summary}` } });
+      return undefined;
+    }
+    if (answer === "denied") return { block: true, reason: `The owner declined: ${approval.summary}. Do not ask for the same thing again. Continue without it, or explain what is left undone.` };
+    if (typeof answer === "object") return { block: true, reason: `This did NOT run. The owner wrote instead of approving: "${answer.text}". Follow that.` };
     return {
       block: true,
       reason:
