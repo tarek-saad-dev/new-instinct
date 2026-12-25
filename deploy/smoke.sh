@@ -36,5 +36,7 @@ if(!["NeedsLogin","Running","Stopped","NoState"].includes(s.tailscale.state))thr
 ip=$(docker inspect "$(dc ps -q phone)" -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
 dc exec -T desktop bash -c "! getent hosts phone && ! (timeout 4 bash -c 'exec 3<>/dev/tcp/$ip/5921') 2>/dev/null"
 echo "PASS phone service up and out of the browser container's reach"
+dc exec -T agent node -e 'const b=require("fs").readFileSync("/app/windows/InstinctDesktop.exe");if(b.length<30000||b.toString("latin1",0,2)!=="MZ")process.exit(1)'
+echo "PASS Windows program ready to download"
 dc logs desktop 2>&1 | grep -m1 'chromium sandbox' | sed 's/^[^[]*/INFO /'
 dc exec -T desktop pgrep -f user-data-dir >/dev/null && echo "PASS chromium running"

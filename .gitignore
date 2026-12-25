@@ -12,3 +12,5 @@ coverage/
 .pnpm-store/
 .local/
 __pycache__/
+windows/obj/
+windows/bin/

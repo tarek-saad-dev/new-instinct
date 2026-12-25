@@ -1,7 +1,7 @@
 const $app = document.getElementById("app");
-const VIEWS = [["chat", "الشات"], ["tasks", "المهام"], ["browser", "المتصفح"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
+const VIEWS = [["chat", "الشات"], ["tasks", "المهام"], ["browser", "المتصفح"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
 const STATUS = { queued: "في الطابور", running: "شغال", waiting: "مستنيك", done: "خلص", failed: "فشل", cancelled: "اتلغى", interrupted: "اتقطع" };
-const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", answer: "مستني ردك" };
+const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", pc: "محتاجك على جهازك", answer: "مستني ردك" };
 let S = null, view = "chat", openTask = null, rfb = null, timer = null, drafts = { chat: "" };
 
 /** Element builder. Text always goes through textContent, so nothing from the agent is parsed as HTML. */
@@ -35,7 +35,7 @@ async function api(path, body) {
 const act = (fn, done) => async (e) => {
   const b = e?.currentTarget;
   if (b?.tagName === "BUTTON") b.disabled = true;
-  try { await fn(e); if (done) toast(done); await refresh(); } catch (err) { toast(`ماتمش: ${err.message}`); } finally { if (b?.tagName === "BUTTON") b.disabled = false; }
+  try { await fn(e); if (done) toast(done); await refresh(); } catch (err) { toast(err.message === "pc_busy" ? "الوكيل شغال على جهازك. استنى 5 ثواني وجرب تاني." : `ماتمش: ${err.message}`); } finally { if (b?.tagName === "BUTTON") b.disabled = false; }
 };
 const when = (iso) => { const d = new Date(iso); return d.toLocaleString("ar-EG", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }); };
 /** **bold**, `code` and links; everything else is plain text. */
@@ -75,7 +75,7 @@ function frame() {
 function go(v, task = null) {
   view = v; openTask = task;
   if (rfb) { rfb.disconnect(); rfb = null; }
-  sig = {}; phoneShown = null;
+  sig = {}; phoneShown = null; pcCode = null;
   document.getElementById("view").replaceChildren();
   paint();
 }
@@ -92,16 +92,17 @@ function paint() {
   const active = S.tasks.filter((t) => ["queued", "running"].includes(t.status)).length;
   const waiting = S.tasks.filter((t) => t.status === "waiting").length;
   const human = S.desktop?.mode === "human";
+  const pcHeld = S.pc?.held && S.pc.reason;
   const held = S.phone?.mode === "human" && S.phone.reason;
-  when_changed("nav", [view, active, waiting, human, held, S.usage, S.name], () => {
+  when_changed("nav", [view, active, waiting, human, held, pcHeld, S.usage, S.name], () => {
     document.getElementById("nav").replaceChildren(
       h("div", { class: "brand" }, S.name),
       ...VIEWS.map(([id, label]) => h("button", { "aria-current": id === view ? "page" : undefined, onclick: () => go(id) }, label,
         id === "tasks" && (waiting ? h("span", { class: "count warn", title: "مستنياك" }, String(waiting)) : active ? h("span", { class: "count" }, String(active)) : null),
-        ((id === "browser" && human) || (id === "phone" && held)) && h("span", { class: "count warn" }, "!"))),
+        ((id === "browser" && human) || (id === "phone" && held) || (id === "pc" && pcHeld)) && h("span", { class: "count warn" }, "!"))),
       h("div", { class: "foot" }, "صرف النهارده ", h("bdi", { dir: "ltr" }, `$${S.usage.usd.toFixed(2)} / $${S.usage.limit}`)));
   });
-  when_changed("banners", [S.approvals, S.desktop?.mode, S.desktop?.reason, held, S.hasKey, view], () => {
+  when_changed("banners", [S.approvals, S.desktop?.mode, S.desktop?.reason, held, pcHeld, S.hasKey, view], () => {
     document.getElementById("banners").replaceChildren(
       ...(!S.hasKey ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "ناقص مفتاح DeepSeek. "), "من غيره الوكيل مش هيرد."), view !== "settings" && h("button", { class: "main", onclick: () => go("settings") }, "ضيف المفتاح"))] : []),
       ...S.approvals.map((a) => h("div", { class: "banner" },
@@ -109,9 +110,10 @@ function paint() {
         h("button", { class: "main", onclick: act(() => api(`approvals/${a.token}`, { approved: true }), "تمت الموافقة") }, "موافق"),
         h("button", { onclick: act(() => api(`approvals/${a.token}`, { approved: false }), "اترفض") }, "ارفض"))),
       ...(human && S.desktop.reason && view !== "browser" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك في المتصفح: "), h("bdi", {}, S.desktop.reason)), h("button", { class: "main", onclick: () => go("browser") }, "افتح المتصفح"))] : []),
-      ...(held && view !== "phone" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على الموبايل: "), h("bdi", {}, held)), h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"))] : []));
+      ...(held && view !== "phone" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على الموبايل: "), h("bdi", {}, held)), h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"))] : []),
+      ...(pcHeld ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على جهازك: "), h("bdi", {}, pcHeld)), h("button", { class: "main", onclick: act(() => api("pc/release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), h("button", { onclick: act(() => api("pc/release", { success: false })) }, "ماينفعش"))] : []));
   });
-  ({ chat: chatView, tasks: tasksView, browser: browserView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
+  ({ chat: chatView, tasks: tasksView, browser: browserView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
 }
 
 function chatView(root) {
@@ -222,8 +224,55 @@ async function connect() {
   rfb.addEventListener("disconnect", () => { if (rfb === mine && view === "browser") { rfb = null; setTimeout(() => view === "browser" && !rfb && connect(), 2000); } });
 }
 
+/* ---------- the owner's computer ---------- */
+let pcCode = null;
+function pcView(root) {
+  root.className = "view";
+  const p = S.pc || {};
+  if (root.dataset.view !== "pc" || !root.firstChild) { root.dataset.view = "pc"; root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "الكمبيوتر بتاعك"), h("div", { id: "pcbox" }))); }
+  if (p.paired && p.online) pcCode = null;
+  when_changed("pc", [p.paired, p.online, p.paused, p.name, p.holder, pcCode], () => {
+    const box = document.getElementById("pcbox");
+    const install = [
+      h("div", { class: "panel" }, h("h3", {}, "1. نزّل البرنامج على جهازك"), h("a", { class: "btn", href: "/api/pc/download", download: "InstinctDesktop.exe" }, "نزّل لويندوز"),
+        h("p", { class: "hint" }, "افتح الملف بعد التنزيل. ويندوز هيحذرك لأن البرنامج مش موقّع من شركة: دوس ", h("bdi", {}, "More info"), " وبعدها ", h("bdi", {}, "Run anyway"), ".")),
+      h("div", { class: "panel" }, h("h3", {}, "2. اكتب الكود ده في البرنامج"), pcCode ? [h("p", { class: "code", dir: "ltr" }, pcCode), h("p", { class: "hint" }, "الكود شغال 10 دقايق ولمرة واحدة.")] : h("button", { class: "main", onclick: act(async () => { pcCode = (await api("pc/code", {})).code; }) }, "هات كود"))];
+    const unpair = h("button", { class: "quiet bad", onclick: () => confirm("تفصل الجهاز ده؟") && act(() => api("pc/unpair", {}))() }, "افصل الجهاز");
+    if (!p.paired) return box.replaceChildren(...install);
+    box.replaceChildren(
+      h("div", { class: "panel" }, h("div", { class: "row" }, h("strong", {}, h("bdi", {}, p.name)), h("span", { class: `tag ${p.online && !p.paused ? "connected" : "waiting"}` }, !p.online ? "مش متصل" : p.paused ? "متوقف" : p.holder ? "الوكيل شغال عليه" : "متوصل"), h("span", { class: "space" }), unpair),
+        h("p", { class: "hint" }, !p.online ? "افتح Instinct Desktop على الجهاز." : p.paused ? "شغّله من البرنامج أو Ctrl + Alt + Q." : "قول للوكيل في الشات أو المهام: «على جهازي…». حرّك الماوس في أي لحظة عشان تمسكه.")),
+      ...(p.online ? [h("details", { class: "panel", ontoggle: (e) => { if (e.target.open) loadPrograms(); } }, h("summary", {}, "البرامج المسموحة للوكيل"), h("p", { class: "hint" }, "الوكيل مايشوفش غير نافذة البرنامج المسموح. برامج الباسوردات والأوامر والإعدادات مقفولة دايمًا."), h("div", { id: "programs" }, "بيحمّل…"))] : []),
+      h("figure", { id: "pcfig", hidden: true }, h("img", { id: "pcpic", alt: "آخر نافذة شافها الوكيل" }), h("figcaption", { class: "hint" }, "آخر حاجة شافها الوكيل على جهازك")),
+      ...(p.online ? [] : [h("details", { class: "panel" }, h("summary", {}, "توصيل جهاز تاني أو من جديد"), ...install)]));
+  });
+  const pic = document.getElementById("pcpic");
+  if (pic && p.picture && Date.now() - (pcView.at || 0) > 2500) {
+    pcView.at = Date.now();
+    fetch("/api/pc/picture").then((r) => (r.ok ? r.blob() : null)).then((b) => { if (!b || !pic.isConnected) return; const old = pic.src; pic.src = URL.createObjectURL(b); if (old) URL.revokeObjectURL(old); document.getElementById("pcfig").hidden = false; }).catch(() => {});
+  }
+}
+async function loadPrograms() {
+  const box = document.getElementById("programs");
+  try {
+    const r = await api("pc/apps");
+    if (r.is_error) throw new Error(r.error);
+    checklist(box, r.apps.map((a) => ({ id: a.app, access: a.access })), (id, on) => api("pc/allow", { app: id, allowed: on }), "دور على برنامج");
+  } catch (e) { box.textContent = e.message; }
+}
+/** A searchable list of apps with a switch each; locked ones cannot be switched on. */
+function checklist(box, items, save, label) {
+  const order = { allowed: 0, ask: 1, locked: 2 };
+  const filter = h("input", { "aria-label": label, placeholder: label, oninput: () => draw() });
+  const list = h("ul", { class: "list apps" });
+  const draw = () => list.replaceChildren(...items.filter((a) => a.id.toLowerCase().includes(filter.value.trim().toLowerCase())).sort((a, b) => order[a.access] - order[b.access] || a.id.localeCompare(b.id)).map((a) => h("li", {}, h("label", { class: "app" },
+    h("input", { type: "checkbox", checked: a.access === "allowed", disabled: a.access === "locked", onchange: async (e) => { const on = e.target.checked; try { await save(a.id, on); a.access = on ? "allowed" : "ask"; } catch (x) { e.target.checked = !on; toast(x.message); } } }), h("bdi", {}, a.id), a.access === "locked" && h("span", { class: "tag" }, "مقفول")))));
+  draw();
+  box.replaceChildren(filter, list);
+}
+
 /* ---------- phone ---------- */
-let phoneShown = null, phoneApps = null;
+let phoneShown = null;
 const PHONE_ERR = [[/pairing failed|Unable to start pairing|protocol fault/i, "الربط مانجحش. اتأكد من الرقم والكود، والشاشة لسه مفتوحة على الموبايل."], [/6 digits/, "كود الربط 6 أرقام."], [/unauthorized/, "وافق على الرسالة اللي ظهرت على الموبايل وجرب تاني."], [/could not connect|did not answer/, "ماعرفش يوصل. اتأكد إن Wireless debugging وTailscale شغالين، وإن الرقم هو اللي ظاهر دلوقتي."], [/fixed port/, "الموبايل ده مابيدعمش التثبيت. الاتصال العادي لسه شغال."], [/port is not valid|Tailscale address/, "الرقم أو العنوان مش مظبوط."], [/stays locked/, "النوع ده من التطبيقات مقفول دايمًا."]];
 const phoneCall = async (path, body) => { try { return await api(`phone/${path}`, body); } catch (e) { throw new Error(PHONE_ERR.find(([r]) => r.test(e.message))?.[1] || e.message); } };
 async function phoneView(root) {
@@ -306,14 +355,7 @@ function phoneBar() {
 }
 async function loadApps() {
   const box = document.getElementById("papps");
-  try { phoneApps = (await phoneCall("apps")).apps || []; } catch (e) { box.textContent = e.message; return; }
-  const order = { allowed: 0, ask: 1, locked: 2 };
-  const filter = h("input", { "aria-label": "دور على تطبيق", placeholder: "دور على تطبيق", dir: "ltr", oninput: () => draw() });
-  const list = h("ul", { class: "list apps" });
-  const draw = () => list.replaceChildren(...phoneApps.filter((a) => a.package.toLowerCase().includes(filter.value.trim().toLowerCase())).sort((a, b) => order[a.access] - order[b.access] || a.package.localeCompare(b.package)).map((a) => h("li", {}, h("label", { class: "app" },
-    h("input", { type: "checkbox", checked: a.access === "allowed", disabled: a.access === "locked", onchange: async (e) => { const on = e.target.checked; try { await phoneCall("allow", { package: a.package, allowed: on }); a.access = on ? "allowed" : "ask"; } catch (x) { e.target.checked = !on; toast(x.message); } } }), h("bdi", { dir: "ltr" }, a.package), a.access === "locked" && h("span", { class: "tag" }, "مقفول")))));
-  draw();
-  box.replaceChildren(filter, list);
+  try { checklist(box, ((await phoneCall("apps")).apps || []).map((a) => ({ id: a.package, access: a.access })), (id, on) => phoneCall("allow", { package: id, allowed: on }), "دور على تطبيق"); } catch (e) { box.textContent = e.message; }
 }
 
 const MODES = { smart: "اسأل قبل أي تعديل", ask: "اسأل كل مرة", auto: "ماتسألش" };
