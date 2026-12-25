@@ -20,6 +20,7 @@ for _ in range(40):
     try:
         call("/health"); break
     except OSError: time.sleep(1)
+adb("shell", "settings", "put", "system", "screen_off_timeout", "600000")
 adb("shell", "settings", "put", "global", "hide_error_dialogs", "1")  # the runner is slow enough for "not responding" boxes
 adb("shell", "input", "keyevent", "82"); adb("shell", "input", "keyevent", "3")
 r = call("/connect", {"host": "127.0.0.1", "port": 5555}); check("connects", "error" not in r, r)
@@ -114,4 +115,5 @@ home = [e["text"] for e in act(action="screenshot")["elements"]]
 call("/takeover", {"reason": ""}); head, parts = live(9, swipe); call("/release", {})
 check("a finger on the live screen moves it", len(parts) > quiet + 8, (quiet, len(parts)))
 check("fingers do nothing unless the owner holds the phone", before == home and len(home) > 3, (before, home))
+call("/disconnect", {}); check("the owner's own screen timeout is put back", timeout() == "600000", timeout())
 sh("docker", "rm", "-f", "phone-ci")
