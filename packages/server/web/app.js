@@ -292,7 +292,7 @@ async function phoneView(root) {
     if (view !== "phone") return;
     const t = p.tailscale || {};
     const step = p.is_error ? "down" : p.connected ? "on" : t.state !== "Running" ? "ts" : "pair";
-    const key = JSON.stringify(step === "on" ? [step, p.model, S.phone?.mode, S.phone?.reason, S.phone?.holder, S.phone?.locked, S.phone?.unlock] : step === "pair" ? [step, t.phones] : [step, t.authUrl, t.state === "Starting"]);
+    const key = JSON.stringify(step === "on" ? [step, p.model, S.phone?.mode, S.phone?.reason, S.phone?.holder, S.phone?.locked, S.phone?.unlock, S.phone?.keepOpen] : step === "pair" ? [step, t.phones] : [step, t.authUrl, t.state === "Starting"]);
     if (phoneShown === key) return;
     const was = phoneShown && JSON.parse(phoneShown)[0];
     phoneShown = key;
@@ -416,19 +416,20 @@ function ownKeys(send) {
 /** Unlock from here: draw the pattern or type the PIN, once or saved for the agent. */
 function lockPanel() {
   const d = S.phone || {}, box = document.getElementById("plock");
-  const key = JSON.stringify([d.locked, d.unlock]);
+  const key = JSON.stringify([d.locked, d.unlock, d.keepOpen]);
   if (!box || box.dataset.key === key) return;
   box.dataset.key = key;
   const open = act(() => phoneCall("unlock", {}), "الموبايل اتفتح");
-  if (d.unlock) return box.replaceChildren(h("div", { class: "panel" }, h("strong", {}, d.locked ? "الموبايل مقفول" : "فتح القفل محفوظ"), h("p", { class: "hint" }, "الوكيل بيفتح الموبايل لوحده لما يحتاجه."),
+  const stay = h("label", { class: "app", style: "border:0" }, h("input", { type: "checkbox", checked: Boolean(d.keepOpen), onchange: act(async (e) => { await phoneCall("keep-open", { on: e.target.checked }); }, "اتحفظ") }), "الشاشة ماتقفلش خالص طول ما الموبايل متوصل (بتستهلك بطارية)");
+  if (d.unlock) return box.replaceChildren(h("div", { class: "panel" }, h("strong", {}, d.locked ? "الموبايل مقفول" : "فتح القفل محفوظ"), h("p", { class: "hint" }, "الموبايل بيتفتح لوحده أول ما تفتح الصفحة دي، ولما الوكيل يحتاجه."), stay,
     h("div", { class: "row" }, d.locked && h("button", { class: "main", onclick: open }, "افتح القفل"), h("button", { class: "quiet bad", onclick: act(() => phoneCall("unlock/forget", {}), "اتمسح") }, "امسح المحفوظ"))));
-  const keep = h("input", { type: "checkbox", id: "lkeep" });
+  const keep = h("input", { type: "checkbox", id: "lkeep", checked: true });
   const go = async (kind, value) => { msg.textContent = "بيجرب…"; try { await phoneCall("unlock", { kind, value, remember: keep.checked }); toast(keep.checked ? "اتحفظ واتفتح" : "الموبايل اتفتح"); await refresh(); } catch (e) { msg.textContent = e.message; } };
-  const msg = h("p", { class: "hint", role: "status" }, "ارسم النقش هنا بدل الموبايل.");
+  const msg = h("p", { class: "hint", role: "status" }, "ارسم النقش مرة واحدة هنا، ومش هتشوف القفل تاني من الموقع.");
   const pin = h("input", { id: "lpin", type: "password", dir: "ltr", autocomplete: "off", maxlength: 16, "aria-label": "الـPIN" });
-  box.replaceChildren(h("details", { class: "panel", open: Boolean(d.locked) }, h("summary", {}, d.locked ? "الموبايل مقفول، افتحه من هنا" : "خلي الوكيل يفتح القفل لوحده"),
+  box.replaceChildren(h("details", { class: "panel", open: true }, h("summary", {}, d.locked ? "الموبايل مقفول، افتحه من هنا" : "خلي الموبايل مفتوح ليا دايمًا"),
     h("label", { class: "app", style: "border:0" }, keep, "احفظه عشان مايطلبهوش تاني"), msg, patternPad((v) => go("pattern", v)),
-    h("form", { class: "row", style: "flex-wrap:nowrap", onsubmit: (e) => { e.preventDefault(); const v = pin.value; pin.value = ""; if (v) go("pin", v); } }, h("label", { for: "lpin", style: "margin:0;white-space:nowrap" }, "أو PIN"), pin, h("button", {}, "افتح"))));
+    h("form", { class: "row", style: "flex-wrap:nowrap", onsubmit: (e) => { e.preventDefault(); const v = pin.value; pin.value = ""; if (v) go("pin", v); } }, h("label", { for: "lpin", style: "margin:0;white-space:nowrap" }, "أو PIN"), pin, h("button", {}, "افتح")), stay));
 }
 function patternPad(done) {
   const NS = "http://www.w3.org/2000/svg", el = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };

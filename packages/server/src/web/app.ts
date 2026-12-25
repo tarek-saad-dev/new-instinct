@@ -310,7 +310,7 @@ export function createWebApp(deps: WebDeps) {
       phone: phone
         ? await phoneStatus().then((s) => {
             const by = phone.lease.current();
-            return s.is_error ? { online: false } : { online: true, connected: s.connected, model: s.model, mode: s.mode, locked: s.locked, unlock: s.unlock, reason: phoneHeld?.reason, task: phoneHeld?.key ? taskIdOf(phoneHeld.key) : undefined, holder: by ? taskIdOf(by) ?? "chat" : undefined };
+            return s.is_error ? { online: false } : { online: true, connected: s.connected, model: s.model, mode: s.mode, locked: s.locked, unlock: s.unlock, keepOpen: s.keep_open, reason: phoneHeld?.reason, task: phoneHeld?.key ? taskIdOf(phoneHeld.key) : undefined, holder: by ? taskIdOf(by) ?? "chat" : undefined };
           })
         : undefined,
       pc: (() => {
@@ -543,7 +543,7 @@ export function createWebApp(deps: WebDeps) {
             return json(res, r.is_error ? 400 : 200, r);
           }
           if (verb === "allow" && body.allowed !== true) setAll("phone", false);
-          const routes: Record<string, string> = { "tailscale/login": "/tailscale/login", "tailscale/logout": "/tailscale/logout", pair: "/pair", connect: "/connect", disconnect: "/disconnect", keep: "/keep", allow: "/allow", "unlock/forget": "/unlock/forget", action: "/owner/action" };
+          const routes: Record<string, string> = { "tailscale/login": "/tailscale/login", "tailscale/logout": "/tailscale/logout", pair: "/pair", connect: "/connect", disconnect: "/disconnect", keep: "/keep", allow: "/allow", "unlock/forget": "/unlock/forget", "keep-open": "/keep-open", action: "/owner/action" };
           const target = Object.hasOwn(routes, verb) ? routes[verb] : undefined;
           if (!target) return json(res, 404, { error: "not found" });
           if (verb === "action" && !phoneHeld) return json(res, 409, { error: "take the phone first" });
