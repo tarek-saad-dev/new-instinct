@@ -29,6 +29,8 @@ async function fakeDesktop(): Promise<FakeDesktop> {
       const reply = (b: unknown, status = 200) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(b));
       if (req.headers.authorization !== "Bearer dtok") return reply({ error: "unauthorized" }, 401);
       d.calls.push(`${req.method} ${req.url} ${raw}`);
+      if (req.url === "/status") return reply({ connected: true, mode: d.mode, model: "Pixel", tailscale: { state: "Running", phones: [] } });
+      if (req.url === "/release") d.mode = "agent";
       if (req.url === "/takeover") d.mode = "human";
       if (req.url === "/takeover/finish") d.mode = "agent";
       if (req.url === "/exec") return reply({ exit_code: 0, output: "hi from desktop" });
@@ -51,7 +53,7 @@ async function start(opts: { dir?: string; env?: NodeJS.ProcessEnv } = {}) {
   const app: BootResult = await boot(
     {
       INSTINCT_WEB: "1", INSTINCT_SETUP_CODE: CODE, INSTINCT_INSECURE_COOKIE: "1", INSTINCT_DATA_DIR: dir, INSTINCT_OWNER_NAME: "Tarek", INSTINCT_COMPUTER: "none",
-      INSTINCT_CHAT_TOKEN: "legacy", INSTINCT_MODEL: "faux/faux-1", INSTINCT_SKILLS_DIR: join(dir, "none"), INSTINCT_DESKTOP_URL: desktop.url, INSTINCT_DESKTOP_TOKEN: "dtok", INSTINCT_VNC_PASSWORD: "v", ...opts.env,
+      INSTINCT_CHAT_TOKEN: "legacy", INSTINCT_MODEL: "faux/faux-1", INSTINCT_SKILLS_DIR: join(dir, "none"), INSTINCT_DESKTOP_URL: desktop.url, INSTINCT_DESKTOP_TOKEN: "dtok", INSTINCT_VNC_PASSWORD: "v", INSTINCT_PHONE_URL: desktop.url, INSTINCT_PHONE_TOKEN: "dtok", ...opts.env,
     },
     { model: faux.getModel("faux-1"), streamFn: models.streamSimple.bind(models) as unknown as StreamFn, logger: () => {} },
   );
@@ -193,6 +195,27 @@ describe("chat and tasks", () => {
     await h.call("desktop/release", { success: true });
     expect((await task(h, id, "done")).messages.at(-1).text).toBe("كملت");
     expect(h.desktop.mode).toBe("agent");
+  });
+
+  it("opens a new phone app only after approval, and hands the phone over and back", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    const ask = () => fauxAssistantMessage([fauxToolCall("phone_request_app", { package: "com.whatsapp", reason: "ارد على رسالة" })], { stopReason: "toolUse" });
+    h.faux.setResponses([ask(), fauxAssistantMessage("مستني"), ask(), fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "افتح القفل" })], { stopReason: "toolUse" }), fauxAssistantMessage("افتحه"), fauxAssistantMessage("تمام")]);
+    const id = (await h.call("tasks", { prompt: "رد" })).body.id;
+    await task(h, id, "waiting");
+    expect(h.desktop.calls.some((c) => c.includes("/allow"))).toBe(false);
+    const [a] = (await h.call("state")).body.approvals;
+    expect(a.summary).toContain("com.whatsapp");
+    await h.call(`approvals/${a.token}`, { approved: true });
+    const held = await until(async () => { const t = (await h.call(`tasks/${id}`)).body; return t.waitingFor === "phone" && t; });
+    expect(held.status).toBe("waiting");
+    expect(h.desktop.calls.filter((c) => c.includes("/allow"))).toHaveLength(1);
+    expect((await h.call("state")).body.phone).toMatchObject({ connected: true, mode: "human", reason: "افتح القفل", task: id });
+    await h.call("phone/release", { success: true });
+    await task(h, id, "done");
+    expect((await h.call("phone/action", { action: "tap", at: [1, 1] })).status).toBe(409);
+    expect((await h.call("phone/takeover", {})).status).toBe(404);
   });
 
   it("reports failures, stops at the daily budget and marks interrupted work after a restart", async () => {

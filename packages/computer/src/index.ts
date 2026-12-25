@@ -49,3 +49,4 @@ export {
   type DesktopdResult,
 } from "./result.js";
 export * from "./selfhost.js";
+export * from "./phone.js";

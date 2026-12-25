@@ -1,7 +1,7 @@
 const $app = document.getElementById("app");
-const VIEWS = [["chat", "الشات"], ["tasks", "المهام"], ["browser", "المتصفح"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
+const VIEWS = [["chat", "الشات"], ["tasks", "المهام"], ["browser", "المتصفح"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
 const STATUS = { queued: "في الطابور", running: "شغال", waiting: "مستنيك", done: "خلص", failed: "فشل", cancelled: "اتلغى", interrupted: "اتقطع" };
-const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", answer: "مستني ردك" };
+const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", answer: "مستني ردك" };
 let S = null, view = "chat", openTask = null, rfb = null, timer = null, drafts = { chat: "" };
 
 /** Element builder. Text always goes through textContent, so nothing from the agent is parsed as HTML. */
@@ -75,7 +75,7 @@ function frame() {
 function go(v, task = null) {
   view = v; openTask = task;
   if (rfb) { rfb.disconnect(); rfb = null; }
-  sig = {};
+  sig = {}; phoneShown = null;
   document.getElementById("view").replaceChildren();
   paint();
 }
@@ -92,24 +92,26 @@ function paint() {
   const active = S.tasks.filter((t) => ["queued", "running"].includes(t.status)).length;
   const waiting = S.tasks.filter((t) => t.status === "waiting").length;
   const human = S.desktop?.mode === "human";
-  when_changed("nav", [view, active, waiting, human, S.usage, S.name], () => {
+  const held = S.phone?.mode === "human" && S.phone.reason;
+  when_changed("nav", [view, active, waiting, human, held, S.usage, S.name], () => {
     document.getElementById("nav").replaceChildren(
       h("div", { class: "brand" }, S.name),
       ...VIEWS.map(([id, label]) => h("button", { "aria-current": id === view ? "page" : undefined, onclick: () => go(id) }, label,
         id === "tasks" && (waiting ? h("span", { class: "count warn", title: "مستنياك" }, String(waiting)) : active ? h("span", { class: "count" }, String(active)) : null),
-        id === "browser" && human && h("span", { class: "count warn" }, "!"))),
+        ((id === "browser" && human) || (id === "phone" && held)) && h("span", { class: "count warn" }, "!"))),
       h("div", { class: "foot" }, "صرف النهارده ", h("bdi", { dir: "ltr" }, `$${S.usage.usd.toFixed(2)} / $${S.usage.limit}`)));
   });
-  when_changed("banners", [S.approvals, S.desktop?.mode, S.desktop?.reason, S.hasKey, view], () => {
+  when_changed("banners", [S.approvals, S.desktop?.mode, S.desktop?.reason, held, S.hasKey, view], () => {
     document.getElementById("banners").replaceChildren(
       ...(!S.hasKey ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "ناقص مفتاح DeepSeek. "), "من غيره الوكيل مش هيرد."), view !== "settings" && h("button", { class: "main", onclick: () => go("settings") }, "ضيف المفتاح"))] : []),
       ...S.approvals.map((a) => h("div", { class: "banner" },
         h("div", { class: "what" }, h("b", {}, "محتاج موافقتك: "), h("bdi", {}, a.summary)),
         h("button", { class: "main", onclick: act(() => api(`approvals/${a.token}`, { approved: true }), "تمت الموافقة") }, "موافق"),
         h("button", { onclick: act(() => api(`approvals/${a.token}`, { approved: false }), "اترفض") }, "ارفض"))),
-      ...(human && S.desktop.reason && view !== "browser" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك في المتصفح: "), h("bdi", {}, S.desktop.reason)), h("button", { class: "main", onclick: () => go("browser") }, "افتح المتصفح"))] : []));
+      ...(human && S.desktop.reason && view !== "browser" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك في المتصفح: "), h("bdi", {}, S.desktop.reason)), h("button", { class: "main", onclick: () => go("browser") }, "افتح المتصفح"))] : []),
+      ...(held && view !== "phone" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على الموبايل: "), h("bdi", {}, held)), h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"))] : []));
   });
-  ({ chat: chatView, tasks: tasksView, browser: browserView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
+  ({ chat: chatView, tasks: tasksView, browser: browserView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
 }
 
 function chatView(root) {
@@ -180,6 +182,7 @@ async function taskView(root) {
     const live = ["queued", "running", "waiting"].includes(t.status);
     document.getElementById("task").replaceChildren(
       h("div", { class: "row" }, h("h2", { style: "margin:0" }, h("bdi", {}, t.title)), tag(t), h("span", { class: "space" }),
+        t.waitingFor === "phone" && h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"),
         t.waitingFor === "takeover" && h("button", { class: "main", onclick: () => go("browser") }, "افتح المتصفح"),
         live && h("button", { class: "bad", onclick: () => confirm("تلغي المهمة؟ اللي اتعمل منها مش هيرجع.") && act(() => api(`tasks/${id}/cancel`, {}), "اتلغت")() }, "الغيها"),
         ["failed", "interrupted", "cancelled"].includes(t.status) && h("button", { onclick: act(() => api(`tasks/${id}/retry`, {})) }, "كمّل"),
@@ -217,6 +220,100 @@ async function connect() {
   rfb.background = "#1b1f1d";
   const mine = rfb;
   rfb.addEventListener("disconnect", () => { if (rfb === mine && view === "browser") { rfb = null; setTimeout(() => view === "browser" && !rfb && connect(), 2000); } });
+}
+
+/* ---------- phone ---------- */
+let phoneShown = null, phoneApps = null;
+const PHONE_ERR = [[/pairing failed|Unable to start pairing|protocol fault/i, "الربط مانجحش. اتأكد من الرقم والكود، والشاشة لسه مفتوحة على الموبايل."], [/6 digits/, "كود الربط 6 أرقام."], [/unauthorized/, "وافق على الرسالة اللي ظهرت على الموبايل وجرب تاني."], [/could not connect|did not answer/, "ماعرفش يوصل. اتأكد إن Wireless debugging وTailscale شغالين، وإن الرقم هو اللي ظاهر دلوقتي."], [/fixed port/, "الموبايل ده مابيدعمش التثبيت. الاتصال العادي لسه شغال."], [/port is not valid|Tailscale address/, "الرقم أو العنوان مش مظبوط."], [/stays locked/, "النوع ده من التطبيقات مقفول دايمًا."]];
+const phoneCall = async (path, body) => { try { return await api(`phone/${path}`, body); } catch (e) { throw new Error(PHONE_ERR.find(([r]) => r.test(e.message))?.[1] || e.message); } };
+async function phoneView(root) {
+  root.className = "view";
+  if (root.dataset.view !== "phone" || !root.firstChild) { root.dataset.view = "phone"; root.replaceChildren(h("p", { class: "boot" }, "لحظة…")); phoneShown = null; }
+  if (phoneView.busy) return;
+  phoneView.busy = true;
+  try {
+    const p = await api("phone").catch((e) => ({ is_error: true, error: e.message }));
+    if (view !== "phone") return;
+    const t = p.tailscale || {};
+    const step = p.is_error ? "down" : p.connected ? "on" : t.state !== "Running" ? "ts" : "pair";
+    const key = JSON.stringify(step === "on" ? [step, p.model, S.phone?.mode, S.phone?.reason, S.phone?.holder] : step === "pair" ? [step, t.phones] : [step, t.authUrl, t.state === "Starting"]);
+    if (phoneShown === key) return;
+    const was = phoneShown && JSON.parse(phoneShown)[0];
+    phoneShown = key;
+    if (step === "on") { if (was !== "on" || !document.getElementById("pscreen")) phoneOn(root); phoneBar(); return; }
+    root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "الموبايل"), step === "down" ? h("p", {}, "خدمة الموبايل مش شغالة دلوقتي.") : step === "ts" ? phoneTs(t) : phonePair(p)));
+  } finally { phoneView.busy = false; }
+}
+function phoneTs(t) {
+  return h("div", { class: "panel" }, h("h3", {}, "1. وصّل السيرفر بـTailscale"),
+    h("p", {}, "ادخل بنفس الحساب اللي على تطبيق Tailscale في الموبايل."),
+    t.authUrl ? h("a", { class: "btn", href: t.authUrl, target: "_blank", rel: "noopener noreferrer" }, "افتح صفحة الموافقة") : h("button", { class: "main", onclick: act(() => phoneCall("tailscale/login", {})) }, "وصّل Tailscale"),
+    t.authUrl && h("p", { class: "hint" }, "وافق هناك وارجع هنا. الصفحة هتكمل لوحدها."));
+}
+function phonePair(p) {
+  const phones = p.tailscale.phones || [];
+  const host = h("select", { id: "p1" }, phones.map((x) => h("option", { value: x.ip, selected: x.ip === p.host }, `${x.name}${x.online ? "" : " (مقفول)"}`)));
+  const num = (id, props = {}) => h("input", { id, dir: "ltr", inputmode: "numeric", autocomplete: "off", required: true, ...props });
+  const pport = num("p2", { maxlength: 5 }), code = num("p3", { maxlength: 7 }), cport = num("p4", { maxlength: 5, value: p.port && p.port !== 5555 ? p.port : undefined });
+  if (!phones.length) return h("div", { class: "panel" }, h("h3", {}, "2. شغّل Tailscale على الموبايل"), h("p", {}, "نزّل Tailscale من Play Store، وادخل بنفس الحساب، وشغّله. الموبايل هيظهر هنا لوحده."), h("button", { class: "quiet", onclick: act(() => phoneCall("tailscale/logout", {})) }, "استخدم حساب Tailscale تاني"));
+  return [
+    h("div", { class: "panel" }, h("label", { for: "p1", style: "margin-top:0" }, "الموبايل"), host, h("p", { class: "hint" }, "على الموبايل افتح: الإعدادات، خيارات المطور، Wireless debugging.")),
+    h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); await phoneCall("pair", { host: host.value, port: pport.value, code: code.value }); code.value = ""; cport.focus(); }, "اتربط. فاضل الاتصال.") },
+      h("h3", {}, "2. الربط (أول مرة بس)"), h("p", {}, "دوس على الموبايل ", h("bdi", {}, "Pair device with pairing code"), " وسيب الشاشة مفتوحة."),
+      h("label", { for: "p2" }, "الرقم اللي بعد : في شاشة الكود"), pport, h("label", { for: "p3" }, "كود الربط"), code, h("button", { class: "main", style: "margin-top:12px" }, "اربط")),
+    h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); await phoneCall("connect", { host: host.value, port: cport.value }); }, "الموبايل اتوصل") },
+      h("h3", {}, "3. الاتصال"), h("label", { for: "p4" }, "الرقم اللي بعد : في صفحة Wireless debugging نفسها"), cport, h("p", { class: "hint" }, "ده رقم تاني غير رقم الربط، وبيتغير لما تقفل Wireless debugging أو تعيد تشغيل الموبايل."), h("button", { class: "main" }, "وصّل"))];
+}
+function phoneOn(root) {
+  const img = h("img", { id: "pscreen", alt: "شاشة الموبايل", draggable: "false" });
+  let down = null;
+  const at = (e) => { const r = img.getBoundingClientRect(); return [Math.round((e.clientX - r.left) / r.width * img.naturalWidth), Math.round((e.clientY - r.top) / r.height * img.naturalHeight)]; };
+  const send = (a) => phoneCall("action", a).catch((e) => toast(`ماتمش: ${e.message}`));
+  img.addEventListener("pointerdown", (e) => { if (S.phone?.mode !== "human") return toast("دوس «امسك الموبايل» الأول"); down = { p: at(e), t: Date.now() }; img.setPointerCapture(e.pointerId); });
+  img.addEventListener("pointerup", (e) => {
+    if (!down) return;
+    const to = at(e), d = down; down = null;
+    if (Math.hypot(to[0] - d.p[0], to[1] - d.p[1]) > 18) send({ action: "swipe", from: d.p, to, ms: Math.min(1500, Math.max(150, Date.now() - d.t)) });
+    else send({ action: Date.now() - d.t > 550 ? "long_press" : "tap", at: d.p });
+  });
+  const text = h("input", { id: "ptext", "aria-label": "اكتب على الموبايل", placeholder: "اكتب هنا وابعته للموبايل", autocomplete: "off" });
+  const keyb = (k, l) => h("button", { type: "button", onclick: () => send({ action: "key", key: k }) }, l);
+  root.replaceChildren(h("div", { class: "phone" }, h("div", { class: "pframe", id: "pframe" }, img), h("div", { class: "pside" }, h("div", { id: "pbar" }),
+    h("div", { id: "pown", hidden: true }, h("div", { class: "row" }, keyb("back", "رجوع"), keyb("home", "الرئيسية"), keyb("recent", "المفتوح"), keyb("wake", "نوّر الشاشة")),
+      h("form", { class: "row", style: "margin-top:8px;flex-wrap:nowrap", onsubmit: async (e) => { e.preventDefault(); if (!text.value) return; const v = text.value; text.value = ""; await send({ action: "type", text: v }); } }, text, h("button", {}, "ابعت"))),
+    h("details", { class: "panel", style: "margin-top:16px", ontoggle: (e) => { if (e.target.open) loadApps(); } }, h("summary", {}, "التطبيقات المسموحة للوكيل"), h("p", { class: "hint" }, "الوكيل مايشوفش غير المسموح. البنوك والمحافظ والإعدادات مقفولة دايمًا."), h("div", { id: "papps" }, "بيحمّل…")),
+    h("div", { class: "row" }, h("button", { onclick: act(() => phoneCall("keep", {}), "اتثبت. تقدر تخرج من البيت.") }, "ثبّت الاتصال برّه الـWi-Fi"), h("button", { class: "quiet bad", onclick: act(async () => { if (confirm("تفصل الموبايل؟")) await phoneCall("disconnect", {}); }) }, "افصل الموبايل")),
+    h("p", { class: "hint" }, "التثبيت بيفضل لحد ما تعيد تشغيل الموبايل."))));
+  const loop = async () => {
+    if (!img.isConnected) return;
+    if (!document.hidden) {
+      try {
+        const r = await fetch("/api/phone/screen");
+        if (r.ok) { const u = URL.createObjectURL(await r.blob()); const old = img.src; img.src = u; await img.decode().catch(() => {}); if (old) URL.revokeObjectURL(old); }
+      } catch { /* the next round tries again */ }
+    }
+    setTimeout(loop, document.hidden ? 3000 : 250);
+  };
+  loop();
+}
+function phoneBar() {
+  const d = S.phone || {}, mine = d.mode === "human";
+  document.getElementById("pframe").classList.toggle("mine", mine);
+  document.getElementById("pown").hidden = !mine;
+  document.getElementById("pbar").replaceChildren(h("h2", {}, h("bdi", {}, d.model || "الموبايل")),
+    mine ? h("p", {}, h("strong", {}, "الموبايل معاك. "), h("bdi", {}, d.reason || "")) : h("p", {}, d.holder ? "الوكيل شغال على الموبايل." : "متوصل وجاهز للمهام."),
+    h("div", { class: "row", style: "margin-bottom:12px" }, mine ? [h("button", { class: "main", onclick: act(() => phoneCall("release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), d.reason && h("button", { onclick: act(() => phoneCall("release", { success: false })) }, "ماينفعش")] : h("button", { onclick: act(() => phoneCall("take", {})) }, "امسك الموبايل")));
+}
+async function loadApps() {
+  const box = document.getElementById("papps");
+  try { phoneApps = (await phoneCall("apps")).apps || []; } catch (e) { box.textContent = e.message; return; }
+  const order = { allowed: 0, ask: 1, locked: 2 };
+  const filter = h("input", { "aria-label": "دور على تطبيق", placeholder: "دور على تطبيق", dir: "ltr", oninput: () => draw() });
+  const list = h("ul", { class: "list apps" });
+  const draw = () => list.replaceChildren(...phoneApps.filter((a) => a.package.toLowerCase().includes(filter.value.trim().toLowerCase())).sort((a, b) => order[a.access] - order[b.access] || a.package.localeCompare(b.package)).map((a) => h("li", {}, h("label", { class: "app" },
+    h("input", { type: "checkbox", checked: a.access === "allowed", disabled: a.access === "locked", onchange: async (e) => { const on = e.target.checked; try { await phoneCall("allow", { package: a.package, allowed: on }); a.access = on ? "allowed" : "ask"; } catch (x) { e.target.checked = !on; toast(x.message); } } }), h("bdi", { dir: "ltr" }, a.package), a.access === "locked" && h("span", { class: "tag" }, "مقفول")))));
+  draw();
+  box.replaceChildren(filter, list);
 }
 
 const MODES = { smart: "اسأل قبل أي تعديل", ask: "اسأل كل مرة", auto: "ماتسألش" };

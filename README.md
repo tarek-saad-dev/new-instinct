@@ -12,6 +12,7 @@
 | الموقع (واجهة) | `packages/server/web/` |
 | المتصفح والـshell | `desktop/` |
 | البوابة الوحيدة للإنترنت من المتصفح | `egress/` |
+| التحكم في موبايل أندرويد (adb عن طريق Tailscale) | `phone/` |
 | التشغيل | `deploy/compose.yml` |
 
 الوكيل ومفاتيحه في container، والمتصفح والأوامر في container تاني مافيهوش أي مفاتيح ومايقدرش يوصل للسيرفر نفسه.
@@ -22,8 +23,9 @@
 export RELEASE=dev ENV_DIR=$PWD/.local/env STATE_DIR=$PWD/.local/state
 docker build -t new-instinct-agent:dev -f deploy/Dockerfile.agent .
 docker build -t new-instinct-desktop:dev desktop
+docker build -t new-instinct-phone:dev phone
 deploy/make-env.sh "$ENV_DIR"
-mkdir -p "$STATE_DIR"/{data,workspace,desk} && sudo chown -R 10001:10001 "$STATE_DIR"
+mkdir -p "$STATE_DIR"/{data,workspace,desk,phone} && sudo chown -R 10001:10001 "$STATE_DIR"
 docker compose -f deploy/compose.yml up -d && deploy/smoke.sh
 cat "$ENV_DIR/setup-code"
 ```

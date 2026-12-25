@@ -67,7 +67,8 @@ export type Capability =
   | "apps.use"
   | "phone.call"
   | "mcp.read"
-  | "mcp.write";
+  | "mcp.write"
+  | "phone.app";
 
 /** What a tier gets for a capability by default. */
 export type Permission = "yes" | "ask" | "limit" | "no" | "intro" | "partial";

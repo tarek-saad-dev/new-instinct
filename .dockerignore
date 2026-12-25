@@ -13,3 +13,5 @@ coverage
 .DS_Store
 docs/research
 .local
+__pycache__
+**/__pycache__

@@ -13,16 +13,36 @@ jobs:
       - run: corepack enable && pnpm install --frozen-lockfile
       - run: pnpm -r --filter './packages/*' run build
       - run: pnpm -r --filter './packages/*' test
-      - run: node --test egress/proxy.test.mjs && python3 -m py_compile desktop/desktopd.py && bash -n desktop/start.sh deploy/*.sh
+      - run: node --test egress/proxy.test.mjs && python3 -m py_compile desktop/desktopd.py && bash -n desktop/start.sh phone/start.sh deploy/*.sh && python3 -m pip install -q pillow && python3 phone/test_phoned.py
       - name: Build images
         run: |
           docker build -q -t new-instinct-agent:ci -f deploy/Dockerfile.agent .
           docker build -q -t new-instinct-desktop:ci desktop
+          docker build -q -t new-instinct-phone:ci phone
           docker images | grep new-instinct
       - name: Run the whole system and check it
         env: { RELEASE: ci, ENV_DIR: /tmp/ni/env, STATE_DIR: /tmp/ni/state }
         run: |
           deploy/make-env.sh "$ENV_DIR"
-          mkdir -p "$STATE_DIR"/{data,workspace,desk} && sudo chown -R 10001:10001 "$STATE_DIR"
+          mkdir -p "$STATE_DIR"/{data,workspace,desk,phone} && sudo chown -R 10001:10001 "$STATE_DIR"
           docker compose -f deploy/compose.yml up -d
           deploy/smoke.sh || { docker compose -f deploy/compose.yml logs --tail 60; exit 1; }
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { persist-credentials: false }
+      - run: docker build -q -t phone:ci phone
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Drive a real Android system through the phone container
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          script: python3 phone/e2e_emulator.py
