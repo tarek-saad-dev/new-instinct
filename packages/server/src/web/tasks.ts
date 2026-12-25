@@ -20,7 +20,7 @@ export interface Task {
   title: string;
   status: TaskStatus;
   /** Why it is waiting: an approval, the browser, the phone, or an answer. */
-  waitingFor?: "approval" | "takeover" | "phone" | "answer";
+  waitingFor?: "approval" | "takeover" | "phone" | "pc" | "answer";
   createdBy: "owner" | "agent";
   createdAt: string;
   startedAt?: string;
@@ -40,8 +40,8 @@ export interface TaskRunnerDeps {
   state: StateDir;
   approvals: Pick<ApprovalStore, "pending" | "resolve">;
   runtime: () => Pick<AgentRuntime, "handleInbound" | "afterApproval" | "abort">;
-  /** Whether the owner holds the browser or the phone for this conversation. */
-  heldFor: (key: string) => "takeover" | "phone" | undefined;
+  /** Whether the owner holds the browser, the phone or their computer for this conversation. */
+  heldFor: (key: string) => "takeover" | "phone" | "pc" | undefined;
   onIdle?: (key: string) => void;
   onSettled?: (task: Task) => void;
   log: (m: string) => void;

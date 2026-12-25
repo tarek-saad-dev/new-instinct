@@ -8,6 +8,12 @@
 # User: the process runs as the unprivileged `instinct` user. The entrypoint starts as root only
 # long enough to make /data writable by that user (Maritime mounts it root-owned) and then drops
 # privileges with setpriv. The owner's bash tool therefore runs as `instinct`, not root.
+# Instinct Desktop for Windows. Compiled here so the site always offers the version it speaks to.
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS windows
+WORKDIR /src
+COPY windows/*.csproj windows/*.cs windows/app.manifest ./
+RUN dotnet build -c Release -o /out && test -s /out/InstinctDesktop.exe
+
 FROM node:22-slim AS base
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
@@ -58,6 +64,7 @@ RUN groupadd --system instinct \
 COPY --from=build --chown=instinct:instinct /app /app
 COPY --chown=instinct:instinct deploy/entrypoint.sh /app/deploy/entrypoint.sh
 RUN chmod 0755 /app/deploy/entrypoint.sh
+COPY --from=windows --chown=instinct:instinct /out/InstinctDesktop.exe /app/windows/InstinctDesktop.exe
 COPY --chown=instinct:instinct egress/proxy.mjs /app/egress/proxy.mjs
 # Documentation only: the real port is $PORT at runtime (see the note at the top).
 EXPOSE 8080

@@ -46,3 +46,17 @@ jobs:
           profile: pixel_6
           disable-animations: true
           script: python3 phone/e2e_emulator.py
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: 22 }
+      - run: dotnet build windows -c Release -o out
+      - run: corepack enable; pnpm install --frozen-lockfile; pnpm -r --filter "@open-instinct/server..." run build
+      - run: node windows/e2e.mjs out/InstinctDesktop.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with: { name: windows-shots, path: 'shot-*.jpg', retention-days: 2, if-no-files-found: ignore }

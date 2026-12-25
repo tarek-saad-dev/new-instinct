@@ -77,6 +77,9 @@ const ROWS: Record<Capability, Row> = {
   "mcp.write": ["ask", "no", "no", "no", "no", "no", "no"],
   // Put one more app of the owner's phone on the list the agent may use.
   "phone.app": ["ask", "no", "no", "no", "no", "no", "no"],
+  // The same for programs on the owner's own computer, and each PowerShell command there.
+  "pc.app": ["ask", "no", "no", "no", "no", "no", "no"],
+  "pc.run": ["ask", "no", "no", "no", "no", "no", "no"],
 };
 
 /** Capabilities that move money. The owner gets them under the spend policy; a grant never skips it. */

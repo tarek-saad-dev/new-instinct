@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { afterEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
 import { boot, type BootResult } from "../src/boot.js";
 import { createHttpServer } from "../src/http.js";
 
@@ -216,6 +217,46 @@ describe("chat and tasks", () => {
     await task(h, id, "done");
     expect((await h.call("phone/action", { action: "tap", at: [1, 1] })).status).toBe(409);
     expect((await h.call("phone/takeover", {})).status).toBe(404);
+  });
+
+  it("links the owner's computer by code, uses it with approval, and blocks approvals from it while acting", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    const code = (await h.call("pc/code", {})).body.code as string;
+    expect((await h.call("pc/pair", { code: "AAAAAAAA", name: "x" })).status).toBe(401);
+    const token = (await h.call("pc/pair", { code: code.toLowerCase(), name: "TAREK-PC" })).body.token as string;
+    expect((await h.call("pc/pair", { code, name: "again" })).status).toBe(401);
+    const url = h.base.replace("http", "ws") + "/pc";
+    await expect(new Promise((_, no) => new WebSocket(url, { headers: { authorization: "Bearer nope" } }).on("error", no))).rejects.toThrow("401");
+    const ops: string[] = [];
+    const ws = new WebSocket(url, { headers: { authorization: `Bearer ${token}` } });
+    ws.on("message", (d) => {
+      const m = JSON.parse(String(d));
+      ops.push(`${m.op} ${JSON.stringify(m.args)}`);
+      ws.send(JSON.stringify({ id: m.id, result: m.op === "act" ? { ok: true, program: "excel", image_b64: "aGk=", format: "jpeg", width: 10, height: 10 } : { ok: true } }));
+    });
+    cleanups.push(() => ws.terminate());
+    await until(async () => (await h.call("state")).body.pc.online);
+    const ask = () => fauxAssistantMessage([fauxToolCall("pc_command", { command: "Get-Date", why: "التاريخ" })], { stopReason: "toolUse" });
+    h.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("pc", { action: "screenshot" })], { stopReason: "toolUse" }), ask(), fauxAssistantMessage("مستني"),
+      ask(), fauxAssistantMessage([fauxToolCall("pc_takeover", { reason: "سجل دخول" })], { stopReason: "toolUse" }), fauxAssistantMessage("سجل"), fauxAssistantMessage("تمام"),
+    ]);
+    const id = (await h.call("tasks", { prompt: "على جهازي" })).body.id;
+    await task(h, id, "waiting");
+    expect(ops.some((o) => o.startsWith("command"))).toBe(false);
+    const [a] = (await h.call("state")).body.approvals;
+    expect(a.summary).toContain("Get-Date");
+    expect((await h.call(`approvals/${a.token}`, { approved: true })).body.error).toBe("pc_busy");
+    (h.app.web!.pc as any).lastAction = 0;
+    expect((await h.call(`approvals/${a.token}`, { approved: true })).status).toBe(200);
+    expect((await until(async () => { const t = (await h.call(`tasks/${id}`)).body; return t.waitingFor === "pc" && t; })).status).toBe("waiting");
+    expect(ops.some((o) => o.startsWith("command") && o.includes("Get-Date"))).toBe(true);
+    ws.send(JSON.stringify({ event: "release", success: true }));
+    await task(h, id, "done");
+    (h.app.web!.pc as any).lastAction = 0;
+    await h.call("pc/unpair", {});
+    expect(await until(async () => !(await h.call("state")).body.pc.online)).toBe(true);
   });
 
   it("reports failures, stops at the daily budget and marks interrupted work after a restart", async () => {

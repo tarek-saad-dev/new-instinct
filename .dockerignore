@@ -15,3 +15,5 @@ docs/research
 .local
 __pycache__
 **/__pycache__
+windows/obj
+windows/bin

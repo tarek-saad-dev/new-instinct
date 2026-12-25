@@ -52,6 +52,7 @@ import { createSkillCatalog, formatSkillsIndex, loadSkillTool, ownerSkillsDir, r
 const SKILLS_REFRESH_MS = 30_000;
 import { ChannelRouter, whatsappEnabled } from "./whatsapp.js";
 import { createWebApp, ownerPolicyForWeb, webGuidance, type WebApp } from "./web/app.js";
+import { pcGuidance } from "./web/pc.js";
 import { SettingsStore } from "./web/settings.js";
 
 export interface BootOptions {
@@ -445,7 +446,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
   skillCatalog.list();
   // Registered even with no skill yet, and even when every skill is hidden: those load by name.
   registry.register(loadSkillTool(skillCatalog.list));
-  if (settings) promptSections.push(webGuidance());
+  if (settings) promptSections.push(webGuidance(), pcGuidance());
   const staticSections = promptSections.join("\n\n");
   // Built per conversation, so each principal's index lists only the skills they may load.
   const skillsPrompt = (principal: Principal) => {
@@ -458,6 +459,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
   if (settings) {
     web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log });
     registry.registerMany(web.tasks.tools());
+    registry.registerMany(web.pc.tools());
     // Approvals are answered with the dashboard's buttons, never by the model reading a message.
     registry.unregister("approval_settle");
   }

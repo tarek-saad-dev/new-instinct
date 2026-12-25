@@ -74,6 +74,8 @@ spend or scope limit.
 | `mcp.read` (read-only tools of an MCP server the owner added) | yes | no | no | no | no | no | no |
 | `mcp.write` (every other MCP tool) | ask | no | no | no | no | no | no |
 | `phone.app` (let the agent use one more app on the phone) | ask | no | no | no | no | no | no |
+| `pc.app` (let the agent use one more program on the owner's computer) | ask | no | no | no | no | no | no |
+| `pc.run` (run one command on the owner's computer) | ask | no | no | no | no | no | no |
 
 Legend: `yes` allowed · `ask` allowed after the owner approves by text · `limit` allowed within the owner's
 spend policy, otherwise ask · `no` denied.

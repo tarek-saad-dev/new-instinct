@@ -17,6 +17,7 @@ import { WebAuth, MIN_PASSWORD } from "./auth.js";
 import { Budget } from "./budget.js";
 import { WebChat } from "./chat.js";
 import { McpHub } from "./mcp-hub.js";
+import { PcHub } from "./pc.js";
 import { EDITABLE_KEYS, type McpServerConfig, type SettingsStore } from "./settings.js";
 import { TaskRunner, taskIdOf, taskKey } from "./tasks.js";
 
@@ -31,7 +32,7 @@ export function ownerPolicyForWeb(policy: Policy): Policy {
 export function webGuidance(): string {
   return [
     "## The dashboard",
-    "The owner talks to you in a web dashboard with a chat, a task board, approval buttons and a live view of your browser and of the phone.",
+    "The owner talks to you in a web dashboard with a chat, a task board, approval buttons and a live view of your browser, the phone, and a page for the owner's computer.",
     "Answer in the owner's language and dialect. If they write Egyptian Arabic, answer in Egyptian Arabic. Be short.",
     "Work that takes more than about a minute goes on the board with task_create, so the chat stays free. Quick questions you answer directly.",
     "Some tools ask the owner first. When that happens, say in one sentence what is waiting and end your turn; you are woken with their answer.",
@@ -89,15 +90,21 @@ export function createWebApp(deps: WebDeps) {
   };
   const tasks = new TaskRunner({
     state, approvals, runtime: deps.runtime, log,
-    heldFor: (key) => (takeover?.key === key ? "takeover" : phoneHeld?.key === key ? "phone" : undefined),
+    heldFor: (key) => (takeover?.key === key ? "takeover" : phoneHeld?.key === key ? "phone" : pc.held?.key === key ? "pc" : undefined),
     onIdle: (key) => {
       if (takeover?.key !== key) desktop?.lease.release(key);
       if (phoneHeld?.key !== key) phone?.lease.release(key);
+      if (pc.held?.key !== key) pc.lease.release(key);
     },
     onSettled: (t) => {
       if (t.status === "done" || t.status === "failed" || t.status === "waiting") chat.add("notice", `${t.status}|${t.id}|${t.title}`);
     },
     ...(Number(env.INSTINCT_TASK_TIMEOUT_MIN) ? { timeoutMs: Number(env.INSTINCT_TASK_TIMEOUT_MIN) * 60_000 } : {}),
+  });
+  const pc: PcHub = new PcHub({
+    state, log,
+    onRelease: (key, success) =>
+      resume(key, success ? "The owner finished the step on their computer. It is yours again. Take a screenshot and continue." : "The owner could not do the step on their computer. Do not ask for the same step again; explain what is left undone.", success ? "✓" : "✗"),
   });
   const mcp = new McpHub({ settings, registry: deps.registry, onChange: () => deps.runtime().rebindTools(), log });
   const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web");
@@ -130,6 +137,10 @@ export function createWebApp(deps: WebDeps) {
             return s.is_error ? { online: false } : { online: true, connected: s.connected, model: s.model, mode: s.mode, reason: phoneHeld?.reason, task: phoneHeld?.key ? taskIdOf(phoneHeld.key) : undefined, holder: by ? taskIdOf(by) ?? "chat" : undefined };
           })
         : undefined,
+      pc: (() => {
+        const by = pc.lease.current();
+        return { ...pc.status(), task: pc.held?.key ? taskIdOf(pc.held.key) : undefined, holder: by ? taskIdOf(by) ?? "chat" : undefined };
+      })(),
       usage: { ...budget.today(), limit: settings.get().dailyBudgetUsd },
       schedules: deps.scheduler.list().map((s) => ({ id: s.id, name: s.name, nextRunAt: s.nextRunAt, enabled: s.enabled })),
     };
@@ -185,6 +196,13 @@ export function createWebApp(deps: WebDeps) {
       } else if (!auth.check(String(body.password ?? ""), ip)) return json(res, 401, { error: "password" });
       return json(res, 200, { ok: true }, { "set-cookie": auth.start() });
     }
+    // Instinct Desktop, not a browser: the code from the dashboard is its proof.
+    if (method === "POST" && p === "/api/pc/pair") {
+      if (auth.limited(ip)) return json(res, 429, { error: "limited" });
+      const token = pc.pair(String(body.code ?? ""), String(body.name ?? "Windows"));
+      if (!token) auth.fail(ip);
+      return token ? json(res, 200, { token }) : json(res, 401, { error: "code" });
+    }
     if (!signedIn) return json(res, 401, { error: "signed out" });
     if (method === "POST" && p === "/api/logout") return json(res, 200, { ok: true }, { "set-cookie": auth.end(req) });
 
@@ -220,6 +238,7 @@ export function createWebApp(deps: WebDeps) {
           return json(res, ok ? 200 : 409, { ok });
         }
         case "POST approvals": {
+          if (pc.suspicious(ip)) return json(res, 409, { error: "pc_busy" });
           if (typeof body.approved !== "boolean") return json(res, 400, { error: "approved must be true or false" });
           const pending = approvals.get(parts[1] ?? "");
           if (!pending || pending.status !== "pending") return json(res, 409, { error: "already answered or expired" });
@@ -252,6 +271,33 @@ export function createWebApp(deps: WebDeps) {
         }
         case "GET desktop":
           return json(res, 200, { password: env.INSTINCT_VNC_PASSWORD ?? "" });
+        case "GET pc": {
+          if (parts[1] === "picture") {
+            if (!pc.picture) return json(res, 404, { error: "none" });
+            res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+            res.end(pc.picture);
+            return true;
+          }
+          if (parts[1] === "download") {
+            const exe = env.INSTINCT_DESKTOP_APP ?? "/app/windows/InstinctDesktop.exe";
+            if (!fs.existsSync(exe)) return json(res, 404, { error: "not built" });
+            res.writeHead(200, { "content-type": "application/octet-stream", "content-length": fs.statSync(exe).size, "content-disposition": 'attachment; filename="InstinctDesktop.exe"', "cache-control": "no-store", "x-content-type-options": "nosniff" });
+            fs.createReadStream(exe).pipe(res);
+            return true;
+          }
+          return json(res, 200, parts[1] === "apps" ? await pc.call("apps") : { ...pc.status(), ...(pc.status().online ? { app: await pc.call("status", {}, 5000) } : {}) });
+        }
+        case "POST pc": {
+          if (pc.suspicious(ip) && parts[1] !== "release") return json(res, 409, { error: "pc_busy" });
+          if (parts[1] === "code") return json(res, 200, { code: pc.newCode() });
+          if (parts[1] === "unpair") pc.unpair();
+          else if (parts[1] === "release") await pc.release(body.success !== false);
+          else if (parts[1] === "allow") {
+            const r = await pc.call("allow", { app: str(body.app), allowed: body.allowed === true });
+            return json(res, r.is_error ? 400 : 200, r);
+          } else return json(res, 404, { error: "not found" });
+          return json(res, 200, { ok: true });
+        }
         case "GET phone": {
           if (!phone) return json(res, 404, { error: "no phone" });
           if (parts[1] === "screen") {
@@ -362,6 +408,7 @@ export function createWebApp(deps: WebDeps) {
 
   /** The live browser: a WebSocket from the signed-in page to the VNC port of the desktop container. */
   function upgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (req.url?.split("?")[0] === "/pc") return pc.upgrade(req, socket, head);
     const refuse = (): void => void socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     let origin = "";
     try {
@@ -398,7 +445,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, chat, mcp, auth,
+    handle, upgrade, tasks, budget, chat, mcp, auth, pc,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason });
@@ -426,6 +473,7 @@ export function createWebApp(deps: WebDeps) {
     },
     async close(): Promise<void> {
       tasks.stop();
+      pc.close();
       for (const c of sockets.clients) c.terminate();
       await mcp.close();
     },

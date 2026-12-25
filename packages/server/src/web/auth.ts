@@ -36,7 +36,7 @@ export class WebAuth {
     for (const [k, v] of this.failures) if (this.now() - v.since > WINDOW_MS) this.failures.delete(k);
     return (this.failures.get(ip)?.count ?? 0) >= 8 || (this.failures.get("*")?.count ?? 0) >= 60;
   }
-  private fail(ip: string): void {
+  fail(ip: string): void {
     for (const k of [ip, "*"]) {
       const f = this.failures.get(k) ?? { count: 0, since: this.now() };
       f.count++;
