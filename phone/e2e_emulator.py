@@ -86,12 +86,15 @@ def live(seconds, touches=()):
     return head.decode(), parts
 locked = lambda: "isKeyguardShowing=true" in adb("shell", "dumpsys", "window")
 r = call("/unlock", {"kind": "pin", "value": "9999"}); check("a wrong PIN does not open it", "lock_wrong" in r.get("error", "") and locked(), r)
-r = call("/unlock", {"kind": "pin", "value": "1234"}); check("the owner opens a PIN lock from the site", not r.get("is_error") and not locked(), r)
+def ids():
+    adb("shell", "uiautomator", "dump", "/data/local/tmp/ci.xml"); x = adb("shell", "cat", "/data/local/tmp/ci.xml")
+    return re.findall(r'text="([^"]*)" resource-id="([^"]*)" class="([^"]*)"', x)[:60]
+r = call("/unlock", {"kind": "pin", "value": "1234"}); check("the owner opens a PIN lock from the site", not r.get("is_error") and not locked(), (r, r.get("is_error") and ids()))
 check("a one-time PIN is not kept", call("/status")["unlock"] is None)
 adb("shell", "locksettings", "clear", "--old", "1234"); adb("shell", "locksettings", "set-pattern", "14789")
 adb("shell", "input", "keyevent", "223"); time.sleep(6)
 r = act(action="screenshot"); check("a pattern lock stops the agent", "phone_locked" in r.get("error", ""), str(r)[:300])
-r = call("/unlock", {"kind": "pattern", "value": "14789", "remember": True}); check("the owner draws the pattern from the site", not r.get("is_error") and not locked(), r)
+r = call("/unlock", {"kind": "pattern", "value": "14789", "remember": True}); check("the owner draws the pattern from the site", not r.get("is_error") and not locked(), (r, r.get("is_error") and ids()))
 check("the saved pattern is not told to anyone", call("/status")["unlock"] == "pattern" and "14789" not in json.dumps(call("/status")))
 adb("shell", "input", "keyevent", "223"); time.sleep(6); check("it locks again", locked())
 r = act(action="screenshot"); check("the agent opens it by itself with the saved pattern", "image_b64" in r and not locked(), str({k: v for k, v in r.items() if k != "image_b64"})[:400])

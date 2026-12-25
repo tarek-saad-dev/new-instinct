@@ -607,6 +607,25 @@ class Phone:
                     boxes.append(m)
         return min(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), default=None)
 
+    def lift(self):
+        """Swipe the lock screen's clock away, to get to the pattern or PIN."""
+        w, h = (int(v) for v in re.findall(r"(\d+)x(\d+)", self.sh("wm", "size"))[-1])
+        self.sh("input", "swipe", w // 2, h * 8 // 10, w // 2, h * 2 // 10, 250)
+        time.sleep(1.5)
+
+    def pin_keys(self):
+        """The lock screen's own number keys, in the phone's own pixels."""
+        keys = {}
+        for n in self.nodes():
+            m = [int(v) for v in re.findall(r"-?\d+", n.get("bounds") or "")]
+            name = (n.get("resource-id") or "").split("/")[-1]
+            d = re.fullmatch(r"(?:key|num|digit|button|btn)_?(\d)", name, re.I)
+            text = (n.get("text") or n.get("content-desc") or "").strip()
+            key = d[1] if d else text if re.fullmatch(r"\d", text) else "enter" if re.search(r"key_?enter", name, re.I) else None
+            if key and len(m) == 4 and m[2] > m[0] and m[3] > m[1]:
+                keys.setdefault(key, ((m[0] + m[2]) // 2, (m[1] + m[3]) // 2))
+        return keys if all(str(i) in keys for i in range(10)) else None
+
     def open_lock(self, kind, value):
         """Unlock with the owner's own pattern or PIN. One try per call: phones punish wrong ones."""
         with self.lock:
@@ -616,12 +635,7 @@ class Phone:
             self.sh("wm", "dismiss-keyguard")
             time.sleep(1.5)
             if kind == "pattern":
-                box = self.pattern_box()
-                if not box:
-                    w, h = (int(v) for v in re.findall(r"(\d+)x(\d+)", self.sh("wm", "size"))[-1])
-                    self.sh("input", "swipe", w // 2, h * 8 // 10, w // 2, h * 2 // 10, 250)
-                    time.sleep(1.5)
-                    box = self.pattern_box()
+                box = self.pattern_box() or self.lift() or self.pattern_box()
                 if not box:
                     raise PhoneError("lock_unseen: the pattern is not on the screen")
                 dots = [(box[0] + (box[2] - box[0]) * (2 * ((int(d) - 1) % 3) + 1) // 6, box[1] + (box[3] - box[1]) * (2 * ((int(d) - 1) // 3) + 1) // 6) for d in value]
@@ -639,11 +653,20 @@ class Phone:
                 finally:
                     c.close()
             else:
-                self.sh("input", "text", value)
-                time.sleep(0.4)
+                keys = value.isdigit() and (self.pin_keys() or self.lift() or self.pin_keys())
+                if keys:
+                    for d in value:
+                        self.sh("input", "tap", *keys[d])
+                        time.sleep(0.15)
+                else:
+                    self.sh("input", "text", value)
+                time.sleep(0.6)
                 if self.foreground()[1]:
-                    self.sh("input", "keyevent", KEYS["enter"])
-            for _ in range(8):
+                    if keys and "enter" in keys:
+                        self.sh("input", "tap", *keys["enter"])
+                    else:
+                        self.sh("input", "keyevent", KEYS["enter"])
+            for _ in range(14):
                 time.sleep(0.5)
                 if not self.foreground()[1]:
                     return True
