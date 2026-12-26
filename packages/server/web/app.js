@@ -132,8 +132,8 @@ const modelName = (spec) => MODELS?.providers.flatMap((p) => p.models).find((m) 
 function fillReply(to) {
   const ready = (MODELS?.providers || []).filter((p) => p.hasKey), known = ready.flatMap((p) => p.models.filter((m) => m.top || m.spec === S.model));
   if (!known.some((m) => m.spec === S.model)) known.unshift({ spec: S.model, name: modelName(S.model) });
-  to.replaceChildren(h("optgroup", { label: "بينفذ" }, known.map((m) => h("option", { value: m.spec }, m.name.replace(/^[^:]+: /, ""))), h("option", { value: "more" }, "موديلات تانية…")), h("optgroup", { label: "سؤال سريع من غير تنفيذ" }, h("option", { value: "chatgpt" }, "ChatGPT + صورة")));
-  to.value = drafts.to === "chatgpt" ? "chatgpt" : S.model;
+  to.replaceChildren(h("optgroup", { label: "بينفذ" }, known.map((m) => h("option", { value: m.spec }, m.name.replace(/^[^:]+: /, ""))), h("option", { value: "more" }, "موديلات تانية…")));
+  to.value = S.model;
 }
 /** A model for one task; the first choice leaves it to the model in use. */
 function modelPick(id, chosen = "", onchange) {
@@ -150,8 +150,6 @@ function modelPick(id, chosen = "", onchange) {
 async function pickReply(to, shown) {
   const v = to.value;
   if (v === "more") { fillReply(to); return go("settings"); }
-  if (v === "chatgpt") { drafts.to = v; return shown(); }
-  drafts.to = "";
   if (v !== S.model) { to.disabled = true; await useModel(v); to.disabled = false; fillReply(to); }
   shown();
 }
@@ -210,7 +208,7 @@ function chatView(root) {
     const box = h("textarea", { rows: 1, id: "box", "aria-label": "رسالتك", placeholder: "اكتب طلبك…", value: drafts.chat, oninput: (e) => { drafts.chat = e.target.value; e.target.style.height = "auto"; e.target.style.height = `${e.target.scrollHeight + 2}px`; } });
     const send = async (e) => {
       e?.preventDefault();
-      const text = box.value.trim(), gpt = to.value === "chatgpt", file = gpt && pick.files[0];
+      const text = box.value.trim(), file = pick.files[0], gpt = Boolean(file);
       if (!text && !file) return;
       try {
         const image = file ? await smaller(file) : undefined;
@@ -221,11 +219,12 @@ function chatView(root) {
     const pick = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", id: "pick", hidden: true, onchange: () => shown() });
     const clip = h("button", { type: "button", onclick: () => pick.click() }, "صورة");
     const to = h("select", { id: "to", "aria-label": "الموديل اللي يرد", onchange: () => pickReply(to, shown) });
-    const shown = () => { const gpt = to.value === "chatgpt"; clip.hidden = !gpt; clip.textContent = pick.files[0] ? `✓ ${pick.files[0].name.slice(0, 16)}` : "صورة"; box.placeholder = gpt ? "اسأل ChatGPT…" : "اكتب طلبك…"; };
+    const shown = () => { const f = pick.files[0]; clip.textContent = f ? `✓ ${f.name.slice(0, 16)}` : "صورة"; drop.hidden = !f; box.placeholder = f ? "اسأل ChatGPT عن الصورة…" : "اكتب طلبك… (بيتنفذ في المتصفح)"; };
+    const drop = h("button", { type: "button", class: "quiet", hidden: true, onclick: () => { pick.value = ""; shown(); } }, "شيل الصورة");
     fillReply(to); loadModels().then(() => { if (to.isConnected) { fillReply(to); shown(); } }).catch(() => {});
     shown();
     box.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer:fine)").matches) send(e); });
-    root.replaceChildren(h("div", { class: "log", id: "log" }, h("div", { class: "inner", id: "lines" })), h("div", { class: "composer" }, h("form", { onsubmit: send }, h("div", { class: "row tools" }, to, clip, pick), box, h("button", { class: "main" }, "ابعت"))));
+    root.replaceChildren(h("div", { class: "log", id: "log" }, h("div", { class: "inner", id: "lines" })), h("div", { class: "composer" }, h("form", { onsubmit: send }, h("div", { class: "row tools" }, to, clip, drop, pick), box, h("button", { class: "main" }, "ابعت"))));
     box.focus({ preventScroll: true });
   }
   when_changed("lines", [S.chat.lines.at(-1)?.id, S.chat.lines.length, S.chat.busy, S.chat.waiting], () => {

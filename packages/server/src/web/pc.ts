@@ -268,7 +268,7 @@ export class PcHub {
 export function pcGuidance(): string {
   return [
     "## Three screens",
-    "computer is your own browser on the server. pc is the owner's own Windows computer. phone is the owner's phone. Use your own browser unless the owner says their computer or phone, or the work needs their programs, files or signed-in accounts.",
+    "computer is your own browser on the server. pc is the owner's own Windows computer. phone is the owner's phone. Everything is done in your own browser unless the owner names their computer or phone in the order.",
     "The owner gave you priority on their computer: when you act, your window comes to the front by itself, so never ask them to leave the computer or to say they are ready. Just work.",
     "On the owner's computer they may be working at the same time. Do only what was asked, open your own tab or window instead of replacing theirs, and never close something with unsaved work.",
     "Nothing you click there asks for you. Before a click that sends, posts, buys, deletes, overwrites a file or accepts terms, call ask_owner with exactly what will happen, unless the owner already told you to do that exact thing.",

@@ -5,6 +5,7 @@
  * sent or booked something.
  */
 import { randomBytes } from "node:crypto";
+import { placesIn, type Place } from "./places.js";
 import { Type } from "typebox";
 import { defineTool, textResult, type AgentRuntime, type Approval, type ApprovalStore, type InboundMessage, type RegisteredTool, type StateDir } from "@open-instinct/core";
 
@@ -22,6 +23,8 @@ export interface Task {
   /** Why it is waiting: an approval, the browser, the phone, or an answer. */
   waitingFor?: "approval" | "takeover" | "phone" | "pc" | "answer";
   createdBy: "owner" | "agent";
+  /** The owner's devices this task may use, named in the order. */
+  places?: Place[];
   /** The model that does it; unset: the one in use. */
   model?: string;
   createdAt: string;
@@ -45,6 +48,8 @@ export interface TaskRunnerDeps {
   /** Whether the owner holds the browser, the phone or their computer for this conversation. */
   heldFor: (key: string) => "takeover" | "phone" | "pc" | undefined;
   onIdle?: (key: string) => void;
+  /** The devices open to the conversation that creates a task. */
+  placesFor?: (key: string) => Place[] | undefined;
   /** Throws when a model cannot be used. */
   checkModel?: (spec: string) => void;
   onSettled?: (task: Task) => void;
@@ -80,7 +85,7 @@ export class TaskRunner {
   get(id: string): Task | undefined {
     return this.tasks.find((t) => t.id === id);
   }
-  create(input: { title?: string; prompt: string; model?: string; createdBy?: Task["createdBy"] }): Task {
+  create(input: { title?: string; prompt: string; model?: string; places?: Place[]; createdBy?: Task["createdBy"] }): Task {
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("prompt is required");
     if (this.tasks.filter((t) => t.status === "queued").length >= 50) throw new Error("the queue is full");
@@ -92,6 +97,7 @@ export class TaskRunner {
       createdBy: input.createdBy ?? "owner",
       createdAt: this.iso(),
       ...(input.model ? { model: input.model } : {}),
+      places: input.places ?? placesIn(`${input.title ?? ""} ${prompt}`),
       next: prompt,
       messages: [{ at: this.iso(), from: "owner", text: prompt }],
     };
@@ -318,12 +324,13 @@ export class TaskRunner {
         label: "Create task",
         description:
           "Put work on the owner's task board. It runs in the background, one task at a time, with its own context. Use it for anything longer than about a minute: " +
-          "browser work, research, several items. The prompt must stand alone, because the task does not see this conversation. Then tell the owner it is on the board.",
+          "browser work, research, several items. The prompt must stand alone, because the task does not see this conversation, and say where to work when the owner named their phone or computer. Then tell the owner it is on the board.",
         parameters: Type.Object({ title: Type.String({ maxLength: 120 }), prompt: Type.String(), model: Type.Optional(Type.String({ description: "which model does it, from the list in your instructions; leave out unless the owner named one or another clearly fits better" })) }),
         meta: { ...meta, describe: (a) => `task: ${(a as { title?: string }).title ?? ""}` },
         execute: async ({ title, prompt, model }, ctx) => {
           if (taskIdOf(ctx.conversationKey)) return textResult("You are already inside a task. Do the work here instead of creating another one.");
-          const t = this.create({ title, prompt, ...(model ? { model } : {}), createdBy: "agent" });
+          const places = this.deps.placesFor?.(ctx.conversationKey);
+          const t = this.create({ title, prompt, ...(model ? { model } : {}), ...(places ? { places } : {}), createdBy: "agent" });
           return textResult(`Queued as ${t.id}.`);
         },
       }),

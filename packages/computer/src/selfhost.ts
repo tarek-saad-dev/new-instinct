@@ -7,7 +7,7 @@ import type { RegisteredTool, ToolContext, ToolResultLike } from "@open-instinct
 import { defineTool, textResult } from "@open-instinct/core";
 import { Type } from "typebox";
 import { DesktopdClient, desktopdTools, type DesktopdClientOptions } from "./desktopd.js";
-import { errorResult, isDesktopdError } from "./result.js";
+import { errorResult, isDesktopdError, desktopdToolResult } from "./result.js";
 
 /** An idle conversation gives the screen up after this long. */
 export const LEASE_MS = 90_000;
@@ -51,6 +51,37 @@ export class SelfHostedDesktop {
     this.client = new DesktopdClient(opts);
   }
 
+  /** One step instead of three: most work begins at an address. */
+  private openTool(): RegisteredTool {
+    return this.leased(
+      defineTool({
+        name: "browser_open",
+        label: "Open in the browser",
+        description:
+          "Open an address in your own browser and get the screenshot of the page. The quickest way to start: use the site's address, or a results address such as " +
+          "https://www.youtube.com/results?search_query=... or https://www.google.com/search?q=... Then click and type with computer.",
+        parameters: Type.Object({ url: Type.String({ minLength: 4, maxLength: 2000 }), new_tab: Type.Optional(Type.Boolean()) }),
+        meta: { capabilities: ["computer.use"], group: "computer", describe: (a) => `open ${String((a as { url?: string })?.url ?? "").slice(0, 120)}` },
+        execute: async ({ url, new_tab }) => {
+          const target = /^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`;
+          let parsed: URL;
+          try {
+            parsed = new URL(target);
+          } catch {
+            return errorResult("not a valid address");
+          }
+          if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return errorResult("only http and https addresses can be opened");
+          for (const step of [...(new_tab ? [{ action: "key", text: "ctrl+t" }] : []), { action: "key", text: "Escape" }, { action: "key", text: "ctrl+l" }, { action: "type", text: parsed.href }, { action: "key", text: "Return" }]) {
+            const r = await this.client.action({ ...step, no_screenshot: true } as Parameters<DesktopdClient["action"]>[0]);
+            if (r.is_error) return desktopdToolResult(r);
+          }
+          await new Promise((r) => setTimeout(r, 3500));
+          return desktopdToolResult(await this.client.action({ action: "screenshot" }));
+        },
+      }) as RegisteredTool,
+    );
+  }
+
   tools(): RegisteredTool[] {
     const base = desktopdTools(this.client, { dashboardLink: "the dashboard" });
     const wrapped = base
@@ -58,7 +89,7 @@ export class SelfHostedDesktop {
       .filter((t) => t.spec.name !== "request_takeover" && t.spec.name !== "takeover_status")
       .map((t) => (t.spec.name === "computer" || t.spec.name === "computer_batch" ? this.leased(t) : t))
       .map((t) => ({ spec: { ...t.spec, description: t.spec.description.replace("XFCE, Chromium, LibreOffice", "Chromium only").replaceAll("/data or", "/data/workspace or") } }));
-    return [...wrapped, this.takeoverTool(), this.shellTool()];
+    return [this.openTool(), ...wrapped, this.takeoverTool(), this.shellTool()];
   }
 
   private leased(tool: RegisteredTool): RegisteredTool {

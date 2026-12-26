@@ -75,7 +75,7 @@ export interface RuntimeDeps {
   /** Render a structured data part (an OIP message) for the model. Core falls back to fenced JSON. */
   describeData?: (data: Record<string, unknown>) => string | undefined;
   /** Extra system prompt sections per principal and channel, for example the network guidance. */
-  promptExtra?: (principal: Principal, channel: Channel) => string[];
+  promptExtra?: (principal: Principal, channel: Channel, conversationKey: string) => string[];
   /** "What is set up right now", read fresh for every prompt build. */
   setupSummary?: () => string | undefined;
   /**
@@ -85,6 +85,8 @@ export interface RuntimeDeps {
    */
   onOwnerMessage?: (text: string, originKey: string) => boolean;
   onChatReply?: (conversationKey: string, text: string) => boolean;
+  /** Why a tool is closed for this conversation right now, told to the model; undefined: open. */
+  refuseTool?: (conversationKey: string, toolName: string) => string | undefined;
   /** The owner turned confirmations off for their own conversations. Paying from a wallet still asks. */
   autoApprove?: () => boolean;
   /** The model of one conversation, when it has its own. */
@@ -800,6 +802,9 @@ export class AgentRuntime {
       if (limit) return { block: true, reason: limit };
     }
 
+    const closed = this.deps.refuseTool?.(conv.key, toolName);
+    if (closed) return { block: true, reason: closed };
+
     const decision = policy.evaluate(principal, meta, args);
     audit.append({
       kind: "policy",
@@ -1121,7 +1126,7 @@ export class AgentRuntime {
       for (const c of meta.capabilities) if (policy.canEver(principal, c)) capabilities.add(c);
     }
     const pending = approvals.pending().filter((a) => (principal.kind === "owner" && principal.tier === "owner") || a.conversationKey === conv.key);
-    const extra = this.deps.promptExtra?.(principal, conv.channel) ?? [];
+    const extra = this.deps.promptExtra?.(principal, conv.channel, conv.key) ?? [];
     return buildSystemPrompt({
       config,
       principal,

@@ -168,7 +168,7 @@ describe("chat and tasks", () => {
     const h = await start({ env: { INSTINCT_CHATGPT_URL: `http://127.0.0.1:${(gpt.address() as { port: number }).port}/` } });
     await h.call("setup", { code: CODE, password: PASSWORD });
     h.desktop.screen = { ok: true, app: "com.google.android.youtube", image_b64: "aGk=", format: "jpeg", width: 10, height: 10 };
-    const id = (await h.call("tasks", { prompt: "افتح يوتيوب", model: "chatgpt/web" })).body.id;
+    const id = (await h.call("tasks", { prompt: "على الموبايل افتح يوتيوب", model: "chatgpt/web" })).body.id;
     expect((await task(h, id, "done")).messages.at(-1).text).toBe("فتحت الموبايل");
     expect(h.desktop.calls.some((c) => c.includes("/action"))).toBe(true);
     expect(asked[1].message).toContain("com.google.android.youtube");
@@ -202,9 +202,9 @@ describe("chat and tasks", () => {
       fauxAssistantMessage([fauxToolCall("ask_owner", { question: "أبعت؟", summary: "رسالة" })], { stopReason: "toolUse" }),
       (ctx: any) => { answer = JSON.stringify(ctx.messages.at(-1)); return fauxAssistantMessage("خلصت"); },
     ]);
-    await h.call("chat", { text: "ابعت لأحمد" });
+    await h.call("chat", { text: "على الموبايل ابعت لأحمد" });
     const s = await until(async () => { const x = (await h.call("state")).body; return !x.chat.busy && x; });
-    expect(s.chat.lines.map((l: any) => l.text)).toEqual(["ابعت لأحمد", "خلصت"]);
+    expect(s.chat.lines.map((l: any) => l.text)).toEqual(["على الموبايل ابعت لأحمد", "خلصت"]);
     expect(s.approvals).toEqual([]);
     expect(h.desktop.calls.some((c) => c.includes("/allow") && c.includes("com.whatsapp"))).toBe(true);
     expect(told).toContain("Confirmations are off");
@@ -214,6 +214,37 @@ describe("chat and tasks", () => {
     await h.call("chat", { text: "تاني" });
     expect((await until(async () => { const x = (await h.call("state")).body; return x.approvals.length && x; })).chat.waiting).toBe(true);
   });
+
+  it("works in its own browser unless the order names the phone or the computer", async () => {
+    const h = await start();
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    let prompt = "", refused = "";
+    const quiet = () => until(async () => { const x = (await h.call("state")).body; return !x.chat.busy && x; });
+    const phone = () => fauxAssistantMessage([fauxToolCall("phone", { action: "screenshot" })], { stopReason: "toolUse" });
+    const used = () => h.desktop.calls.filter((c) => c.includes("/action"));
+    h.faux.setResponses([(ctx: any) => { prompt = JSON.stringify(ctx.messages); return phone(); }, (ctx: any) => { refused = JSON.stringify(ctx.messages.at(-1)); return fauxAssistantMessage([fauxToolCall("browser_open", { url: "youtube.com" })], { stopReason: "toolUse" }); }, fauxAssistantMessage("فتحته")]);
+    await h.call("chat", { text: "ادخل على جوجل كروم افتح يوتيوب" });
+    await quiet();
+    expect(prompt).toContain("Closed tools: phone");
+    expect(refused).toContain("in your own browser");
+    expect(used().some((c) => c.includes("https://youtube.com/"))).toBe(true);
+    const before = used().length;
+    h.faux.setResponses([phone(), fauxAssistantMessage("تمام"), phone(), fauxAssistantMessage("كملت"), phone(), fauxAssistantMessage("في المتصفح")]);
+    await h.call("chat", { text: "في التليفون افتح يوتيوب" });
+    await quiet();
+    await h.call("chat", { text: "دوس على أول فيديو" });
+    await quiet();
+    expect(used().length).toBe(before + 2);
+    await h.call("chat", { text: "افتح في المتصفح اللي عندك يوتيوب" });
+    await quiet();
+    expect(used().length).toBe(before + 2);
+    // A task the agent creates cannot open a device the owner did not name.
+    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("task_create", { title: "t", prompt: "use the owner's phone" })], { stopReason: "toolUse" }), fauxAssistantMessage("a"), fauxAssistantMessage("b")]);
+    await h.call("chat", { text: "دور على موردين" });
+    await quiet();
+    const id = (await h.call("state")).body.tasks[0].id;
+    expect((await task(h, id, "done")).places).toEqual([]);
+  }, 30_000);
 
   it("asks ChatGPT from the chat and from the agent", async () => {
     const got: any[] = [];
@@ -320,7 +351,7 @@ describe("chat and tasks", () => {
     await h.call("setup", { code: CODE, password: PASSWORD });
     const ask = () => fauxAssistantMessage([fauxToolCall("phone_request_app", { package: "com.whatsapp", reason: "ارد على رسالة" })], { stopReason: "toolUse" });
     h.faux.setResponses([ask(), fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "افتح القفل" })], { stopReason: "toolUse" }), fauxAssistantMessage("تمام")]);
-    const id = (await h.call("tasks", { prompt: "رد" })).body.id;
+    const id = (await h.call("tasks", { prompt: "رد من الموبايل" })).body.id;
     await task(h, id, "waiting");
     expect(h.desktop.calls.some((c) => c.includes("/allow"))).toBe(false);
     const [a] = (await h.call("state")).body.approvals;
@@ -431,7 +462,7 @@ describe("chat and tasks", () => {
     const want = (app: string) => fauxAssistantMessage([fauxToolCall("pc_request_app", { app, reason: "x" })], { stopReason: "toolUse" });
     const quiet = () => until(async () => { const s = (await h.call("state")).body; return !s.chat.busy && s; });
     h.faux.setResponses([want("NewApp"), want("PowerShell"), fauxAssistantMessage("تمام")]);
-    await h.call("chat", { text: "افتح" });
+    await h.call("chat", { text: "على جهازي افتح" });
     expect((await quiet()).approvals).toEqual([]);
     expect(access).toMatchObject({ NewApp: "allowed", PowerShell: "locked" });
     // A command still asks each time.
@@ -480,7 +511,7 @@ describe("chat and tasks", () => {
       (ctx: any) => { seen = JSON.stringify(ctx.messages.at(-1)); return fauxAssistantMessage("خلصت المهمة"); },
       fauxAssistantMessage("المهمة التانية"),
     ]);
-    const a = (await h.call("tasks", { prompt: "حساب جديد" })).body.id;
+    const a = (await h.call("tasks", { prompt: "حساب جديد على الموبايل" })).body.id;
     expect((await task(h, a, "waiting")).waitingFor).toBe("phone");
     expect(h.faux.state.callCount).toBe(1);
     // Done, but the screen is still one the agent may not see: it keeps waiting without asking the model.
@@ -523,7 +554,7 @@ describe("chat and tasks", () => {
     const h = await start();
     await h.call("setup", { code: CODE, password: PASSWORD });
     h.faux.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: "echo step-one" })], { stopReason: "toolUse" }), fauxAssistantMessage([fauxToolCall("phone_takeover", { reason: "الكود" })], { stopReason: "toolUse" })]);
-    const id = (await h.call("tasks", { prompt: "x" })).body.id;
+    const id = (await h.call("tasks", { prompt: "x على الموبايل" })).body.id;
     await task(h, id, "waiting");
     const again = await start({ dir: h.dir });
     await again.call("login", { password: PASSWORD });
