@@ -359,7 +359,7 @@ export class TaskRunner {
           if (taskIdOf(ctx.conversationKey)) return textResult("You are already inside a task. Do the work here instead of creating another one.");
           const places = this.deps.placesFor?.(ctx.conversationKey);
           const t = this.create({ title, prompt, ...(model ? { model } : {}), ...(places ? { places } : {}), createdBy: "agent" });
-          return textResult(`Queued as ${t.id}.`);
+          return textResult(`Queued as ${t.id}. It works by itself and its result reaches the owner in this chat when it is finished. Do not wait for it or look it up: end your turn now with one short sentence.`);
         },
       }),
       defineTool({
