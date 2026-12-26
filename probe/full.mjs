@@ -3,7 +3,7 @@ const B = "http://127.0.0.1:3510/api/"; let cookie = "";
 const call = async (p, b) => { const r = await fetch(B + p, { method: b ? "POST" : "GET", headers: { ...(cookie ? { cookie } : {}), ...(b ? { "x-instinct-web": "1", "x-forwarded-proto": "https" } : {}) }, ...(b ? { body: JSON.stringify(b) } : {}) }); const c = r.headers.get("set-cookie"); if (c) cookie = c.split(";")[0]; return r.json(); };
 const code = execSync("sudo cat /tmp/ni/env/setup-code").toString().trim();
 console.log("## setup", JSON.stringify(await call("setup", { code, password: "a-long-password-1" })));
-const t0 = Date.now(); console.log("## switch", JSON.stringify(await call("models", { model: "chatgpt/web" })), ((Date.now() - t0) / 1000).toFixed(0) + "s");
+const t0 = Date.now(); for (let i = 0; i < 5; i++) { const r = await call("models", { model: "chatgpt/web" }); console.log("## switch", JSON.stringify(r)); if (r.ok) break; await new Promise((x) => setTimeout(x, 20000)); }
 for (const text of (process.env.ORDERS || "افتح في المتصفح الى عندك يوتيوب على اغنيه انا هونت عليك").split("|")) {
   await call("chat", { text }); const t = Date.now(); let s;
   do { await new Promise((r) => setTimeout(r, 3000)); s = await call("state"); } while (s.chat.busy && !s.chat.waiting && Date.now() - t < 15 * 60e3);
