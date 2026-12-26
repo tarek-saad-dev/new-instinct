@@ -9,6 +9,7 @@ import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { DesktopLease, Handoff, Phone, SelfHostedDesktop } from "@open-instinct/computer";
 import { desktopdToolResult } from "@open-instinct/computer";
+import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AgentRuntime, Approval, ApprovalStore, AuditLog, InstinctConfig, MemoryStore, Policy, Scheduler, StateDir, ToolRegistry } from "@open-instinct/core";
 import { resolveModel, saveConfig, textResult } from "@open-instinct/core";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -18,6 +19,7 @@ import { WebAuth, MIN_PASSWORD } from "./auth.js";
 import { Budget } from "./budget.js";
 import { WebChat } from "./chat.js";
 import { ChatGpt } from "./chatgpt.js";
+import { PROVIDERS, modelChoices, tryModel } from "./models.js";
 import { Waits, isGo, verdict, type Outcome, type WaitKind } from "./waits.js";
 import { McpHub } from "./mcp-hub.js";
 import { PcHub } from "./pc.js";
@@ -58,6 +60,9 @@ export interface WebDeps {
   phone?: Phone;
   runtime: () => AgentRuntime;
   modelSpec: string;
+  /** How the runtime calls a model, and the key it would use. */
+  streamFn: StreamFn;
+  apiKeyFor: (provider: string) => string | undefined;
   memory: MemoryStore;
   log: (m: string) => void;
   /** Ends the process so the supervisor starts it with the new settings. */
@@ -83,6 +88,9 @@ export function createWebApp(deps: WebDeps) {
   };
   const chat = new WebChat(state, deps.runtime, idle);
   const waits = new Waits();
+  let modelSpec = deps.modelSpec;
+  let trying = false;
+  const providerOf = (spec: string) => PROVIDERS.find((p) => spec.startsWith(`${p.id}/`));
   const chatgpt = new ChatGpt(env.INSTINCT_CHATGPT_URL?.trim() || undefined);
   const waitMs = (Number(env.INSTINCT_OWNER_WAIT_MIN) || 180) * 60_000;
   let takeover: Held | undefined = state.readJson<Held | null>("takeover.json", null) ?? undefined;
@@ -299,12 +307,11 @@ export function createWebApp(deps: WebDeps) {
   async function snapshot(): Promise<Record<string, unknown>> {
     const mode = desktop ? await desktop.client.mode() : undefined;
     const holder = desktop?.lease.current();
-    const model = settings.get().model ?? deps.modelSpec;
     return {
       name: deps.config.agent.name,
       owner: deps.config.owner.name,
-      model: deps.modelSpec,
-      hasKey: !model.startsWith("deepseek/") || Boolean(settings.overlay(env).DEEPSEEK_API_KEY),
+      model: modelSpec,
+      hasKey: !providerOf(modelSpec) || Boolean(deps.apiKeyFor(providerOf(modelSpec)!.id)),
       chat: { lines: chat.lines(), busy: chat.busy, waiting: Boolean(waits.get(chat.key)) },
       tasks: tasks.list().map((t) => ({ id: t.id, title: t.title, status: t.status, waitingFor: t.waitingFor, createdAt: t.createdAt, finishedAt: t.finishedAt, createdBy: t.createdBy, last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined })).reverse(),
       approvals: approvals.pending().map((a) => ({ token: a.token, summary: a.summary, tool: a.toolName, task: taskIdOf(a.conversationKey), createdAt: a.createdAt, expiresAt: a.expiresAt })),
@@ -579,10 +586,29 @@ export function createWebApp(deps: WebDeps) {
         }
         case "POST schedules":
           return json(res, 200, { ok: parts[2] === "delete" && deps.scheduler.delete(parts[1] ?? "") });
+        case "GET models":
+          return json(res, 200, { current: modelSpec, providers: PROVIDERS.map((p) => ({ id: p.id, name: p.name, key: p.key, site: p.site, hasKey: Boolean(deps.apiKeyFor(p.id)), models: modelChoices(p) })) });
+        case "POST models": {
+          const spec = str(body.model);
+          const model = resolveModel(spec, settings.overlay(env));
+          const provider = providerOf(spec);
+          const key = deps.apiKeyFor(model.provider);
+          if (provider && !key) return json(res, 400, { error: "no_key", provider: provider.id });
+          if (trying) return json(res, 409, { error: "a model is being tried already" });
+          trying = true;
+          // A wrong key or an empty balance shows here, not in the middle of a job.
+          const wrong = await tryModel(deps.streamFn, model, key).finally(() => (trying = false));
+          if (wrong) return json(res, 400, { error: `model_failed: ${wrong}` });
+          settings.update({ model: spec });
+          modelSpec = spec;
+          deps.runtime().setModel(model);
+          deps.log(`model switched to ${spec}`);
+          return json(res, 200, { ok: true, model: spec });
+        }
         case "GET settings": {
           const s = settings.get();
           const eff = settings.overlay(env);
-          return json(res, 200, { model: s.model ?? deps.modelSpec, dailyBudgetUsd: s.dailyBudgetUsd, keys: Object.fromEntries(EDITABLE_KEYS.map((k) => [k, Boolean(eff[k])])), ownerName: deps.config.owner.name });
+          return json(res, 200, { model: modelSpec, dailyBudgetUsd: s.dailyBudgetUsd, keys: Object.fromEntries(EDITABLE_KEYS.map((k) => [k, Boolean(eff[k])])), ownerName: deps.config.owner.name });
         }
         case "POST settings": {
           let needsRestart = false;
@@ -599,11 +625,6 @@ export function createWebApp(deps: WebDeps) {
           if (str(body.ownerName)) {
             deps.config.owner.name = str(body.ownerName).slice(0, 60);
             saveConfig(state, deps.config);
-          }
-          if (str(body.model) && str(body.model) !== (settings.get().model ?? deps.modelSpec)) {
-            resolveModel(str(body.model), settings.overlay(env));
-            settings.update({ model: str(body.model) });
-            needsRestart = true;
           }
           if (needsRestart) restart();
           return json(res, 200, { ok: true, restarting: needsRestart });
@@ -721,7 +742,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, chat, mcp, auth, pc, chatgpt, waitForOwner,
+    handle, upgrade, tasks, budget, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });

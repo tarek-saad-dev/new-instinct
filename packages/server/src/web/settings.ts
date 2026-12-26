@@ -1,6 +1,7 @@
 /** Settings the owner edits in the dashboard. Keys live in secrets/ (0600) and are never sent back to the browser. */
 import fs from "node:fs";
 import type { StateDir } from "@open-instinct/core";
+import { MODEL_KEYS } from "./models.js";
 
 const FILE = "secrets/settings.json";
 
@@ -23,7 +24,7 @@ export interface WebSettings {
   mcp: McpServerConfig[];
 }
 
-export const EDITABLE_KEYS = ["DEEPSEEK_API_KEY", "COMPOSIO_API_KEY", "OPENROUTER_API_KEY"] as const;
+export const EDITABLE_KEYS: readonly string[] = ["COMPOSIO_API_KEY", ...MODEL_KEYS];
 
 export function writeSecretJson(state: StateDir, name: string, value: unknown): void {
   fs.mkdirSync(state.path("secrets"), { recursive: true, mode: 0o700 });

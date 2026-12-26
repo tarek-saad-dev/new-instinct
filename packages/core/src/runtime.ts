@@ -618,6 +618,12 @@ export class AgentRuntime {
     return true;
   }
 
+  /** Use another model from the next turn on, in conversations that are open too. */
+  setModel(model: RuntimeDeps["model"]): void {
+    this.deps.model = model;
+    for (const conv of this.conversations.values()) conv.agent.state.model = model;
+  }
+
   /** Save a conversation in the middle of its turn, so a restart does not lose what it did so far. */
   checkpoint(key: string): void {
     this.conversations.get(key)?.persist();
