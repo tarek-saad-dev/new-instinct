@@ -5,6 +5,7 @@
  * sent or booked something.
  */
 import { randomBytes } from "node:crypto";
+import type { Plan, Verdict } from "./brain.js";
 import { placesIn, type Place } from "./places.js";
 import { Type } from "typebox";
 import { defineTool, textResult, type AgentRuntime, type Approval, type ApprovalStore, type InboundMessage, type RegisteredTool, type StateDir } from "@open-instinct/core";
@@ -23,6 +24,9 @@ export interface Task {
   /** Why it is waiting: an approval, the browser, the phone, or an answer. */
   waitingFor?: "approval" | "takeover" | "phone" | "pc" | "answer";
   createdBy: "owner" | "agent";
+  /** How it is meant to be done, and what changed on the way. */
+  plan?: Plan;
+  notes?: string[];
   /** The owner's devices this task may use, named in the order. */
   places?: Place[];
   /** The model that does it; unset: the one in use. */
@@ -50,6 +54,10 @@ export interface TaskRunnerDeps {
   onIdle?: (key: string) => void;
   /** The devices open to the conversation that creates a task. */
   placesFor?: (key: string) => Place[] | undefined;
+  /** Before a turn: `order` is what the owner just said, unless they only said to go on. */
+  onTurn?: (task: Task, order: string, first: boolean) => Promise<void>;
+  /** After a turn, before the owner hears of it. */
+  review?: (task: Task, said: string, declared?: string) => Promise<Verdict>;
   /** Throws when a model cannot be used. */
   checkModel?: (spec: string) => void;
   onSettled?: (task: Task) => void;
@@ -169,6 +177,7 @@ export class TaskRunner {
     delete task.finishedAt;
     this.save();
     await this.guarded(task, async () => {
+      await this.deps.onTurn?.(task, text, first);
       const msg: InboundMessage = {
         id: `web:${randomBytes(12).toString("hex")}`,
         channel: "chat",
@@ -202,8 +211,20 @@ export class TaskRunner {
     go();
     this.clocks.set(task.id, { go, pause: () => { clearTimeout(timer); left = Math.max(1000, left - (Date.now() - since)); } });
     let result: { text: string; failed: boolean };
+    let judged: Verdict | undefined;
     try {
       result = await turn();
+      // Not finished, or a question the agent can settle itself: go on without the owner.
+      while (this.deps.review && !result.failed && !timedOut && (task.status as TaskStatus) === "running" && !this.collect.has(task.id) && !this.deps.heldFor(key) && !this.deps.approvals.pending().some((a) => a.conversationKey === key)) {
+        judged = await this.deps.review(task, result.text, this.outcomes.get(task.id));
+        if (judged.kind !== "go" || timedOut || (task.status as TaskStatus) !== "running") break;
+        this.outcomes.delete(task.id);
+        const r = await this.deps.runtime().handleInbound(
+          { id: `web:${randomBytes(12).toString("hex")}`, channel: "chat", conversationKey: key, from: "owner", text: judged.text, replyRef: {}, receivedAt: this.iso(), source: "task" },
+          { waitForCompletion: true },
+        );
+        result = { text: r.reply ?? "", failed: r.failed === true };
+      }
     } catch (err) {
       result = { text: (err as Error).message, failed: true };
     } finally {
@@ -220,8 +241,8 @@ export class TaskRunner {
     if (result.failed) task.status = "failed";
     else if (this.deps.heldFor(key)) Object.assign(task, { status: "waiting", waitingFor: this.deps.heldFor(key) });
     else if (this.deps.approvals.pending().some((a) => a.conversationKey === key)) Object.assign(task, { status: "waiting", waitingFor: "approval" });
-    else if (declared === "waiting") Object.assign(task, { status: "waiting", waitingFor: "answer" });
-    else task.status = declared ?? "done";
+    else if (judged?.kind === "ask" || declared === "waiting") Object.assign(task, { status: "waiting", waitingFor: "answer" });
+    else task.status = declared ?? (judged?.kind === "accept" && judged.failed ? "failed" : "done");
     if (!ACTIVE.has(task.status)) task.finishedAt = this.iso();
     this.save();
     this.deps.onSettled?.(task);
@@ -244,6 +265,13 @@ export class TaskRunner {
     const task = this.get(id);
     const last = task?.messages.filter((m) => m.from === "owner").at(-1);
     return last ? Date.parse(last.at) : 0;
+  }
+  setPlan(id: string, plan: Plan, note: string): void {
+    const task = this.get(id);
+    if (!task) return;
+    task.plan = plan;
+    if (note) task.notes = [...(task.notes ?? []), note].slice(-8);
+    this.save();
   }
   /** A newer order took what this task was waiting for; it goes on when the owner says so. */
   displaced(id: string, text: string): void {
