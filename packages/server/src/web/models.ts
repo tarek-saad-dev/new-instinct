@@ -2,7 +2,10 @@
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
+import { resolveModel } from "@open-instinct/core";
 import { Type } from "typebox";
+import { DEFAULT_URL } from "./chatgpt.js";
+import { TEXT_API } from "./text-agent.js";
 
 /** Providers offered, the variable their key is saved under, and where the owner gets one. */
 export const PROVIDERS = [
@@ -40,9 +43,62 @@ export function modelChoices(provider: (typeof PROVIDERS)[number]): ModelChoice[
     .map((m) => ({ spec: `${m.provider}/${m.id}`, name: m.name, in: m.cost.input, out: m.cost.output, vision: m.input.includes("image"), top: top.includes(m.id) }));
 }
 
+/** A model at an address of the owner's choice. text: a service like their ChatGPT one, a message in and a reply out. */
+export interface CustomModel {
+  id: string;
+  name: string;
+  kind: "openai" | "text";
+  url: string;
+  modelId: string;
+  key?: string;
+  in: number;
+  out: number;
+  vision: boolean;
+}
+export const CHATGPT_SPEC = "chatgpt/web";
+const customProvider = (id: string): string => `custom-${id}`;
+export const specOf = (c: CustomModel): string => `${customProvider(c.id)}/${c.modelId}`;
+
+/** Every spec the owner can name: the catalog, what they added, and their ChatGPT service. */
+export function resolveAnyModel(spec: string, custom: readonly CustomModel[], env: NodeJS.ProcessEnv): Model<any> {
+  const made = (c: { name: string; modelId: string; url: string; provider: string; kind: CustomModel["kind"]; in: number; out: number; vision: boolean }): Model<any> => ({
+    id: c.modelId, name: c.name, api: c.kind === "text" ? TEXT_API : "openai-completions", provider: c.provider, baseUrl: c.url, reasoning: false,
+    input: c.vision ? ["text", "image"] : ["text"], cost: { input: c.in, output: c.out, cacheRead: c.in, cacheWrite: c.in }, contextWindow: 128_000, maxTokens: 8192,
+  }) as Model<any>;
+  if (spec === CHATGPT_SPEC) return made({ name: "ChatGPT", modelId: "web", url: env.INSTINCT_CHATGPT_URL?.trim() || DEFAULT_URL, provider: "chatgpt", kind: "text", in: 0, out: 0, vision: true });
+  const own = custom.find((c) => specOf(c) === spec);
+  if (own) return made({ ...own, provider: customProvider(own.id) });
+  if (spec.startsWith("custom-")) throw new Error("this model was removed");
+  return resolveModel(spec, env);
+}
+/** The key of a model the owner added; "none" for one without, since the libraries insist on a value. */
+export function customKey(provider: string, custom: readonly CustomModel[]): string | undefined {
+  const own = custom.find((c) => customProvider(c.id) === provider);
+  return own ? own.key || (own.kind === "openai" ? "none" : undefined) : undefined;
+}
+export function checkCustom(b: Record<string, unknown>, id: string): CustomModel {
+  const str = (v: unknown, n: number): string => (typeof v === "string" ? v.trim().slice(0, n) : "");
+  const num = (v: unknown): number => (Number(v) >= 0 && Number(v) < 10_000 ? Number(v) : 0);
+  const kind = b.kind === "text" ? "text" : "openai";
+  let url: URL;
+  try {
+    url = new URL(str(b.url, 500));
+  } catch {
+    throw new Error("the address is not valid");
+  }
+  if (url.protocol !== "https:" || url.username) throw new Error("the address must start with https://");
+  const name = str(b.name, 60);
+  const modelId = kind === "text" ? "chat" : str(b.modelId, 120);
+  if (!name || !modelId || /\s/.test(modelId)) throw new Error("name and model id are required");
+  const key = str(b.key, 500);
+  return { id, name, kind, url: url.href.replace(/\/(chat\/completions)?$/, kind === "openai" ? "" : "$&"), modelId, ...(key ? { key } : {}), in: num(b.in), out: num(b.out), vision: b.vision === true };
+}
+
 /** One tiny request with a tool, as the agent makes them. Returns what is wrong, or undefined when it works. */
 export async function tryModel(streamFn: StreamFn, model: Model<any>, apiKey: string | undefined): Promise<string | undefined> {
-  const signal = AbortSignal.timeout(45_000);
+  // A text service opens a web page for every step.
+  const seconds = model.api === TEXT_API ? 150 : 45;
+  const signal = AbortSignal.timeout(seconds * 1000);
   const hide = (t: string): string => (apiKey ? t.split(apiKey).join("…") : t).replace(/\b(sk|key|AIza|xai|gsk)[-_A-Za-z0-9*]{8,}/g, "…").slice(0, 240);
   try {
     const timestamp = Date.now();
@@ -58,9 +114,9 @@ export async function tryModel(streamFn: StreamFn, model: Model<any>, apiKey: st
       { ...(apiKey ? { apiKey } : {}), maxTokens: 256, signal },
     );
     const m = await stream.result();
-    if (signal.aborted) return "no answer in 45 seconds";
+    if (signal.aborted) return `no answer in ${seconds} seconds`;
     return m.stopReason === "error" || m.stopReason === "aborted" ? hide(m.errorMessage || "the provider refused") : undefined;
   } catch (err) {
-    return signal.aborted ? "no answer in 45 seconds" : hide((err as Error).message);
+    return signal.aborted ? `no answer in ${seconds} seconds` : hide((err as Error).message);
   }
 }

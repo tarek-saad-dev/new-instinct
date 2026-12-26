@@ -11,7 +11,7 @@ import type { DesktopLease, Handoff, Phone, SelfHostedDesktop } from "@open-inst
 import { desktopdToolResult } from "@open-instinct/computer";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AgentRuntime, Approval, ApprovalStore, AuditLog, InstinctConfig, MemoryStore, Policy, Scheduler, StateDir, ToolRegistry } from "@open-instinct/core";
-import { resolveModel, saveConfig, textResult } from "@open-instinct/core";
+import { saveConfig, textResult } from "@open-instinct/core";
 import { WebSocketServer, type WebSocket } from "ws";
 import { resolveInsideWorkspace } from "../file-tools.js";
 import { readBody } from "../http.js";
@@ -19,7 +19,7 @@ import { WebAuth, MIN_PASSWORD } from "./auth.js";
 import { Budget } from "./budget.js";
 import { WebChat } from "./chat.js";
 import { ChatGpt } from "./chatgpt.js";
-import { PROVIDERS, modelChoices, tryModel } from "./models.js";
+import { CHATGPT_SPEC, PROVIDERS, checkCustom, modelChoices, resolveAnyModel, specOf, tryModel, type ModelChoice } from "./models.js";
 import { Waits, isGo, verdict, type Outcome, type WaitKind } from "./waits.js";
 import { McpHub } from "./mcp-hub.js";
 import { PcHub } from "./pc.js";
@@ -90,6 +90,32 @@ export function createWebApp(deps: WebDeps) {
   const waits = new Waits();
   let modelSpec = deps.modelSpec;
   let trying = false;
+  const resolve = (spec: string) => resolveAnyModel(spec, settings.get().custom, settings.overlay(env));
+  /** The model of a spec that can be used right now. */
+  const usable = (spec: string) => {
+    const model = resolve(spec);
+    if (providerOf(spec) && !deps.apiKeyFor(model.provider)) throw new Error("no_key");
+    return model;
+  };
+  /** A task's own model. One whose key or entry is gone falls back to the model in use. */
+  const modelFor = (key: string) => {
+    const spec = tasks.get(taskIdOf(key) ?? "")?.model;
+    if (!spec) return undefined;
+    try {
+      return usable(spec);
+    } catch {
+      return undefined;
+    }
+  };
+  const ownModels = (): Array<ModelChoice & { custom?: string; slow?: boolean }> => [
+    { spec: CHATGPT_SPEC, name: "ChatGPT", in: 0, out: 0, vision: true, top: true, slow: true },
+    ...settings.get().custom.map((c) => ({ spec: specOf(c), name: c.name, in: c.in, out: c.out, vision: c.vision, top: true, custom: c.id, ...(c.kind === "text" ? { slow: true } : {}) })),
+  ];
+  /** What the agent may put in task_create's model. */
+  const modelGuidance = (): string => {
+    const ready = [...ownModels(), ...PROVIDERS.filter((p) => deps.apiKeyFor(p.id)).flatMap((p) => modelChoices(p).filter((m) => m.top))];
+    return `## Models\nYou run on ${modelSpec}. A task can run on another one (task_create, model). Ready now:\n${ready.map((m) => `- ${m.spec}: ${m.name}, $${m.in}/$${m.out} per million tokens${m.vision ? ", sees pictures" : ", text only"}${"slow" in m && m.slow ? ", about 30 seconds per step" : ""}`).join("\n")}`;
+  };
   const providerOf = (spec: string) => PROVIDERS.find((p) => spec.startsWith(`${p.id}/`));
   const chatgpt = new ChatGpt(env.INSTINCT_CHATGPT_URL?.trim() || undefined);
   const waitMs = (Number(env.INSTINCT_OWNER_WAIT_MIN) || 180) * 60_000;
@@ -113,6 +139,7 @@ export function createWebApp(deps: WebDeps) {
     state, approvals, runtime: deps.runtime, log,
     heldFor: (key) => (takeover?.key === key ? "takeover" : phoneHeld?.key === key ? "phone" : pc.held?.key === key ? "pc" : undefined),
     onIdle: idle,
+    checkModel: (spec) => void usable(spec),
     onSettled: (t) => {
       if (t.status === "done" || t.status === "failed" || t.status === "waiting") chat.add("notice", `${t.status}|${t.id}|${t.title}`);
     },
@@ -313,7 +340,7 @@ export function createWebApp(deps: WebDeps) {
       model: modelSpec,
       hasKey: !providerOf(modelSpec) || Boolean(deps.apiKeyFor(providerOf(modelSpec)!.id)),
       chat: { lines: chat.lines(), busy: chat.busy, waiting: Boolean(waits.get(chat.key)) },
-      tasks: tasks.list().map((t) => ({ id: t.id, title: t.title, status: t.status, waitingFor: t.waitingFor, createdAt: t.createdAt, finishedAt: t.finishedAt, createdBy: t.createdBy, last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined })).reverse(),
+      tasks: tasks.list().map((t) => ({ id: t.id, title: t.title, status: t.status, waitingFor: t.waitingFor, model: t.model, createdAt: t.createdAt, finishedAt: t.finishedAt, createdBy: t.createdBy, last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined })).reverse(),
       approvals: approvals.pending().map((a) => ({ token: a.token, summary: a.summary, tool: a.toolName, task: taskIdOf(a.conversationKey), createdAt: a.createdAt, expiresAt: a.expiresAt })),
       desktop: desktop ? { online: mode?.mode !== undefined, mode: mode?.mode, reason: takeover?.reason, task: takeover?.key ? taskIdOf(takeover.key) : undefined, holder: holder ? taskIdOf(holder) ?? "chat" : undefined } : undefined,
       phone: phone
@@ -427,13 +454,15 @@ export function createWebApp(deps: WebDeps) {
         }
         case "POST tasks": {
           const [, id, verb] = parts;
-          if (!id) return json(res, 200, { id: tasks.create({ title: str(body.title), prompt: str(body.prompt) }).id });
+          if (!id) return json(res, 200, { id: tasks.create({ title: str(body.title), prompt: str(body.prompt), ...(str(body.model) ? { model: str(body.model) } : {}) }).id });
           const ok =
             verb === "cancel" ? tasks.cancel(id)
             : verb === "reply" && str(body.text) ? (await answerWait(taskKey(id), str(body.text), ip)) || Boolean(tasks.resume(id, str(body.text)))
             : verb === "retry" ? Boolean(tasks.resume(id, "The previous attempt stopped. Check what was already done before repeating any step, then continue.", "↻"))
+            : verb === "model" ? tasks.setModel(id, str(body.model))
             : verb === "delete" ? tasks.remove(id)
             : false;
+          if (ok && verb === "model") deps.runtime().setModel();
           return json(res, ok ? 200 : 409, { ok });
         }
         case "POST approvals": {
@@ -587,10 +616,24 @@ export function createWebApp(deps: WebDeps) {
         case "POST schedules":
           return json(res, 200, { ok: parts[2] === "delete" && deps.scheduler.delete(parts[1] ?? "") });
         case "GET models":
-          return json(res, 200, { current: modelSpec, providers: PROVIDERS.map((p) => ({ id: p.id, name: p.name, key: p.key, site: p.site, hasKey: Boolean(deps.apiKeyFor(p.id)), models: modelChoices(p) })) });
+          return json(res, 200, { current: modelSpec, providers: [{ id: "mine", name: "موديلاتك", hasKey: true, models: ownModels() }, ...PROVIDERS.map((p) => ({ id: p.id, name: p.name, key: p.key, site: p.site, hasKey: Boolean(deps.apiKeyFor(p.id)), models: modelChoices(p) }))] });
         case "POST models": {
+          if (parts[1] === "custom") {
+            const custom = settings.get().custom;
+            if (parts[3] === "delete") {
+              const gone = custom.find((c) => c.id === parts[2]);
+              if (!gone) return json(res, 404, { error: "not found" });
+              if (specOf(gone) === modelSpec) return json(res, 409, { error: "in_use" });
+              settings.update({ custom: custom.filter((c) => c !== gone) });
+              return json(res, 200, { ok: true });
+            }
+            if (custom.length >= 40) return json(res, 400, { error: "too many models" });
+            const added = checkCustom(body, randomBytes(4).toString("hex"));
+            settings.update({ custom: [...custom, added] });
+            return json(res, 200, { ok: true, model: specOf(added) });
+          }
           const spec = str(body.model);
-          const model = resolveModel(spec, settings.overlay(env));
+          const model = resolve(spec);
           const provider = providerOf(spec);
           const key = deps.apiKeyFor(model.provider);
           if (provider && !key) return json(res, 400, { error: "no_key", provider: provider.id });
@@ -742,7 +785,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec,
+    handle, upgrade, tasks, budget, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });

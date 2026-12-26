@@ -97,3 +97,4 @@ nav button{flex:1;justify-content:center;padding:6px 0;font-size:11.5px;gap:2px;
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 .models{display:grid;gap:6px;grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}.model{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:start}.model .hint{margin:0}.model.on{border-color:var(--brand);box-shadow:inset 0 0 0 1px var(--brand)}
 .model:disabled{opacity:1;color:var(--mute);background:var(--bg);border-style:dashed;cursor:not-allowed}
+.own{display:flex;gap:4px;align-items:stretch}.own .model{flex:1}.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}.row select{width:auto;max-width:100%}

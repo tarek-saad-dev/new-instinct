@@ -132,8 +132,20 @@ const modelName = (spec) => MODELS?.providers.flatMap((p) => p.models).find((m) 
 function fillReply(to) {
   const ready = (MODELS?.providers || []).filter((p) => p.hasKey), known = ready.flatMap((p) => p.models.filter((m) => m.top || m.spec === S.model));
   if (!known.some((m) => m.spec === S.model)) known.unshift({ spec: S.model, name: modelName(S.model) });
-  to.replaceChildren(h("optgroup", { label: "بينفذ" }, known.map((m) => h("option", { value: m.spec }, m.name.replace(/^[^:]+: /, ""))), h("option", { value: "more" }, "موديلات تانية…")), h("optgroup", { label: "بيرد بس" }, h("option", { value: "chatgpt" }, "ChatGPT")));
+  to.replaceChildren(h("optgroup", { label: "بينفذ" }, known.map((m) => h("option", { value: m.spec }, m.name.replace(/^[^:]+: /, ""))), h("option", { value: "more" }, "موديلات تانية…")), h("optgroup", { label: "سؤال سريع من غير تنفيذ" }, h("option", { value: "chatgpt" }, "ChatGPT + صورة")));
   to.value = drafts.to === "chatgpt" ? "chatgpt" : S.model;
+}
+/** A model for one task; the first choice leaves it to the model in use. */
+function modelPick(id, chosen = "", onchange) {
+  const el = h("select", { id, onchange: () => onchange?.(el.value) });
+  const fill = () => {
+    const ready = (MODELS?.providers || []).filter((p) => p.hasKey);
+    el.replaceChildren(h("option", { value: "" }, "الموديل الحالي"), ...ready.map((p) => h("optgroup", { label: p.name }, p.models.filter((m) => m.top || m.spec === chosen).map((m) => h("option", { value: m.spec }, m.name.replace(/^[^:]+: /, ""))))));
+    if (chosen && ![...el.options].some((o) => o.value === chosen)) el.append(h("option", { value: chosen }, chosen));
+    el.value = chosen;
+  };
+  fill(); (MODELS ? Promise.resolve() : loadModels()).then(fill).catch(() => {});
+  return el;
 }
 async function pickReply(to, shown) {
   const v = to.value;
@@ -149,17 +161,37 @@ async function useModel(spec) {
   catch (e) { toast(modelError(e.message), 9000); return false; }
 }
 function modelError(m) {
+  if (/verification|captcha/i.test(m)) return "ChatGPT طالب تأكيد إنك مش روبوت، فالخدمة واقفة. فضلنا على الموديل القديم.";
   if (/no_key/.test(m)) return "ضيف مفتاح الشركة دي الأول من الإعدادات.";
   const why = m.replace(/^model_failed: /, "");
   if (/401|403|invalid.*key|incorrect.*key|unauthori|authentication/i.test(why)) return "المفتاح غلط أو مش مفعّل. فضلنا على الموديل القديم.";
   if (/402|balance|quota|credit|billing|insufficient/i.test(why)) return "مفيش رصيد في حساب الشركة دي. فضلنا على الموديل القديم.";
   return `الموديل مردّش، ففضلنا على القديم: ${why}`;
 }
+/** The owner's ChatGPT service and every model they add by address. */
+function ownModels(p, draw) {
+  const price = (m) => m.slow ? "حوالي 30 ثانية للخطوة" : m.in || m.out ? `$${m.in} / $${m.out}` : "من غير سعر";
+  const list = h("div", { class: "models" }, p.models.map((m) => h("div", { class: "own" }, h("button", { type: "button", class: `model${m.spec === MODELS.current ? " on" : ""}`, "aria-pressed": String(m.spec === MODELS.current), onclick: async (e) => { if (m.spec === MODELS.current) return; const b = e.currentTarget; b.disabled = true; await useModel(m.spec); draw(p.id); } }, h("bdi", {}, m.name), h("span", { class: "hint" }, h("bdi", {}, price(m)), m.vision ? "" : " · مابيشوفش صور")),
+    m.custom && h("button", { type: "button", class: "quiet bad", onclick: async () => { if (!confirm(`تمسح ${m.name}؟`)) return; try { await api(`models/custom/${m.custom}/delete`, {}); await loadModels(); draw(p.id); } catch (x) { toast(/in_use/.test(x.message) ? "شغال دلوقتي. اختار موديل تاني الأول." : x.message); } } }, "امسح"))));
+  const f = (id, label, a = {}) => [h("label", { for: id }, label), h("input", { id, autocomplete: "off", ...a })];
+  const kind = h("select", { id: "mk", onchange: () => { api_only.hidden = kind.value === "text"; } }, h("option", { value: "openai" }, "API متوافق مع OpenAI"), h("option", { value: "text" }, "خدمة نص (زي خدمة ChatGPT بتاعتك)"));
+  const api_only = h("div", {}, ...f("mm", "اسم الموديل في الـAPI", { dir: "ltr", placeholder: "qwen3-max" }), h("div", { class: "two" }, h("div", {}, ...f("mi", "سعر الداخل لكل مليون token", { type: "number", min: 0, step: "any", dir: "ltr" })), h("div", {}, ...f("mo", "سعر الخارج", { type: "number", min: 0, step: "any", dir: "ltr" }))));
+  const see = h("input", { type: "checkbox", id: "mv" });
+  const v = (id) => document.getElementById(id).value;
+  return h("details", { class: "panel", open: true }, h("summary", {}, p.name), list,
+    h("details", { style: "margin-top:12px" }, h("summary", {}, "ضيف موديل"), h("form", { onsubmit: act(async (e) => {
+      e.preventDefault();
+      await api("models/custom", { name: v("mn"), kind: kind.value, url: v("mu"), modelId: v("mm"), key: v("mkey"), in: v("mi"), out: v("mo"), vision: see.checked });
+      await loadModels(); draw(p.id);
+    }, "اتضاف. اختاره عشان يتجرب") }, ...f("mn", "الاسم", { required: true, maxlength: 60 }), h("label", { for: "mk" }, "النوع"), kind, ...f("mu", "العنوان", { required: true, type: "url", dir: "ltr", placeholder: "https://api.example.com/v1" }), api_only, ...f("mkey", "المفتاح (لو فيه)", { type: "password", dir: "ltr" }),
+      h("label", { class: "app", style: "border:0" }, see, "بيشوف صور"), h("button", { class: "main" }, "ضيفه"))));
+}
 /** Every company's models with prices; a key opens them. */
 function modelsPanel() {
   const box = h("div", { id: "models" }, h("p", { class: "hint" }, "بيحمّل الموديلات…"));
   const draw = (opened) => box.replaceChildren(h("h3", {}, "الموديل"), h("p", {}, "شغال دلوقتي: ", h("strong", {}, h("bdi", {}, modelName(MODELS.current)))), h("p", { class: "hint" }, "السعر بالدولار لكل مليون token: الداخل / الخارج. الصرف كله محسوب في حدك اليومي."),
     ...MODELS.providers.map((p) => {
+      if (p.id === "mine") return ownModels(p, draw);
       const list = h("div", { class: "models" }), mine = MODELS.current.startsWith(`${p.id}/`);
       const fill = (all) => list.replaceChildren(...p.models.filter((m) => all || m.top || m.spec === MODELS.current).map((m) => h("button", { type: "button", class: `model${m.spec === MODELS.current ? " on" : ""}`, disabled: !p.hasKey, "aria-pressed": String(m.spec === MODELS.current), onclick: async (e) => { if (m.spec === MODELS.current) return; const b = e.currentTarget; b.disabled = true; await useModel(m.spec); draw(p.id); } },
         h("bdi", {}, m.name.replace(/^[^:]+: /, "")), h("span", { class: "hint" }, m.in || m.out ? h("bdi", { dir: "ltr" }, `$${m.in} / $${m.out}`) : "مجاني", m.vision ? "" : " · مابيشوفش صور"))),
@@ -219,13 +251,14 @@ function tasksView(root) {
   if (openTask) return taskView(root);
   if (root.dataset.view !== "tasks" || !root.firstChild) {
     root.dataset.view = "tasks";
+    const tm = modelPick("taskmodel");
     const box = h("textarea", { rows: 3, id: "newtask", placeholder: "مثلًا: دور على 5 موردين ماكينات حلاقة في القاهرة وقارن أسعارهم" });
     root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "المهام"),
-      h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); if (!box.value.trim()) return; await api("tasks", { prompt: box.value }); box.value = ""; }) }, h("label", { for: "newtask", style: "margin-top:0" }, "مهمة جديدة"), box, h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "main" }, "ضيفها للطابور"))),
+      h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); if (!box.value.trim()) return; await api("tasks", { prompt: box.value, model: tm.value }); box.value = ""; }) }, h("label", { for: "newtask", style: "margin-top:0" }, "مهمة جديدة"), box, h("div", { class: "row", style: "margin-top:10px" }, h("label", { for: "taskmodel", style: "margin:0" }, "ينفذها"), tm, h("span", { class: "space" }), h("button", { class: "main" }, "ضيفها للطابور"))),
       h("div", { id: "board" })));
   }
   when_changed("board", [S.tasks, S.schedules], () => {
-    const group = (title, list) => (list.length ? [h("h3", {}, title), h("ul", { class: "list" }, list.map((t) => h("li", {}, h("button", { class: "item", onclick: () => go("tasks", t.id) }, h("div", { class: "row" }, h("span", { class: "t" }, t.title), h("span", { class: "space" }), tag(t)), t.last && h("div", { class: "d" }, t.last)))))] : []);
+    const group = (title, list) => (list.length ? [h("h3", {}, title), h("ul", { class: "list" }, list.map((t) => h("li", {}, h("button", { class: "item", onclick: () => go("tasks", t.id) }, h("div", { class: "row" }, h("span", { class: "t" }, t.title), h("span", { class: "space" }), t.model && h("span", { class: "hint", style: "margin:0" }, h("bdi", {}, modelName(t.model))), tag(t)), t.last && h("div", { class: "d" }, t.last)))))] : []);
     const by = (...s) => S.tasks.filter((t) => s.includes(t.status));
     document.getElementById("board").replaceChildren(
       ...group("مستنياك", by("waiting", "interrupted")), ...group("شغالة دلوقتي", by("running")), ...group("لسه", by("queued").reverse()), ...group("خلصت", by("done", "failed", "cancelled")),
@@ -255,6 +288,7 @@ async function taskView(root) {
         ["failed", "interrupted", "cancelled"].includes(t.status) && h("button", { onclick: act(() => api(`tasks/${id}/retry`, {})) }, "كمّل"),
         !live && h("button", { class: "quiet bad", onclick: act(async () => { await api(`tasks/${id}/delete`, {}); go("tasks"); }) }, "امسحها")),
       h("p", { class: "hint" }, `بدأت ${when(t.createdAt)}`),
+      h("div", { class: "row", style: "margin-bottom:12px" }, h("label", { for: "onemodel", style: "margin:0" }, "الموديل"), t.status === "running" ? h("bdi", {}, t.model ? modelName(t.model) : "الموديل الحالي") : modelPick("onemodel", t.model || "", act((v) => api(`tasks/${id}/model`, { model: v }), "اتغيّر"))),
       h("div", { class: "log", style: "padding:0" }, h("div", { class: "inner" }, t.messages.map((m) => h("div", { class: `msg ${m.from}` }, rich(m.text))), t.status === "running" && h("div", { class: "msg notice", role: "status" }, "شغال عليها…"))),
       t.steps.length ? h("details", {}, h("summary", {}, `الخطوات (${t.steps.length})`), h("ul", { class: "steps" }, t.steps.slice().reverse().map((s) => h("li", { class: s.error ? "e" : undefined }, s.text || s.tool)))) : "");
   });

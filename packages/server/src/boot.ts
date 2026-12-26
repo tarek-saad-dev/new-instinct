@@ -51,6 +51,8 @@ import { createSkillCatalog, formatSkillsIndex, loadSkillTool, ownerSkillsDir, r
 /** How often the skill folders are re-read; an owner-installed skill shows up within this. */
 const SKILLS_REFRESH_MS = 30_000;
 import { ChannelRouter, whatsappEnabled } from "./whatsapp.js";
+import { customKey, resolveAnyModel } from "./web/models.js";
+import { withTextModels } from "./web/text-agent.js";
 import { createWebApp, ownerPolicyForWeb, webGuidance, type WebApp } from "./web/app.js";
 import { pcGuidance } from "./web/pc.js";
 import { SettingsStore } from "./web/settings.js";
@@ -127,7 +129,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
   const memory = new MemoryStore(state);
   const a2aStore = new A2AStore(state);
 
-  const model = opts.model ?? resolveModel(config.model.primary, env);
+  const model = opts.model ?? (settings ? resolveAnyModel(config.model.primary, settings.get().custom, env) : resolveModel(config.model.primary, env));
   const modelSpec = `${model.provider}/${model.id}`;
 
   const inkbox = inkboxSettings(env, config);
@@ -454,10 +456,12 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     return parts.length > 0 ? parts.join("\n\n") : undefined;
   };
 
+  const callModel = withTextModels(opts.streamFn ?? (streamSimple as StreamFn));
+  const keyFor = (provider: string): string | undefined => (settings && customKey(provider, settings.get().custom)) || apiKeyFor(provider, settings ? settings.overlay(baseEnv) : env);
   // eslint-disable-next-line prefer-const
   let runtime: AgentRuntime;
   if (settings) {
-    web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log, streamFn: opts.streamFn ?? (streamSimple as StreamFn), apiKeyFor: (provider) => apiKeyFor(provider, settings!.overlay(baseEnv)) });
+    web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log, streamFn: callModel, apiKeyFor: keyFor });
     registry.registerMany(web.tasks.tools());
     registry.registerMany(web.pc.tools());
     registry.registerMany(web.chatgpt.tools((p) => resolveInsideWorkspace(state.path("workspace"), p)));
@@ -479,12 +483,12 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     a2aStore,
     ...(a2a ? { loadA2ATask: (taskId: string) => a2a.getTask(taskId) } : {}),
     skillsPrompt,
-    streamFn: web ? web.budget.wrap(opts.streamFn ?? (streamSimple as StreamFn)) : opts.streamFn ?? (streamSimple as StreamFn),
-    ...(web ? { onOwnerMessage: web.onOwnerMessage, onChatReply: web.onChatReply, waitForOwner: web.waitForOwner } : {}),
-    getApiKey: (provider: string) => apiKeyFor(provider, settings ? settings.overlay(baseEnv) : env),
+    streamFn: web ? web.budget.wrap(callModel) : opts.streamFn ?? (streamSimple as StreamFn),
+    ...(web ? { onOwnerMessage: web.onOwnerMessage, onChatReply: web.onChatReply, waitForOwner: web.waitForOwner, modelFor: web.modelFor } : {}),
+    getApiKey: keyFor,
     // Core cannot import the network package; the server bridges OIP and the network guidance.
     describeData: describeDataPart,
-    promptExtra: promptExtraFor,
+    promptExtra: (principal, channel) => [...promptExtraFor(principal, channel), ...(web && principal.tier === "owner" ? [web.modelGuidance()] : [])],
     setupSummary: () =>
       setupSummaryFor({
         inkbox: inkbox ? { handle: inkbox.handle } : undefined,

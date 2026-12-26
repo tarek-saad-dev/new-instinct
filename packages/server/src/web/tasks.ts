@@ -22,6 +22,8 @@ export interface Task {
   /** Why it is waiting: an approval, the browser, the phone, or an answer. */
   waitingFor?: "approval" | "takeover" | "phone" | "pc" | "answer";
   createdBy: "owner" | "agent";
+  /** The model that does it; unset: the one in use. */
+  model?: string;
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
@@ -43,6 +45,8 @@ export interface TaskRunnerDeps {
   /** Whether the owner holds the browser, the phone or their computer for this conversation. */
   heldFor: (key: string) => "takeover" | "phone" | "pc" | undefined;
   onIdle?: (key: string) => void;
+  /** Throws when a model cannot be used. */
+  checkModel?: (spec: string) => void;
   onSettled?: (task: Task) => void;
   log: (m: string) => void;
   now?: () => Date;
@@ -76,16 +80,18 @@ export class TaskRunner {
   get(id: string): Task | undefined {
     return this.tasks.find((t) => t.id === id);
   }
-  create(input: { title?: string; prompt: string; createdBy?: Task["createdBy"] }): Task {
+  create(input: { title?: string; prompt: string; model?: string; createdBy?: Task["createdBy"] }): Task {
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("prompt is required");
     if (this.tasks.filter((t) => t.status === "queued").length >= 50) throw new Error("the queue is full");
+    if (input.model) this.deps.checkModel?.(input.model);
     const task: Task = {
       id: randomBytes(5).toString("hex"),
       title: (input.title?.trim() || prompt.split("\n")[0] || "").slice(0, 120),
       status: "queued",
       createdBy: input.createdBy ?? "owner",
       createdAt: this.iso(),
+      ...(input.model ? { model: input.model } : {}),
       next: prompt,
       messages: [{ at: this.iso(), from: "owner", text: prompt }],
     };
@@ -93,6 +99,16 @@ export class TaskRunner {
     this.save();
     this.kick();
     return task;
+  }
+  /** Give a task another model, from its next turn. An empty spec: the one in use. */
+  setModel(id: string, spec: string): boolean {
+    const task = this.get(id);
+    if (!task || task.status === "running") return false;
+    if (spec) this.deps.checkModel?.(spec);
+    if (spec) task.model = spec;
+    else delete task.model;
+    this.save();
+    return true;
   }
   start(): void {
     this.started = true;
@@ -303,11 +319,11 @@ export class TaskRunner {
         description:
           "Put work on the owner's task board. It runs in the background, one task at a time, with its own context. Use it for anything longer than about a minute: " +
           "browser work, research, several items. The prompt must stand alone, because the task does not see this conversation. Then tell the owner it is on the board.",
-        parameters: Type.Object({ title: Type.String({ maxLength: 120 }), prompt: Type.String() }),
+        parameters: Type.Object({ title: Type.String({ maxLength: 120 }), prompt: Type.String(), model: Type.Optional(Type.String({ description: "which model does it, from the list in your instructions; leave out unless the owner named one or another clearly fits better" })) }),
         meta: { ...meta, describe: (a) => `task: ${(a as { title?: string }).title ?? ""}` },
-        execute: async ({ title, prompt }, ctx) => {
+        execute: async ({ title, prompt, model }, ctx) => {
           if (taskIdOf(ctx.conversationKey)) return textResult("You are already inside a task. Do the work here instead of creating another one.");
-          const t = this.create({ title, prompt, createdBy: "agent" });
+          const t = this.create({ title, prompt, ...(model ? { model } : {}), createdBy: "agent" });
           return textResult(`Queued as ${t.id}.`);
         },
       }),
