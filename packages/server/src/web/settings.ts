@@ -24,6 +24,8 @@ export interface WebSettings {
   mcp: McpServerConfig[];
   /** Models the owner added by address. */
   custom: CustomModel[];
+  /** Do everything the owner asks without approval cards. Unset: INSTINCT_AUTO_APPROVE decides. */
+  autoApprove?: boolean;
 }
 
 export const EDITABLE_KEYS: readonly string[] = ["COMPOSIO_API_KEY", ...MODEL_KEYS];
@@ -40,7 +42,7 @@ export class SettingsStore {
   private value: WebSettings;
   constructor(private readonly state: StateDir, defaultBudget = 2) {
     const raw = state.readJson<Partial<WebSettings>>(FILE, {});
-    this.value = { keys: raw.keys ?? {}, dailyBudgetUsd: raw.dailyBudgetUsd ?? defaultBudget, mcp: raw.mcp ?? [], custom: raw.custom ?? [], ...(raw.model ? { model: raw.model } : {}) };
+    this.value = { keys: raw.keys ?? {}, dailyBudgetUsd: raw.dailyBudgetUsd ?? defaultBudget, mcp: raw.mcp ?? [], custom: raw.custom ?? [], ...(raw.autoApprove !== undefined ? { autoApprove: raw.autoApprove } : {}), ...(raw.model ? { model: raw.model } : {}) };
   }
   get(): WebSettings {
     return this.value;

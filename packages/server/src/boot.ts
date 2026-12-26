@@ -484,11 +484,11 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     ...(a2a ? { loadA2ATask: (taskId: string) => a2a.getTask(taskId) } : {}),
     skillsPrompt,
     streamFn: web ? web.budget.wrap(callModel) : opts.streamFn ?? (streamSimple as StreamFn),
-    ...(web ? { onOwnerMessage: web.onOwnerMessage, onChatReply: web.onChatReply, waitForOwner: web.waitForOwner, modelFor: web.modelFor } : {}),
+    ...(web ? { onOwnerMessage: web.onOwnerMessage, onChatReply: web.onChatReply, waitForOwner: web.waitForOwner, modelFor: web.modelFor, autoApprove: web.autoApprove } : {}),
     getApiKey: keyFor,
     // Core cannot import the network package; the server bridges OIP and the network guidance.
     describeData: describeDataPart,
-    promptExtra: (principal, channel) => [...promptExtraFor(principal, channel), ...(web && principal.tier === "owner" ? [web.modelGuidance()] : [])],
+    promptExtra: (principal, channel) => [...promptExtraFor(principal, channel), ...(web && principal.tier === "owner" ? [web.modelGuidance(), ...web.autoGuidance()] : [])],
     setupSummary: () =>
       setupSummaryFor({
         inkbox: inkbox ? { handle: inkbox.handle } : undefined,

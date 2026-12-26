@@ -18,6 +18,7 @@ services:
       HOME: /home/instinct
       INSTINCT_WEB: "1"
       INSTINCT_COMPUTER: none
+      INSTINCT_AUTO_APPROVE: "1" # the owner's choice; the switch in the settings overrides it
       INSTINCT_DATA_DIR: /data
       INSTINCT_SKILLS_DIR: /app/skills
       INSTINCT_DESKTOP_URL: http://desktop:5911
