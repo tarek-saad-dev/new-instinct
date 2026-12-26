@@ -55,7 +55,7 @@ async function start(opts: { dir?: string; env?: NodeJS.ProcessEnv; other?: (mod
   models.setProvider(faux.provider);
   const app: BootResult = await boot(
     {
-      INSTINCT_WEB: "1", INSTINCT_SETUP_CODE: CODE, INSTINCT_INSECURE_COOKIE: "1", INSTINCT_DATA_DIR: dir, INSTINCT_OWNER_NAME: "Tarek", INSTINCT_COMPUTER: "none",
+      INSTINCT_WEB: "1", INSTINCT_SETUP_CODE: CODE, INSTINCT_INSECURE_COOKIE: "1", INSTINCT_DATA_DIR: dir, INSTINCT_OWNER_NAME: "Tarek", INSTINCT_COMPUTER: "none", INSTINCT_THINKER: "off",
       INSTINCT_CHAT_TOKEN: "legacy", INSTINCT_MODEL: "faux/faux-1", INSTINCT_SKILLS_DIR: join(dir, "none"), INSTINCT_DESKTOP_URL: desktop.url, INSTINCT_DESKTOP_TOKEN: "dtok", INSTINCT_VNC_PASSWORD: "v", INSTINCT_PHONE_URL: desktop.url, INSTINCT_PHONE_TOKEN: "dtok", ...opts.env,
     },
     { model: faux.getModel("faux-1"), streamFn: ((model: any, context: any, options: any) => {
@@ -245,6 +245,39 @@ describe("chat and tasks", () => {
     const id = (await h.call("state")).body.tasks[0].id;
     expect((await task(h, id, "done")).places).toEqual([]);
   }, 30_000);
+
+  it("thinks with one model and acts with another, and does not pass a needless question on", async () => {
+    const asked: string[] = [];
+    const thoughts = [{ goal: "الملف على درايف", steps: [{ do: "get the file" }], done: ["seen"], assumptions: ["صوت العفاسي"] }, { verdict: "continue", why: "مش محتاج حساب", next: "leave the page" }, { verdict: "done", lesson: "L1" }];
+    const gpt = http.createServer((req, res) => { let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => { asked.push(JSON.parse(raw).message); res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, reply: JSON.stringify(thoughts.shift()) })); }); });
+    await new Promise<void>((r) => gpt.listen(0, "127.0.0.1", r));
+    cleanups.push(() => new Promise((r) => gpt.close(r)));
+    const h = await start({ env: { INSTINCT_THINKER: "", INSTINCT_CHATGPT_URL: `http://127.0.0.1:${(gpt.address() as { port: number }).port}/` } });
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    await h.call("settings", { thinker: "chatgpt/web" });
+    let told = "", pushed = "";
+    h.faux.setResponses([
+      (ctx: any) => { told = JSON.stringify(ctx.messages); return fauxAssistantMessage([fauxToolCall("bash", { command: "x" })], { stopReason: "toolUse" }); },
+      fauxAssistantMessage("تعمل حساب جديد ولا جوجل؟"),
+      (ctx: any) => { pushed = JSON.stringify(ctx.messages.at(-1)); return fauxAssistantMessage("رفعته على درايف"); },
+    ]);
+    const id = (await h.call("tasks", { prompt: "حمل السورة وارفعها على درايف" })).body.id;
+    const t = await task(h, id, "done");
+    expect(told).toContain("Finished only when: seen");
+    expect(pushed).toContain("leave the page");
+    expect(t.messages.map((m: any) => m.text)).toEqual(["حمل السورة وارفعها على درايف", "رفعته على درايف"]);
+    expect(t.plan.assumptions).toEqual(["صوت العفاسي"]);
+    expect((await h.call("settings")).body).toMatchObject({ thinker: "chatgpt/web", lessons: [{ text: "L1" }] });
+    expect(asked).toHaveLength(3);
+    // The same in the chat: the plan comes with the first step.
+    thoughts.push({ goal: "g", steps: [{ do: "s" }], done: [], assumptions: [] } as any, { verdict: "continue", why: "w", next: "go around it" } as any, { verdict: "done" } as any);
+    let first = "";
+    h.faux.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: "y" })], { stopReason: "toolUse" }), (ctx: any) => { first = JSON.stringify(ctx.messages.at(-1)); return fauxAssistantMessage("أكمل؟"); }, fauxAssistantMessage("خلصت")]);
+    await h.call("chat", { text: "نزل الملف" });
+    const lines = await until(async () => { const c = (await h.call("state")).body.chat; return !c.busy && c.lines; });
+    expect(first).toContain("[Plan for this order]");
+    expect(lines.filter((l: any) => l.from !== "notice").map((l: any) => l.text)).toEqual(["نزل الملف", "خلصت"]);
+  });
 
   it("asks ChatGPT from the chat and from the agent", async () => {
     const got: any[] = [];

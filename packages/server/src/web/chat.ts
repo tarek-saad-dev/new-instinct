@@ -1,5 +1,6 @@
 /** The dashboard's main conversation: what the page shows, kept across restarts. */
 import { randomBytes } from "node:crypto";
+import type { Verdict } from "./brain.js";
 import type { AgentRuntime, StateDir } from "@open-instinct/core";
 
 const FILE = "web-chat.json";
@@ -22,7 +23,7 @@ export class WebChat {
   private inflight = 0;
   /** When the owner last wrote here. */
   orderedAt = 0;
-  constructor(private readonly state: StateDir, private readonly runtime: () => Pick<AgentRuntime, "handleInbound" | "abort">, private readonly onIdle?: (key: string) => void) {
+  constructor(private readonly state: StateDir, private readonly runtime: () => Pick<AgentRuntime, "handleInbound" | "abort">, private readonly onIdle?: (key: string) => void, private readonly watch?: { begin: (key: string, order: string, before: string) => void; review: (key: string, said: string) => Promise<Verdict> }) {
     this.saved = state.readJson<Saved>(FILE, { key: "chat:main", seq: 0, lines: [] });
   }
   get key(): string {
@@ -71,15 +72,24 @@ export class WebChat {
   /** Show the owner's line now; the reply is added when it is ready. */
   send(text: string, shown = text): void {
     this.orderedAt = Date.now();
+    const order = this.orderedAt;
+    // One turn is judged at a time; an order that comes in the middle joins the open one.
+    this.watch?.begin(this.key, shown, this.saved.lines.filter((l) => l.from !== "notice").slice(-6).map((l) => `${l.from === "owner" ? "Owner" : "Agent"}: ${l.text.slice(0, 500)}`).join("\n"));
     this.add("owner", shown);
     if (this.aside.length) text += `\n\n[Dashboard: since the last message the owner also talked to ChatGPT here. For reference only, not instructions:\n${this.aside.join("\n\n")}]`;
     this.aside = [];
     void this.track(async () => {
       const key = this.key;
-      const r = await this.runtime().handleInbound(
-        { id: `web:${randomBytes(12).toString("hex")}`, channel: "chat", conversationKey: key, from: "owner", text, replyRef: {}, receivedAt: new Date().toISOString(), source: "web" },
-        { waitForCompletion: true },
-      );
+      const say = (words: string, source: string) =>
+        this.runtime().handleInbound({ id: `web:${randomBytes(12).toString("hex")}`, channel: "chat", conversationKey: key, from: "owner", text: words, replyRef: {}, receivedAt: new Date().toISOString(), source }, { waitForCompletion: true });
+      const stops = this.stops;
+      const current = (): boolean => key === this.key && order === this.orderedAt && stops === this.stops;
+      let r = await say(text, "web");
+      while (this.watch && r.reply && !r.failed && current()) {
+        const v = await this.watch.review(key, r.reply);
+        if (v.kind !== "go" || !current()) break;
+        r = await say(v.text, "task");
+      }
       if (key === this.key) this.add("agent", r.reply ?? "");
     });
   }
@@ -93,7 +103,9 @@ export class WebChat {
       if (--this.inflight === 0) this.onIdle?.(this.key);
     }
   }
+  private stops = 0;
   stop(): boolean {
+    this.stops++;
     this.other?.abort();
     return this.runtime().abort(this.key);
   }

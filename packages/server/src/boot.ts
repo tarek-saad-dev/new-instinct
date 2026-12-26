@@ -484,11 +484,11 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     ...(a2a ? { loadA2ATask: (taskId: string) => a2a.getTask(taskId) } : {}),
     skillsPrompt,
     streamFn: web ? web.budget.wrap(callModel) : opts.streamFn ?? (streamSimple as StreamFn),
-    ...(web ? { onOwnerMessage: web.onOwnerMessage, onChatReply: web.onChatReply, waitForOwner: web.waitForOwner, modelFor: web.modelFor, autoApprove: web.autoApprove, refuseTool: web.refuseTool } : {}),
+    ...(web ? { onOwnerMessage: web.onOwnerMessage, onChatReply: web.onChatReply, waitForOwner: web.waitForOwner, modelFor: web.modelFor, autoApprove: web.autoApprove, refuseTool: web.refuseTool, afterTool: (...a: Parameters<typeof web.brain.after>) => web!.brain.after(...a) } : {}),
     getApiKey: keyFor,
     // Core cannot import the network package; the server bridges OIP and the network guidance.
     describeData: describeDataPart,
-    promptExtra: (principal, channel, key) => [...promptExtraFor(principal, channel), ...(web && principal.tier === "owner" ? [web.whereToWork(key), web.modelGuidance(), ...web.autoGuidance()] : [])],
+    promptExtra: (principal, channel, key) => [...promptExtraFor(principal, channel), ...(web && principal.tier === "owner" ? [...[web.brain.section(key)].filter((p): p is string => Boolean(p)), web.whereToWork(key), web.modelGuidance(), ...web.autoGuidance()] : [])],
     setupSummary: () =>
       setupSummaryFor({
         inkbox: inkbox ? { handle: inkbox.handle } : undefined,

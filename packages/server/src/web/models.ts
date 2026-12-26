@@ -4,7 +4,7 @@ import type { Model } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { resolveModel } from "@open-instinct/core";
 import { Type } from "typebox";
-import { DEFAULT_URL } from "./chatgpt.js";
+import { ChatGpt, DEFAULT_URL } from "./chatgpt.js";
 import { TEXT_API } from "./text-agent.js";
 
 /** Providers offered, the variable their key is saved under, and where the owner gets one. */
@@ -92,6 +92,20 @@ export function checkCustom(b: Record<string, unknown>, id: string): CustomModel
   if (!name || !modelId || /\s/.test(modelId)) throw new Error("name and model id are required");
   const key = str(b.key, 500);
   return { id, name, kind, url: url.href.replace(/\/(chat\/completions)?$/, kind === "openai" ? "" : "$&"), modelId, ...(key ? { key } : {}), in: num(b.in), out: num(b.out), vision: b.vision === true };
+}
+
+/** One question to a model, outside any conversation. */
+export async function askModel(streamFn: StreamFn, model: Model<any>, apiKey: string | undefined, system: string, input: { text: string; image?: string }, signal?: AbortSignal): Promise<string> {
+  const limit = AbortSignal.timeout(180_000);
+  const both = signal ? AbortSignal.any([signal, limit]) : limit;
+  const image = model.input.includes("image") ? input.image : undefined;
+  if (model.api === TEXT_API) return new ChatGpt(model.baseUrl, fetch, apiKey).ask(`${system}\n\n${input.text}`, image, both);
+  const picture = image && /^data:([^;]+);base64,(.+)$/s.exec(image);
+  const timestamp = Date.now();
+  const context = { messages: [{ role: "system", content: system, timestamp }, { role: "user", content: [{ type: "text", text: input.text }, ...(picture ? [{ type: "image", mimeType: picture[1], data: picture[2] }] : [])], timestamp }] } as unknown as Parameters<StreamFn>[1];
+  const m = await (await streamFn(model, context, { ...(apiKey ? { apiKey } : {}), ...(model.reasoning ? { reasoning: "medium" as const } : {}), maxTokens: 8000, signal: both })).result();
+  if (m.stopReason === "error" || m.stopReason === "aborted") throw new Error(m.errorMessage || "no answer");
+  return m.content.map((c) => (c.type === "text" ? c.text : "")).join("");
 }
 
 /** One tiny request with a tool, as the agent makes them. Returns what is wrong, or undefined when it works. */

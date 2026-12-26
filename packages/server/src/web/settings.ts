@@ -24,6 +24,8 @@ export interface WebSettings {
   mcp: McpServerConfig[];
   /** Models the owner added by address. */
   custom: CustomModel[];
+  /** The model that plans and checks. "off": none. Unset: DeepSeek when there is a key, else the one in use. */
+  thinker?: string;
   /** Do everything the owner asks without approval cards. Unset: INSTINCT_AUTO_APPROVE decides. */
   autoApprove?: boolean;
 }
@@ -42,7 +44,7 @@ export class SettingsStore {
   private value: WebSettings;
   constructor(private readonly state: StateDir, defaultBudget = 2) {
     const raw = state.readJson<Partial<WebSettings>>(FILE, {});
-    this.value = { keys: raw.keys ?? {}, dailyBudgetUsd: raw.dailyBudgetUsd ?? defaultBudget, mcp: raw.mcp ?? [], custom: raw.custom ?? [], ...(raw.autoApprove !== undefined ? { autoApprove: raw.autoApprove } : {}), ...(raw.model ? { model: raw.model } : {}) };
+    this.value = { keys: raw.keys ?? {}, dailyBudgetUsd: raw.dailyBudgetUsd ?? defaultBudget, mcp: raw.mcp ?? [], custom: raw.custom ?? [], ...(raw.thinker ? { thinker: raw.thinker } : {}), ...(raw.autoApprove !== undefined ? { autoApprove: raw.autoApprove } : {}), ...(raw.model ? { model: raw.model } : {}) };
   }
   get(): WebSettings {
     return this.value;
