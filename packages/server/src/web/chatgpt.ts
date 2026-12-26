@@ -7,14 +7,14 @@ import path from "node:path";
 import { defineTool, textResult, wrapUntrusted, type RegisteredTool } from "@open-instinct/core";
 import { Type } from "typebox";
 
-const DEFAULT_URL = "https://ai-providers.drvotech.com/api/v1/chatgpt/chat";
+export const DEFAULT_URL = "https://ai-providers.drvotech.com/api/v1/chatgpt/chat";
 /** The service takes 25 MB of base64; pages and files stay well under it. */
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 const IMAGE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
 const MIME: Record<string, string> = { ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp", ".gif": "gif" };
 
 export class ChatGpt {
-  constructor(private readonly url = DEFAULT_URL, private readonly fetchImpl: typeof fetch = fetch) {}
+  constructor(private readonly url = DEFAULT_URL, private readonly fetchImpl: typeof fetch = fetch, private readonly key?: string) {}
 
   async ask(message: string, image?: string, signal?: AbortSignal): Promise<string> {
     if (image !== undefined && (!IMAGE.test(image) || image.length > MAX_IMAGE_BYTES * 1.4)) throw new Error("the image must be PNG, JPEG, WebP or GIF, up to 12 MB");
@@ -23,7 +23,7 @@ export class ChatGpt {
     try {
       res = await this.fetchImpl(this.url, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...(this.key ? { authorization: `Bearer ${this.key}` } : {}) },
         body: JSON.stringify({ ...(message ? { message } : {}), ...(image ? { imageBase64: image } : {}), timeoutMs: 100_000 }),
         signal: signal ? AbortSignal.any([signal, limit]) : limit,
       });
@@ -32,7 +32,7 @@ export class ChatGpt {
       throw new Error(limit.aborted ? "ChatGPT did not answer in time" : "the ChatGPT service is not reachable");
     }
     const data = (await res.json().catch(() => undefined)) as { ok?: boolean; reply?: unknown; error?: unknown } | undefined;
-    if (data?.ok !== true || typeof data.reply !== "string" || !data.reply.trim()) throw new Error(`ChatGPT did not answer: ${String(data?.error ?? `status ${res.status}`).slice(0, 200)}`);
+    if (data?.ok !== true || typeof data.reply !== "string" || !data.reply.trim()) throw new Error(`ChatGPT did not answer: ${String(data?.error ?? (data as { warning?: unknown } | undefined)?.warning ?? `status ${res.status}`).slice(0, 200)}`);
     return data.reply.trim().slice(0, 60_000);
   }
 

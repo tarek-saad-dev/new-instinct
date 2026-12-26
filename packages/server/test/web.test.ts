@@ -159,6 +159,38 @@ describe("chat and tasks", () => {
     expect(h.app.modelSpec).toBe(spec);
   });
 
+  it("lets ChatGPT carry out a task while the chat stays on its own model", async () => {
+    const asked: any[] = [];
+    const replies = ['json\n{"tool":"phone","args":{"action":"screenshot"}}', '{"say":"فتحت الموبايل"}'];
+    const gpt = http.createServer((req, res) => { let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => { asked.push(JSON.parse(raw)); res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, reply: replies.shift() })); }); });
+    await new Promise<void>((r) => gpt.listen(0, "127.0.0.1", r));
+    cleanups.push(() => new Promise((r) => gpt.close(r)));
+    const h = await start({ env: { INSTINCT_CHATGPT_URL: `http://127.0.0.1:${(gpt.address() as { port: number }).port}/` } });
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    h.desktop.screen = { ok: true, app: "com.google.android.youtube", image_b64: "aGk=", format: "jpeg", width: 10, height: 10 };
+    const id = (await h.call("tasks", { prompt: "افتح يوتيوب", model: "chatgpt/web" })).body.id;
+    expect((await task(h, id, "done")).messages.at(-1).text).toBe("فتحت الموبايل");
+    expect(h.desktop.calls.some((c) => c.includes("/action"))).toBe(true);
+    expect(asked[1].message).toContain("com.google.android.youtube");
+    expect(asked[1].imageBase64).toBe("data:image/jpeg;base64,aGk=");
+    expect(h.faux.state.callCount).toBe(0);
+    let told = "";
+    h.faux.setResponses([(ctx: any) => { told = JSON.stringify(ctx.messages); return fauxAssistantMessage([fauxToolCall("task_create", { title: "t", prompt: "p", model: "openai/gpt-6-luna" })], { stopReason: "toolUse" }); }, (ctx: any) => fauxAssistantMessage(JSON.stringify(ctx.messages.at(-1)).includes("no_key") ? "محتاج مفتاح" : "؟")]);
+    await h.call("chat", { text: "وزع المهام" });
+    expect((await until(async () => { const c = (await h.call("state")).body.chat; return !c.busy && c.lines; })).at(-1).text).toBe("محتاج مفتاح");
+    expect(told).toContain("chatgpt/web");
+    const spec = (await h.call("models/custom", { name: "Qwen", kind: "openai", url: "https://api.example.com/v1", modelId: "qwen3", key: "k1" })).body.model;
+    const mine = (await h.call("models")).body.providers[0].models;
+    expect(mine.map((m: any) => m.name)).toEqual(["ChatGPT", "Qwen"]);
+    expect(JSON.stringify(mine)).not.toContain("k1");
+    expect((await h.call(`tasks/${id}/model`, { model: spec })).status).toBe(200);
+    expect((await h.call(`tasks/${id}`)).body.model).toBe(spec);
+    expect((await h.call(`models/custom/${mine[1].custom}/delete`, {})).status).toBe(200);
+    h.faux.setResponses([fauxAssistantMessage("كملت بالحالي")]);
+    await h.call(`tasks/${id}/reply`, { text: "كمل" });
+    expect((await until(async () => { const t = (await h.call(`tasks/${id}`)).body; return t.status === "done" && t.messages.at(-1).text === "كملت بالحالي" && t; })).model).toBe(spec);
+  });
+
   it("asks ChatGPT from the chat and from the agent", async () => {
     const got: any[] = [];
     const gpt = http.createServer((req, res) => { let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => { const b = JSON.parse(raw); got.push(b); const bad = b.message === "fail"; res.writeHead(bad ? 502 : 200, { "content-type": "application/json" }).end(JSON.stringify(bad ? { ok: false, error: "logged out" } : { ok: true, reply: `رد ${got.length}` })); }); });

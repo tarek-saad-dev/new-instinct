@@ -85,6 +85,8 @@ export interface RuntimeDeps {
    */
   onOwnerMessage?: (text: string, originKey: string) => boolean;
   onChatReply?: (conversationKey: string, text: string) => boolean;
+  /** The model of one conversation, when it has its own. */
+  modelFor?: (conversationKey: string) => RuntimeDeps["model"] | undefined;
   /**
    * Holds the turn open until the owner answers an approval, for places where they can answer at once.
    * Undefined (or "later"): the turn ends and the answer starts a new one. A `text` answer is what the
@@ -359,7 +361,7 @@ export class AgentRuntime {
     const agent = new Agent({
       initialState: {
         systemPrompt: "",
-        model: this.deps.model,
+        model: this.deps.modelFor?.(key) ?? this.deps.model,
         thinkingLevel: this.deps.config.model.thinking ?? "medium",
         tools: [],
         messages: restored,
@@ -619,9 +621,9 @@ export class AgentRuntime {
   }
 
   /** Use another model from the next turn on, in conversations that are open too. */
-  setModel(model: RuntimeDeps["model"]): void {
+  setModel(model: RuntimeDeps["model"] = this.deps.model): void {
     this.deps.model = model;
-    for (const conv of this.conversations.values()) conv.agent.state.model = model;
+    for (const conv of this.conversations.values()) conv.agent.state.model = this.deps.modelFor?.(conv.key) ?? model;
   }
 
   /** Save a conversation in the middle of its turn, so a restart does not lose what it did so far. */
