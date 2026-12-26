@@ -12,4 +12,5 @@ for (const text of (process.env.ORDERS || "افتح في المتصفح الى �
 execSync(`docker exec $(docker ps -qf name=agent) node -e '
 const h={authorization:"Bearer "+process.env.INSTINCT_DESKTOP_TOKEN,"content-type":"application/json"};fetch(process.env.INSTINCT_DESKTOP_URL+"/action",{method:"POST",headers:h,body:JSON.stringify({action:"screenshot"})}).then(r=>r.json()).then(s=>console.log(s.image_b64))' > /tmp/s.b64`);
 console.log("## PIC " + fs.readFileSync("/tmp/s.b64", "utf8").trim());
-console.log(execSync("sudo sh -c 'cat /tmp/ni/state/data/audit*.jsonl /tmp/ni/state/data/audit/* 2>/dev/null' | grep tool_call | cut -c1-420 | sed 's/^/## /'").toString());
+console.log(execSync("sudo find /tmp/ni/state/data -name '*udit*' | head; sudo find /tmp/ni/state/data -name '*udit*' -type f | sudo xargs grep -h -E 'tool_call|error' | cut -c1-500 | sed 's/^/## /' ; docker compose -f deploy/compose.yml logs agent --tail 30 | sed 's/^/## /'").toString());
+console.log("## health", await fetch("https://ai-providers.drvotech.com/health").then((r) => r.text()).catch((e) => e.message));
