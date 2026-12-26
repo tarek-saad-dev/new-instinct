@@ -30,7 +30,7 @@ describe("text models as agents", () => {
   it("stays within the size a composer takes, keeping the first order and the newest result", () => {
     const many = Array.from({ length: 200 }, (_, i) => [call({ action: "tap", n: i }), result(`screen ${i} ${"x".repeat(5000)}`)]).flat();
     const { text } = renderStep([sys, user("الأمر الأول"), ...many, result("LAST")] as any);
-    expect(text.length).toBeLessThanOrEqual(48_000);
+    expect(text.length).toBeLessThanOrEqual(50_000);
     for (const t of ["الأمر الأول", "LAST", "earlier steps left out", "Choose the next step"]) expect(text).toContain(t);
   });
 
