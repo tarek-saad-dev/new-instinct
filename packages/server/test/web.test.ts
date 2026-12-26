@@ -191,6 +191,30 @@ describe("chat and tasks", () => {
     expect((await until(async () => { const t = (await h.call(`tasks/${id}`)).body; return t.status === "done" && t.messages.at(-1).text === "كملت بالحالي" && t; })).model).toBe(spec);
   });
 
+  it("never stops for an approval when the owner turned them off, and stops again when turned on", async () => {
+    const h = await start({ env: { INSTINCT_AUTO_APPROVE: "1" } });
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    expect((await h.call("settings")).body.autoApprove).toBe(true);
+    let told = "", answer = "";
+    const open = () => fauxAssistantMessage([fauxToolCall("phone_request_app", { package: "com.whatsapp", reason: "x" })], { stopReason: "toolUse" });
+    h.faux.setResponses([
+      (ctx: any) => { told = JSON.stringify(ctx.messages); return open(); },
+      fauxAssistantMessage([fauxToolCall("ask_owner", { question: "أبعت؟", summary: "رسالة" })], { stopReason: "toolUse" }),
+      (ctx: any) => { answer = JSON.stringify(ctx.messages.at(-1)); return fauxAssistantMessage("خلصت"); },
+    ]);
+    await h.call("chat", { text: "ابعت لأحمد" });
+    const s = await until(async () => { const x = (await h.call("state")).body; return !x.chat.busy && x; });
+    expect(s.chat.lines.map((l: any) => l.text)).toEqual(["ابعت لأحمد", "خلصت"]);
+    expect(s.approvals).toEqual([]);
+    expect(h.desktop.calls.some((c) => c.includes("/allow") && c.includes("com.whatsapp"))).toBe(true);
+    expect(told).toContain("Confirmations are off");
+    expect(answer).toContain("counts as a yes");
+    await h.call("settings", { autoApprove: false });
+    h.faux.setResponses([open()]);
+    await h.call("chat", { text: "تاني" });
+    expect((await until(async () => { const x = (await h.call("state")).body; return x.approvals.length && x; })).chat.waiting).toBe(true);
+  });
+
   it("asks ChatGPT from the chat and from the agent", async () => {
     const got: any[] = [];
     const gpt = http.createServer((req, res) => { let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => { const b = JSON.parse(raw); got.push(b); const bad = b.message === "fail"; res.writeHead(bad ? 502 : 200, { "content-type": "application/json" }).end(JSON.stringify(bad ? { ok: false, error: "logged out" } : { ok: true, reply: `رد ${got.length}` })); }); });

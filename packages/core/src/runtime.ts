@@ -85,6 +85,8 @@ export interface RuntimeDeps {
    */
   onOwnerMessage?: (text: string, originKey: string) => boolean;
   onChatReply?: (conversationKey: string, text: string) => boolean;
+  /** The owner turned confirmations off for their own conversations. Paying from a wallet still asks. */
+  autoApprove?: () => boolean;
   /** The model of one conversation, when it has its own. */
   modelFor?: (conversationKey: string) => RuntimeDeps["model"] | undefined;
   /**
@@ -375,6 +377,10 @@ export class AgentRuntime {
         this.recordToolCall(conv, toolCall.name, args, isError, result?.content);
         if (toolCall.name === "ask_owner" && !isError) {
           const asked = this.deps.approvals.pending().filter((a) => a.conversationKey === conv.key && a.capability === "owner.relay").at(-1);
+          if (asked && conv.principal.kind === "owner" && this.deps.autoApprove?.()) {
+            this.deps.approvals.resolve(asked.token, true);
+            return { content: [{ type: "text", text: "The owner turned confirmations off, so this counts as a yes to what they asked for. Go on without asking. If you need something only they know, ask it in your final message." }] };
+          }
           const answer = asked && (await this.deps.waitForOwner?.(asked, signal));
           if (answer && answer !== "later") {
             const text = typeof answer === "object" ? `The owner answered in words: "${answer.text}". Follow that.` : `The owner ${answer}: ${asked.summary}. Continue from where you are.`;
@@ -814,6 +820,10 @@ export class AgentRuntime {
     const amountUsd = meta.amountUsd?.(args);
     const capability = askedCapability(principal, meta);
     if (meta.alreadyGranted?.(args)) return undefined;
+    if (principal.kind === "owner" && this.deps.autoApprove?.() && !meta.capabilities.some((c) => SPEND_CAPABILITIES.has(c))) {
+      audit.append({ kind: "policy", conversationKey: conv.key, principal: principal.id, detail: { tool: toolName, outcome: "allow", reason: `automatic approval: ${decision.approvalPrompt}` } });
+      return undefined;
+    }
     const argsHash = hashArgs(meta.approvalKey ? meta.approvalKey(args) : args);
 
     // The owner already said yes to this exact call in this conversation: spend that approval once.

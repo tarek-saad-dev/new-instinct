@@ -594,6 +594,7 @@ async function settingsView(root) {
     modelsPanel(),
     h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); await api("settings", { ownerName: name.value, dailyBudgetUsd: budget.value }); }, "اتحفظ") },
       h("label", { for: "s1", style: "margin-top:0" }, "اسمك"), name, h("label", { for: "s3" }, "أقصى صرف في اليوم بالدولار"), budget, h("p", { class: "hint" }, "لما يوصل للحد بيقف لحد تاني يوم."), h("button", { class: "main" }, "احفظ")),
+    h("div", { class: "panel" }, h("label", { class: "app", style: "border:0;margin:0;padding:0" }, h("input", { type: "checkbox", id: "auto", checked: s.autoApprove, onchange: act((e) => api("settings", { autoApprove: e.target.checked }), "اتحفظ") }), h("strong", {}, "موافقة تلقائية على كل حاجة")), h("p", { class: "hint" }, "الوكيل بينفذ أوامرك على طول من غير ما يسألك، وده يشمل الإرسال والنشر. شيل العلامة لو عايز يسألك الأول.")),
     key("k2", "COMPOSIO_API_KEY", "مفتاح Composio (لـGmail والكالندر)", "الوكيل بيعيد التشغيل بعد الحفظ. بعدها قوله في الشات: اربط Gmail."),
     h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); await api("memory", { text: mem.value }); }, "اتحفظ") }, h("label", { for: "s4", style: "margin-top:0" }, "الميموري"), mem, h("p", { class: "hint" }, "ده اللي الوكيل فاكره عنك. عدّل أو امسح أي سطر."), h("button", { class: "main" }, "احفظ")),
     h("button", { class: "bad", onclick: async () => { await api("logout", {}); location.reload(); } }, "تسجيل خروج")));
