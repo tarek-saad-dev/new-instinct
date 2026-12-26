@@ -22,7 +22,7 @@ const ALIAS: Record<string, string> = { computer: "browser", computer_batch: "br
 const REAL = Object.fromEntries(Object.entries(ALIAS).map(([a, b]) => [b, a]));
 const alias = (t: string): string => t.replaceAll("computer_batch", "browser_batch").replaceAll("request_takeover", "browser_takeover").replaceAll("`computer`", "`browser`").replaceAll("(browser_open, computer)", "(tools browser_open and browser)").replaceAll("with computer.", "with browser.").replaceAll("browser_open or computer", "browser_open or browser").replaceAll("computer is your own browser", "browser is your own browser");
 /** Giving up without having tried anything. */
-const GIVES_UP = /(مش|لا|ما|غير|مفيش).{0,24}(قادر|هقدر|أقدر|اقدر|ظاهر|متاح|أستطيع|استطيع|يمكنني|صلاحية|تحكم|وصول)|\b(can't|cannot|can not|unable|don't have|do not have|no access)\b/i;
+const GIVES_UP = /(مش|لا|ما|غير|مفيش).{0,24}(قادر|هقدر|أقدر|اقدر|ظاهر|متاح|أستطيع|استطيع|يمكنني|صلاحية|تحكم|وصول)|مقدرتش|ماقدرتش|معرفتش|ماعرفتش|تعذر|تعذّر|للأسف|خطأ|فشل|\b(can't|cannot|can not|unable|failed|error|don't have|do not have|no access)\b/i;
 
 type Schema = Record<string, any>;
 /** A JSON schema as one short line. */
