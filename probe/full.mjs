@@ -7,6 +7,8 @@ const t0 = Date.now(); console.log("## switch", JSON.stringify(await call("model
 for (const text of (process.env.ORDERS || "افتح في المتصفح الى عندك يوتيوب على اغنيه انا هونت عليك").split("|")) {
   await call("chat", { text }); const t = Date.now(); let s;
   do { await new Promise((r) => setTimeout(r, 3000)); s = await call("state"); } while (s.chat.busy && !s.chat.waiting && Date.now() - t < 15 * 60e3);
+  while (s.tasks.some((x) => ["queued", "running"].includes(x.status)) && Date.now() - t < 15 * 60e3) { await new Promise((r) => setTimeout(r, 3000)); s = await call("state"); }
+  for (const x of s.tasks) { const d = await call("tasks/" + x.id); console.log("## task", d.status, d.waitingFor || "", "plan", JSON.stringify(d.plan), "notes", JSON.stringify(d.notes || [])); for (const m of d.messages.slice(1)) console.log("## task said", m.from, JSON.stringify(m.text)); }
   console.log(`## order ${text}\n## took ${((Date.now() - t) / 1000).toFixed(0)}s waiting=${s.chat.waiting} approvals=${s.approvals.length}\n## said ${JSON.stringify(s.chat.lines.at(-1).text)}`);
 }
 console.log("## workspace", execSync("sudo find /tmp/ni/state/workspace -type f -size +1k -printf '%s %f\\n' | head; sudo sh -c 'for f in $(find /tmp/ni/state/workspace -name \"*.mp3\"); do file $f; done'").toString());
