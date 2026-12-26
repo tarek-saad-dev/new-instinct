@@ -11,5 +11,6 @@ jobs:
           docker build -q -t new-instinct-agent:ci -f deploy/Dockerfile.agent . & docker build -q -t new-instinct-desktop:ci desktop & docker build -q -t new-instinct-phone:ci phone & wait
       - env: { RELEASE: ci, ENV_DIR: /tmp/ni/env, STATE_DIR: /tmp/ni/state }
         run: |
+          export ORDERS='حمل من يوتيوب سورة البقره وارفعها على درايف ك mp3'
           deploy/make-env.sh "$ENV_DIR"; mkdir -p "$STATE_DIR"/{data,workspace,desk,phone} && sudo chown -R 10001:10001 "$STATE_DIR"
           docker compose -f deploy/compose.yml up -d; sleep 25; node probe/full.mjs || docker compose -f deploy/compose.yml logs --tail 60
