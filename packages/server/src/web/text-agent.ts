@@ -77,7 +77,7 @@ export function renderStep(messages: Message[]): { text: string; image?: string 
   let room = MAX_CHARS - Math.min(head.length, MAX_CHARS - LOG_CHARS) - intro.length - tail.length;
   const lines: string[] = [];
   const first = log[0]?.line(log.length > 6) ?? "";
-  room -= first.length;
+  room -= first.length + 40; // and the note about dropped steps
   let dropped = false;
   for (let i = log.length - 1; i > 0; i--) {
     const line = log[i]!.line(log.length - i > 5);
@@ -88,7 +88,7 @@ export function renderStep(messages: Message[]): { text: string; image?: string 
     room -= line.length + 1;
     lines.unshift(line);
   }
-  return { text: cut(head, MAX_CHARS - LOG_CHARS - 8) + intro + [first, ...(dropped ? ['{"note":"earlier steps left out"}'] : []), ...lines].join("\n") + tail, ...(image ? { image } : {}) };
+  return { text: cut(head, MAX_CHARS - LOG_CHARS - 12) + intro + [first, ...(dropped ? ['{"note":"earlier steps left out"}'] : []), ...lines].join("\n") + tail, ...(image ? { image } : {}) };
 }
 
 /** The first JSON object in the answer that is a step. */
