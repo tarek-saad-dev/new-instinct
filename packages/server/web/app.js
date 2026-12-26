@@ -147,6 +147,12 @@ function modelPick(id, chosen = "", onchange) {
   fill(); (MODELS ? Promise.resolve() : loadModels()).then(fill).catch(() => {});
   return el;
 }
+function thinkerPick(s) {
+  const el = modelPick("thinker", s.thinker === "off" ? "" : s.thinker, act((v) => api("settings", { thinker: v }), "اتحفظ"));
+  const label = () => { el.options[0].textContent = `تلقائي (${modelName(s.thinkerNow)})`; if (![...el.options].some((o) => o.value === "off")) el.append(h("option", { value: "off" }, "من غير تفكير")); if (s.thinker === "off") el.value = "off"; };
+  label(); setTimeout(label, 1200);
+  return el;
+}
 async function pickReply(to, shown) {
   const v = to.value;
   if (v === "more") { fillReply(to); return go("settings"); }
@@ -288,6 +294,8 @@ async function taskView(root) {
         !live && h("button", { class: "quiet bad", onclick: act(async () => { await api(`tasks/${id}/delete`, {}); go("tasks"); }) }, "امسحها")),
       h("p", { class: "hint" }, `بدأت ${when(t.createdAt)}`),
       h("div", { class: "row", style: "margin-bottom:12px" }, h("label", { for: "onemodel", style: "margin:0" }, "الموديل"), t.status === "running" ? h("bdi", {}, t.model ? modelName(t.model) : "الموديل الحالي") : modelPick("onemodel", t.model || "", act((v) => api(`tasks/${id}/model`, { model: v }), "اتغيّر"))),
+      t.plan && h("details", { class: "panel", open: live }, h("summary", {}, "الخطة"), h("p", {}, t.plan.goal), h("ol", {}, t.plan.steps.map((p) => h("li", {}, p.do, p.otherwise && h("div", { class: "hint", style: "margin:2px 0 6px" }, `لو ماينفعش: ${p.otherwise}`)))),
+        t.plan.assumptions.length > 0 && h("p", { class: "hint" }, `قررها لوحده: ${t.plan.assumptions.join("، ")}`), (t.notes || []).map((n) => h("p", { class: "hint" }, `عدّل طريقه: ${n}`))),
       h("div", { class: "log", style: "padding:0" }, h("div", { class: "inner" }, t.messages.map((m) => h("div", { class: `msg ${m.from}` }, rich(m.text))), t.status === "running" && h("div", { class: "msg notice", role: "status" }, "شغال عليها…"))),
       t.steps.length ? h("details", {}, h("summary", {}, `الخطوات (${t.steps.length})`), h("ul", { class: "steps" }, t.steps.slice().reverse().map((s) => h("li", { class: s.error ? "e" : undefined }, s.text || s.tool)))) : "");
   });
@@ -593,6 +601,9 @@ async function settingsView(root) {
     modelsPanel(),
     h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); await api("settings", { ownerName: name.value, dailyBudgetUsd: budget.value }); }, "اتحفظ") },
       h("label", { for: "s1", style: "margin-top:0" }, "اسمك"), name, h("label", { for: "s3" }, "أقصى صرف في اليوم بالدولار"), budget, h("p", { class: "hint" }, "لما يوصل للحد بيقف لحد تاني يوم."), h("button", { class: "main" }, "احفظ")),
+    h("div", { class: "panel" }, h("label", { for: "thinker", style: "margin-top:0" }, "الموديل اللي بيفكر"), thinkerPick(s),
+      h("p", { class: "hint" }, "بيخطط قبل الشغل، ويصحح لو المنفذ علّق، ويراجع النتيجة قبل ما توصلك. الموديل اللي بتختاره في الشات هو اللي بينفذ."),
+      s.lessons.length ? h("details", {}, h("summary", {}, `اللي اتعلمه من الشغل (${s.lessons.length})`), h("ul", {}, s.lessons.slice().reverse().map((l) => h("li", {}, l.text))), h("button", { class: "quiet bad", onclick: act(async () => { await api("settings", { forgetLessons: true }); document.getElementById("view").replaceChildren(); paint(); }, "اتمسح") }, "امسحهم")) : ""),
     h("div", { class: "panel" }, h("label", { class: "app", style: "border:0;margin:0;padding:0" }, h("input", { type: "checkbox", id: "auto", checked: s.autoApprove, onchange: act((e) => api("settings", { autoApprove: e.target.checked }), "اتحفظ") }), h("strong", {}, "موافقة تلقائية على كل حاجة")), h("p", { class: "hint" }, "الوكيل بينفذ أوامرك على طول من غير ما يسألك، وده يشمل الإرسال والنشر. شيل العلامة لو عايز يسألك الأول.")),
     key("k2", "COMPOSIO_API_KEY", "مفتاح Composio (لـGmail والكالندر)", "الوكيل بيعيد التشغيل بعد الحفظ. بعدها قوله في الشات: اربط Gmail."),
     h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); await api("memory", { text: mem.value }); }, "اتحفظ") }, h("label", { for: "s4", style: "margin-top:0" }, "الميموري"), mem, h("p", { class: "hint" }, "ده اللي الوكيل فاكره عنك. عدّل أو امسح أي سطر."), h("button", { class: "main" }, "احفظ")),

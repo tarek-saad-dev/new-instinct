@@ -85,6 +85,8 @@ export interface RuntimeDeps {
    */
   onOwnerMessage?: (text: string, originKey: string) => boolean;
   onChatReply?: (conversationKey: string, text: string) => boolean;
+  /** Words to add to a tool's result, from whoever watches over the work. */
+  afterTool?: (conversationKey: string, toolName: string, args: unknown, isError: boolean, content: unknown, signal?: AbortSignal) => Promise<string | undefined>;
   /** Why a tool is closed for this conversation right now, told to the model; undefined: open. */
   refuseTool?: (conversationKey: string, toolName: string) => string | undefined;
   /** The owner turned confirmations off for their own conversations. Paying from a wallet still asks. */
@@ -389,6 +391,8 @@ export class AgentRuntime {
             return { content: [{ type: "text", text }] };
           }
         }
+        const advice = conv.principal.kind === "owner" ? await this.deps.afterTool?.(conv.key, toolCall.name, args, isError, result?.content, signal) : undefined;
+        if (advice) return { content: [...(result?.content ?? []), { type: "text", text: advice }] };
         return undefined;
       },
     });
