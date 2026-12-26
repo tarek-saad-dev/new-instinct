@@ -17,12 +17,12 @@ function h(tag, props = {}, ...kids) {
   for (const kid of kids.flat()) if (kid !== undefined && kid !== null && kid !== false) el.append(kid);
   return el;
 }
-function toast(text) {
+function toast(text, ms = 3500) {
   const t = document.getElementById("toast");
   t.textContent = text;
   t.classList.add("on");
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => t.classList.remove("on"), 3500);
+  toast.t = setTimeout(() => t.classList.remove("on"), ms);
 }
 async function api(path, body) {
   const res = await fetch(`/api/${path}`, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json", "x-instinct-web": "1" }, body: JSON.stringify(body) });
@@ -104,7 +104,7 @@ function paint() {
   });
   when_changed("banners", [S.approvals, S.desktop?.mode, S.desktop?.reason, held, pcHeld, S.hasKey, view], () => {
     document.getElementById("banners").replaceChildren(
-      ...(!S.hasKey ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "ناقص مفتاح DeepSeek. "), "من غيره الوكيل مش هيرد."), view !== "settings" && h("button", { class: "main", onclick: () => go("settings") }, "ضيف المفتاح"))] : []),
+      ...(!S.hasKey ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "ناقص مفتاح الموديل. "), "من غيره الوكيل مش هيرد."), view !== "settings" && h("button", { class: "main", onclick: () => go("settings") }, "ضيف المفتاح"))] : []),
       ...S.approvals.map((a) => h("div", { class: "banner" },
         h("div", { class: "what" }, h("b", {}, "محتاج موافقتك: "), h("bdi", {}, a.summary)),
         h("button", { class: "main", onclick: act(() => api(`approvals/${a.token}`, { approved: true }), "تمت الموافقة") }, "موافق"),
@@ -125,6 +125,53 @@ async function smaller(file) {
   for (const q of [0.9, 0.75, 0.6, 0.4]) { const u = c.toDataURL("image/jpeg", q); if (u.length < 900_000) return u; }
   throw new Error("الصورة كبيرة قوي");
 }
+let MODELS;
+async function loadModels() { MODELS = await api("models"); return MODELS; }
+const modelName = (spec) => MODELS?.providers.flatMap((p) => p.models).find((m) => m.spec === spec)?.name.replace(/^[^:]+: /, "") || spec.split("/").pop();
+/** Who answers: the agent on one of the models that have a key, or ChatGPT, which only talks. */
+function fillReply(to) {
+  const ready = (MODELS?.providers || []).filter((p) => p.hasKey), known = ready.flatMap((p) => p.models.filter((m) => m.top || m.spec === S.model));
+  if (!known.some((m) => m.spec === S.model)) known.unshift({ spec: S.model, name: modelName(S.model) });
+  to.replaceChildren(h("optgroup", { label: "بينفذ" }, known.map((m) => h("option", { value: m.spec }, m.name.replace(/^[^:]+: /, ""))), h("option", { value: "more" }, "موديلات تانية…")), h("optgroup", { label: "بيرد بس" }, h("option", { value: "chatgpt" }, "ChatGPT")));
+  to.value = drafts.to === "chatgpt" ? "chatgpt" : S.model;
+}
+async function pickReply(to, shown) {
+  const v = to.value;
+  if (v === "more") { fillReply(to); return go("settings"); }
+  if (v === "chatgpt") { drafts.to = v; return shown(); }
+  drafts.to = "";
+  if (v !== S.model) { to.disabled = true; await useModel(v); to.disabled = false; fillReply(to); }
+  shown();
+}
+async function useModel(spec) {
+  toast(`بيجرب ${modelName(spec)}…`);
+  try { await api("models", { model: spec }); S.model = spec; if (MODELS) MODELS.current = spec; toast(`شغال دلوقتي: ${modelName(spec)}`); return true; }
+  catch (e) { toast(modelError(e.message), 9000); return false; }
+}
+function modelError(m) {
+  if (/no_key/.test(m)) return "ضيف مفتاح الشركة دي الأول من الإعدادات.";
+  const why = m.replace(/^model_failed: /, "");
+  if (/401|403|invalid.*key|incorrect.*key|unauthori|authentication/i.test(why)) return "المفتاح غلط أو مش مفعّل. فضلنا على الموديل القديم.";
+  if (/402|balance|quota|credit|billing|insufficient/i.test(why)) return "مفيش رصيد في حساب الشركة دي. فضلنا على الموديل القديم.";
+  return `الموديل مردّش، ففضلنا على القديم: ${why}`;
+}
+/** Every company's models with prices; a key opens them. */
+function modelsPanel() {
+  const box = h("div", { id: "models" }, h("p", { class: "hint" }, "بيحمّل الموديلات…"));
+  const draw = (opened) => box.replaceChildren(h("h3", {}, "الموديل"), h("p", {}, "شغال دلوقتي: ", h("strong", {}, h("bdi", {}, modelName(MODELS.current)))), h("p", { class: "hint" }, "السعر بالدولار لكل مليون token: الداخل / الخارج. الصرف كله محسوب في حدك اليومي."),
+    ...MODELS.providers.map((p) => {
+      const list = h("div", { class: "models" }), mine = MODELS.current.startsWith(`${p.id}/`);
+      const fill = (all) => list.replaceChildren(...p.models.filter((m) => all || m.top || m.spec === MODELS.current).map((m) => h("button", { type: "button", class: `model${m.spec === MODELS.current ? " on" : ""}`, disabled: !p.hasKey, "aria-pressed": String(m.spec === MODELS.current), onclick: async (e) => { if (m.spec === MODELS.current) return; const b = e.currentTarget; b.disabled = true; await useModel(m.spec); draw(p.id); } },
+        h("bdi", {}, m.name.replace(/^[^:]+: /, "")), h("span", { class: "hint" }, m.in || m.out ? h("bdi", { dir: "ltr" }, `$${m.in} / $${m.out}`) : "مجاني", m.vision ? "" : " · مابيشوفش صور"))),
+        !all && p.models.some((m) => !m.top) ? h("button", { type: "button", class: "quiet", onclick: () => fill(true) }, `كل الموديلات (${p.models.length})`) : "");
+      fill(false);
+      const input = h("input", { type: "password", dir: "ltr", autocomplete: "off", "aria-label": `مفتاح ${p.name}`, placeholder: p.hasKey ? "محفوظ" : "المفتاح" });
+      return h("details", { class: "panel", open: mine || opened === p.id }, h("summary", {}, p.name, h("span", { class: "hint" }, mine ? " · شغال" : p.hasKey ? " · جاهز" : " · محتاج مفتاح")),
+        h("form", { class: "row", style: "flex-wrap:nowrap;margin:8px 0", onsubmit: act(async (e) => { e.preventDefault(); if (!input.value.trim()) return; await api("settings", { [p.key]: input.value }); await loadModels(); draw(p.id); }, "المفتاح اتحفظ، اختار الموديل") }, input, h("button", {}, "احفظ")), h("p", { class: "hint", style: "margin:0 0 8px" }, p.hasKey ? "لتغيير المفتاح اكتب واحد جديد. " : "ضيف المفتاح عشان الموديلات تفتح. هتجيبه من ", !p.hasKey && h("a", { href: `https://${p.site}`, target: "_blank", rel: "noopener", dir: "ltr" }, p.site)), list);
+    }));
+  loadModels().then(() => draw()).catch((e) => box.replaceChildren(h("p", {}, e.message)));
+  return box;
+}
 function chatView(root) {
   if (!root.dataset.view || root.dataset.view !== "chat" || !root.firstChild) {
     root.dataset.view = "chat"; root.className = "view chat";
@@ -141,9 +188,9 @@ function chatView(root) {
     };
     const pick = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", id: "pick", hidden: true, onchange: () => shown() });
     const clip = h("button", { type: "button", onclick: () => pick.click() }, "صورة");
-    const to = h("select", { id: "to", "aria-label": "مين يرد", onchange: () => { drafts.to = to.value; shown(); } }, h("option", { value: "agent" }, "Instinct (بينفذ)"), h("option", { value: "chatgpt" }, "ChatGPT (بيرد بس)"));
-    to.value = drafts.to || "agent";
+    const to = h("select", { id: "to", "aria-label": "الموديل اللي يرد", onchange: () => pickReply(to, shown) });
     const shown = () => { const gpt = to.value === "chatgpt"; clip.hidden = !gpt; clip.textContent = pick.files[0] ? `✓ ${pick.files[0].name.slice(0, 16)}` : "صورة"; box.placeholder = gpt ? "اسأل ChatGPT…" : "اكتب طلبك…"; };
+    fillReply(to); loadModels().then(() => { if (to.isConnected) { fillReply(to); shown(); } }).catch(() => {});
     shown();
     box.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer:fine)").matches) send(e); });
     root.replaceChildren(h("div", { class: "log", id: "log" }, h("div", { class: "inner", id: "lines" })), h("div", { class: "composer" }, h("form", { onsubmit: send }, h("div", { class: "row tools" }, to, clip, pick), box, h("button", { class: "main" }, "ابعت"))));
@@ -507,12 +554,12 @@ async function settingsView(root) {
     const input = h("input", { id, type: "password", dir: "ltr", autocomplete: "off", placeholder: s.keys[name] ? "محفوظ، اكتب واحد جديد عشان تغيره" : "" });
     return h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); if (!input.value.trim()) return; const r = await api("settings", { [name]: input.value }); input.value = ""; input.placeholder = "محفوظ"; if (r.restarting) toast("بيعيد التشغيل…"); }, "اتحفظ") }, h("label", { for: id, style: "margin-top:0" }, label), input, h("p", { class: "hint" }, hint), h("button", { class: "main" }, "احفظ"));
   };
-  const name = h("input", { id: "s1", value: s.ownerName }), model = h("input", { id: "s2", dir: "ltr", value: s.model }), budget = h("input", { id: "s3", dir: "ltr", type: "number", min: "0.1", max: "100", step: "0.1", value: s.dailyBudgetUsd });
+  const name = h("input", { id: "s1", value: s.ownerName }), budget = h("input", { id: "s3", dir: "ltr", type: "number", min: "0.1", max: "100", step: "0.1", value: s.dailyBudgetUsd });
   const mem = h("textarea", { id: "s4", rows: 10, value: m.text });
   root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "الإعدادات"),
-    key("k1", "DEEPSEEK_API_KEY", "مفتاح DeepSeek", "بيتحفظ على السيرفر بس، ومابيظهرش هنا تاني."),
-    h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); const r = await api("settings", { ownerName: name.value, model: model.value, dailyBudgetUsd: budget.value }); if (r.restarting) setTimeout(() => toast("بيعيد التشغيل بالموديل الجديد"), 50); }, "اتحفظ") },
-      h("label", { for: "s1", style: "margin-top:0" }, "اسمك"), name, h("label", { for: "s2" }, "الموديل"), model, h("label", { for: "s3" }, "أقصى صرف في اليوم بالدولار"), budget, h("p", { class: "hint" }, "لما يوصل للحد بيقف لحد تاني يوم."), h("button", { class: "main" }, "احفظ")),
+    modelsPanel(),
+    h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); await api("settings", { ownerName: name.value, dailyBudgetUsd: budget.value }); }, "اتحفظ") },
+      h("label", { for: "s1", style: "margin-top:0" }, "اسمك"), name, h("label", { for: "s3" }, "أقصى صرف في اليوم بالدولار"), budget, h("p", { class: "hint" }, "لما يوصل للحد بيقف لحد تاني يوم."), h("button", { class: "main" }, "احفظ")),
     key("k2", "COMPOSIO_API_KEY", "مفتاح Composio (لـGmail والكالندر)", "الوكيل بيعيد التشغيل بعد الحفظ. بعدها قوله في الشات: اربط Gmail."),
     h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); await api("memory", { text: mem.value }); }, "اتحفظ") }, h("label", { for: "s4", style: "margin-top:0" }, "الميموري"), mem, h("p", { class: "hint" }, "ده اللي الوكيل فاكره عنك. عدّل أو امسح أي سطر."), h("button", { class: "main" }, "احفظ")),
     h("button", { class: "bad", onclick: async () => { await api("logout", {}); location.reload(); } }, "تسجيل خروج")));

@@ -46,7 +46,7 @@ async function fakeDesktop(): Promise<FakeDesktop> {
   return d;
 }
 
-async function start(opts: { dir?: string; env?: NodeJS.ProcessEnv } = {}) {
+async function start(opts: { dir?: string; env?: NodeJS.ProcessEnv; other?: (model: any, options: any) => string | undefined } = {}) {
   const dir = opts.dir ?? mkdtempSync(join(tmpdir(), "instinct-web-"));
   if (!opts.dir) cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const desktop = await fakeDesktop();
@@ -58,7 +58,12 @@ async function start(opts: { dir?: string; env?: NodeJS.ProcessEnv } = {}) {
       INSTINCT_WEB: "1", INSTINCT_SETUP_CODE: CODE, INSTINCT_INSECURE_COOKIE: "1", INSTINCT_DATA_DIR: dir, INSTINCT_OWNER_NAME: "Tarek", INSTINCT_COMPUTER: "none",
       INSTINCT_CHAT_TOKEN: "legacy", INSTINCT_MODEL: "faux/faux-1", INSTINCT_SKILLS_DIR: join(dir, "none"), INSTINCT_DESKTOP_URL: desktop.url, INSTINCT_DESKTOP_TOKEN: "dtok", INSTINCT_VNC_PASSWORD: "v", INSTINCT_PHONE_URL: desktop.url, INSTINCT_PHONE_TOKEN: "dtok", ...opts.env,
     },
-    { model: faux.getModel("faux-1"), streamFn: models.streamSimple.bind(models) as unknown as StreamFn, logger: () => {} },
+    { model: faux.getModel("faux-1"), streamFn: ((model: any, context: any, options: any) => {
+      // Any real model is played by the scripted one, unless the test says it fails.
+      const wrong = model.provider === "faux" ? undefined : opts.other?.(model, options);
+      if (wrong) throw new Error(wrong);
+      return models.streamSimple(faux.getModel("faux-1")!, context, options);
+    }) as unknown as StreamFn, logger: () => {} },
   );
   const server = createHttpServer(app, { env: { INSTINCT_CHAT_TOKEN: "legacy" } });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -124,6 +129,34 @@ describe("chat and tasks", () => {
     await h.call("chat", { text: "ازيك" });
     const lines = await until(async () => { const c = (await h.call("state")).body.chat; return !c.busy && c.lines.length === 2 && c.lines; });
     expect(lines.map((l: any) => l.text)).toEqual(["ازيك", "أهلا يا طارق"]);
+  });
+
+  it("lists models with prices and switches to one that works, without a restart", async () => {
+    const used: string[] = [];
+    const h = await start({ other: (m, o) => { used.push(`${m.id} ${o.apiKey}`); return o.apiKey === "sk-badbadbad" ? "401 invalid key sk-badbadbad" : undefined; } });
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    const list = (await h.call("models")).body;
+    const openai = list.providers.find((p: any) => p.id === "openai");
+    expect(openai.hasKey).toBe(false);
+    for (const p of list.providers) expect(p.models.filter((m: any) => m.top).length, p.id).toBeGreaterThan(0);
+    const spec = openai.models[0].spec;
+    expect((await h.call("models", { model: spec })).body).toMatchObject({ error: "no_key" });
+    await h.call("settings", { OPENAI_API_KEY: "sk-badbadbad" });
+    const bad = (await h.call("models", { model: spec })).body.error;
+    expect(bad).toContain("401");
+    expect(bad).not.toContain("badbad");
+    expect((await h.call("state")).body.model).toBe("faux/faux-1");
+    await h.call("settings", { OPENAI_API_KEY: "sk-good" });
+    h.faux.setResponses([fauxAssistantMessage("قبل"), fauxAssistantMessage("ok"), fauxAssistantMessage("بعد")]);
+    const quiet = () => until(async () => { const c = (await h.call("state")).body.chat; return !c.busy && c.lines; });
+    await h.call("chat", { text: "1" });
+    await quiet();
+    expect((await h.call("models", { model: spec })).body).toMatchObject({ ok: true });
+    await h.call("chat", { text: "2" });
+    expect((await quiet()).at(-1).text).toBe("بعد");
+    expect(used.at(-1)).toBe(`${openai.models[0].spec.slice(7)} sk-good`);
+    expect((await h.call("state")).body).toMatchObject({ model: spec, hasKey: true });
+    expect(h.app.modelSpec).toBe(spec);
   });
 
   it("asks ChatGPT from the chat and from the agent", async () => {

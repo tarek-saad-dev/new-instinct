@@ -457,7 +457,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
   // eslint-disable-next-line prefer-const
   let runtime: AgentRuntime;
   if (settings) {
-    web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log });
+    web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log, streamFn: opts.streamFn ?? (streamSimple as StreamFn), apiKeyFor: (provider) => apiKeyFor(provider, settings!.overlay(baseEnv)) });
     registry.registerMany(web.tasks.tools());
     registry.registerMany(web.pc.tools());
     registry.registerMany(web.chatgpt.tools((p) => resolveInsideWorkspace(state.path("workspace"), p)));
@@ -548,7 +548,9 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     apps,
     appsConnected,
     startedAt,
-    modelSpec,
+    get modelSpec() {
+      return web?.model() ?? modelSpec;
+    },
     chatBuffer,
     ...(wallet ? { wallet } : {}),
     ...(hydrator ? { hydrateInbound: (message: InboundMessage) => hydrator.hydrate(message) } : {}),
@@ -586,6 +588,7 @@ export const PROVIDER_KEY_ENV: Record<string, string[]> = {
   "xai": ["XAI_API_KEY"],
   "openrouter": ["OPENROUTER_API_KEY"],
   "deepseek": ["DEEPSEEK_API_KEY"],
+  "moonshotai": ["MOONSHOT_API_KEY"],
   "cerebras": ["CEREBRAS_API_KEY"],
   "zai": ["ZAI_API_KEY"],
   "minimax": ["MINIMAX_API_KEY"],
