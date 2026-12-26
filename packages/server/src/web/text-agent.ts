@@ -128,7 +128,7 @@ export function readStep(reply: string): { tool: string; args: Record<string, un
 
 let calls = 0;
 /** Sends text-only models through the translation above and everything else to `other`. */
-export function withTextModels(other: StreamFn, fetchImpl: typeof fetch = fetch): StreamFn {
+export function withTextModels(other: StreamFn, fetchImpl: typeof fetch = fetch, pauses: readonly number[] = [5000, 15_000, 30_000]): StreamFn {
   return ((model: Model<any>, context: { messages: Message[] }, options: any) => {
     if (model.api !== TEXT_API) return other(model, context as Parameters<StreamFn>[1], options);
     const stream = createAssistantMessageEventStream();
@@ -151,14 +151,18 @@ export function withTextModels(other: StreamFn, fetchImpl: typeof fetch = fetch)
       const tried = context.messages.slice(last + 1).some((m) => m.role === "toolResult");
       let ask = text;
       let reply = "";
+      let failures = 0;
       let step: ReturnType<typeof readStep>;
       for (let round = 0; round < 3 && !step; round++) {
         sent += ask.length;
         try {
           reply = await service.ask(ask, image, signal);
         } catch (err) {
-          // One more try for a page that failed to load; a human check or a stop is final.
-          if (signal?.aborted || round > 0 || /verification|captcha|not reachable/i.test((err as Error).message)) throw err;
+          // The service opens a new browser each time and may be restarting: wait and try again. A human check or a stop is final.
+          if (signal?.aborted || failures >= pauses.length || /verification|captcha/i.test((err as Error).message)) throw err;
+          await new Promise((r) => setTimeout(r, pauses[failures++]));
+          if (signal?.aborted) throw err;
+          round--;
           continue;
         }
         got += reply.length;

@@ -63,6 +63,12 @@ describe("text models as agents", () => {
     expect(asked[1].message).toContain("without trying any tool");
   });
 
+  it("waits out a service that is restarting", async () => {
+    const answers = [new Response("<html>502</html>", { status: 502 }), new Response("", { status: 502 }), new Response(JSON.stringify({ ok: true, reply: '{"say":"تم"}' }))];
+    const fn = withTextModels((() => { throw new Error("no"); }) as any, (async () => answers.shift()!) as any, [1, 1]);
+    expect((await (await fn(resolveAnyModel("chatgpt/web", [], {}), { messages: [sys, user("x")] } as any, {})).result()).content).toMatchObject([{ text: "تم" }]);
+  });
+
   it("checks a model the owner adds", () => {
     const m = checkCustom({ name: "Qwen", kind: "openai", url: "https://api.example.com/v1/chat/completions", modelId: "qwen3", in: "0.2", out: 1, vision: true }, "ab12");
     expect(resolveAnyModel(specOf(m), [m], {})).toMatchObject({ id: "qwen3", api: "openai-completions", baseUrl: "https://api.example.com/v1", input: ["text", "image"], cost: { input: 0.2, output: 1 } });
