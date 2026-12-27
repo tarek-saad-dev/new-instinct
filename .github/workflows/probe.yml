@@ -24,12 +24,17 @@ jobs:
     timeout-minutes: 70
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
-        model:
-        - groq
-        - gemini
-        - openrouter
+        include:
+        - model: gemini
+          seed: 21
+        - model: openrouter
+          seed: 21
+        - model: gemini
+          seed: 42
+        - model: openrouter
+          seed: 42
     steps:
     - uses: actions/checkout@v4
     - uses: actions/download-artifact@v4
@@ -40,6 +45,7 @@ jobs:
         ENV_DIR: /tmp/ni/env
         STATE_DIR: /tmp/ni/state
         MODEL: ${{ matrix.model }}
+        SEED: ${{ matrix.seed }}
       run: 'zstd -dc images.zst | docker load -q; rm images.zst
 
         deploy/make-env.sh "$ENV_DIR"; echo INSTINCT_THINKER=${THINKER:-off} >> "$ENV_DIR/agent.env"
@@ -48,32 +54,35 @@ jobs:
 
         docker compose -f deploy/compose.yml up -d agent desktop egress; sleep 20
 
-        docker compose -f deploy/compose.yml cp bench/site.py desktop:/tmp/site.py; docker compose -f deploy/compose.yml exec -d desktop python3 /tmp/site.py 8099; sleep 2
+        docker compose -f deploy/compose.yml cp bench/site.py desktop:/tmp/site.py; docker compose -f deploy/compose.yml exec -d -e SEED=$SEED desktop python3 /tmp/site.py 8099; sleep 2
 
         export BOOK=$(curl -s https://books.toscrape.com/catalogue/category/books/travel_2/index.html | grep -oE ''£[0-9.]+'' | tr -d ''£'' | sort -n | head -1); echo "## cheapest $BOOK"
 
         node bench/exam.mjs "ai/$MODEL" 8 || docker compose -f deploy/compose.yml logs --tail 40 agent
 
         '
+    name: fast ${{ matrix.model }} ${{ matrix.seed }}
   slow:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
-        model:
-        - chatgpt
-        - deepseek
-        - zai
-        - lumo
-        - grepkit
-        - duckai
-        - iask
-        - deepai
-        - plai
-        - auto
+        include:
+        - model: chatgpt
+          seed: 21
+        - model: lumo
+          seed: 21
+        - model: deepseek
+          seed: 21
+        - model: duckai
+          seed: 21
+        - model: chatgpt
+          seed: 42
+        - model: lumo
+          seed: 42
     steps:
     - uses: actions/checkout@v4
     - uses: actions/download-artifact@v4
@@ -84,6 +93,7 @@ jobs:
         ENV_DIR: /tmp/ni/env
         STATE_DIR: /tmp/ni/state
         MODEL: ${{ matrix.model }}
+        SEED: ${{ matrix.seed }}
       run: 'zstd -dc images.zst | docker load -q; rm images.zst
 
         deploy/make-env.sh "$ENV_DIR"; echo INSTINCT_THINKER=${THINKER:-off} >> "$ENV_DIR/agent.env"
@@ -92,13 +102,14 @@ jobs:
 
         docker compose -f deploy/compose.yml up -d agent desktop egress; sleep 20
 
-        docker compose -f deploy/compose.yml cp bench/site.py desktop:/tmp/site.py; docker compose -f deploy/compose.yml exec -d desktop python3 /tmp/site.py 8099; sleep 2
+        docker compose -f deploy/compose.yml cp bench/site.py desktop:/tmp/site.py; docker compose -f deploy/compose.yml exec -d -e SEED=$SEED desktop python3 /tmp/site.py 8099; sleep 2
 
         export BOOK=$(curl -s https://books.toscrape.com/catalogue/category/books/travel_2/index.html | grep -oE ''£[0-9.]+'' | tr -d ''£'' | sort -n | head -1); echo "## cheapest $BOOK"
 
         node bench/exam.mjs "ai/$MODEL" 8 || docker compose -f deploy/compose.yml logs --tail 40 agent
 
         '
+    name: slow ${{ matrix.model }} ${{ matrix.seed }}
 'on':
   push:
     branches:
