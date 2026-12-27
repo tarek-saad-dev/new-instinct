@@ -177,7 +177,7 @@ export function withTextModels(other: StreamFn, fetchImpl: typeof fetch = fetch,
         }
         got += reply.length;
         step = readStep(reply);
-        if (step && "say" in step && !tried && round === 0 && GIVES_UP.test(step.say)) {
+        if (step && "say" in step && !tried && round < 2 && GIVES_UP.test(step.say)) {
           ask = `${text}\n\nYou answered ${JSON.stringify(step.say.slice(0, 200))} without trying any tool. That is wrong: the tools above work, and your browser is open. Choose the first step now.`;
           step = undefined;
           continue;
