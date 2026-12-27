@@ -49,9 +49,97 @@ export interface HotPathResult {
   skillId?: string;
   kind?: HotPathSkillKind;
   businessId?: string;
+  autoMatched?: boolean;
   blockedReason?: string;
   reply?: string;
   totalMs: number;
+}
+
+const KNOWN_SAFE_SITES: Record<string, { title: string; url: string }> = {
+  google: { title: "Google", url: "https://www.google.com" },
+  جوجل: { title: "Google", url: "https://www.google.com" },
+  github: { title: "GitHub", url: "https://github.com" },
+  جيتهاب: { title: "GitHub", url: "https://github.com" },
+  youtube: { title: "YouTube", url: "https://www.youtube.com" },
+  يوتيوب: { title: "YouTube", url: "https://www.youtube.com" },
+  gemini: { title: "Google Gemini", url: "https://gemini.google.com/app" },
+  "google gemini": { title: "Google Gemini", url: "https://gemini.google.com/app" },
+  جيميناي: { title: "Google Gemini", url: "https://gemini.google.com/app" },
+  chatgpt: { title: "ChatGPT", url: "https://chatgpt.com" },
+  wikipedia: { title: "Wikipedia", url: "https://www.wikipedia.org" },
+};
+
+/** Rejects automatic reflex when the user asks for multi-step interaction, extraction, or risky actions. */
+const EXTRA_ACTION_RE =
+  /\b(click|fill|type|search for|find|extract|top \d+|summarize|compare|generate|draw|create|write|login|sign in|buy|delete|pay|send|and then|headlines|articles|facts)\b|اضغط|دوس|اكتب|ابحث عن|استخرج|أول \d+|لخص|قارن|اعمل صورة|ارسم|سجل دخول|احذف|ادفع|وبعدين|ثم|أخبار|معلومتين/i;
+
+function matchBuiltinReflex(order: string): HotPathSkill | null {
+  const t = order.trim();
+  if (!t || t.length > 220) return null;
+
+  // 1. Instant task board status
+  if (/^(اعرض المهام الحالية|اعرض المهام|حالة المهام|قائمة المهام|show tasks|list tasks|task status)[.!؟?]?$/i.test(t)) {
+    return {
+      id: "auto-task-status",
+      businessId: "*",
+      title: "Current Tasks",
+      matchPattern: ".*",
+      status: "active",
+      risk: "low",
+      kind: "task_status",
+    };
+  }
+
+  // 2. Instant saved memory read
+  if (/^(اقرأ الذاكرة المحفوظة|اعرض الذاكرة|اقرأ الذاكرة|read memory|show memory)[.!؟?]?$/i.test(t)) {
+    return {
+      id: "auto-memory-read",
+      businessId: "*",
+      title: "Saved Memory",
+      matchPattern: ".*",
+      status: "active",
+      risk: "low",
+      kind: "memory_read",
+    };
+  }
+
+  // 3. Direct safe website open (with optional URL/title verification only — no extra actions!)
+  if (EXTRA_ACTION_RE.test(t)) return null;
+
+  // Explicit http(s) URL open: e.g. "افتح موقع https://example.com في المتصفح الداخلي وقولي الرابط النهائي وعنوان الصفحة"
+  const urlMatch = /^(?:افتح(?:\s+موقع)?|open(?:\s+site)?)\s+(https?:\/\/[^\s،,]+)(?:\s+(?:في\s+المتصفح(?:\s+الداخلي)?|in\s+(?:the\s+)?browser))?(?:\s+(?:وقولي\s+الرابط\s+النهائي\s+وعنوان\s+الصفحة(?:\s+في\s+سطر\s+واحد)?|وقولي\s+عنوان(?:ها|\s+الصفحة)|and\s+tell\s+me\s+(?:the\s+)?(?:final\s+url|title)))?[.!؟?]?$/i.exec(t);
+  if (urlMatch?.[1]) {
+    return {
+      id: "auto-open-url",
+      businessId: "*",
+      title: `Open ${urlMatch[1]}`,
+      matchPattern: ".*",
+      status: "active",
+      risk: "low",
+      kind: "browser_open",
+      url: urlMatch[1].replace(/[.,!؟?]+$/, ""),
+    };
+  }
+
+  // Named known site open: e.g. "افتح Google", "افتح GitHub", "open youtube", "افتح جوجل في المتصفح"
+  const siteMatch = /^(?:افتح(?:\s+موقع)?|open(?:\s+site)?)\s+([a-z\u0600-\u06FF]+(?:\s+[a-z\u0600-\u06FF]+)?)(?:\s+(?:في\s+المتصفح(?:\s+الداخلي)?|in\s+(?:the\s+)?browser))?[.!؟?]?$/i.exec(t);
+  if (siteMatch?.[1]) {
+    const known = KNOWN_SAFE_SITES[siteMatch[1].toLowerCase()];
+    if (known) {
+      return {
+        id: `auto-open-${known.title.toLowerCase().replace(/\s+/g, "-")}`,
+        businessId: "*",
+        title: `Open ${known.title}`,
+        matchPattern: ".*",
+        status: "active",
+        risk: "low",
+        kind: "browser_open",
+        url: known.url,
+      };
+    }
+  }
+
+  return null;
 }
 
 export interface HotPathExecutors {
@@ -99,7 +187,8 @@ export class HotPathEngine {
     if (!trimmed) return { matched: false, totalMs: 0 };
 
     const tRoute = performance.now();
-    const candidate = this.skills.find((s) => {
+    let autoMatched = false;
+    let candidate = this.skills.find((s) => {
       if (s.businessId !== businessId && s.businessId !== "*") return false;
       try {
         return new RegExp(s.matchPattern, "i").test(trimmed);
@@ -107,7 +196,14 @@ export class HotPathEngine {
         return false;
       }
     });
-    this.profiler?.record({ stage: "routing", ms: performance.now() - tRoute, label: "hot-path-match", ok: true });
+    if (!candidate) {
+      const builtin = matchBuiltinReflex(trimmed);
+      if (builtin) {
+        candidate = builtin;
+        autoMatched = true;
+      }
+    }
+    this.profiler?.record({ stage: "routing", ms: performance.now() - tRoute, label: autoMatched ? "hot-path-auto" : "hot-path-match", ok: true });
 
     if (!candidate) {
       return { matched: false, totalMs: Math.round(performance.now() - t0) };
@@ -202,7 +298,12 @@ export class HotPathEngine {
           this.profiler?.record({ stage: "localExec", ms: performance.now() - tExec, label: candidate.id, ok: false });
           return { matched: false, skillId: candidate.id, blockedReason: `browser_error:${r.error}`, totalMs: Math.round(performance.now() - t0) };
         }
-        outputText = (r.text || `Opened ${r.final_url || parsedUrl.href}`).slice(0, 4000);
+        const pageLines = (r.text || "").split(/\r?\n/);
+        const titleLine = pageLines.find((l) => l.startsWith("Page: "))?.slice(6).trim();
+        const addrLine = r.final_url || pageLines.find((l) => l.startsWith("Address: "))?.slice(9).trim() || parsedUrl.href;
+        outputText = titleLine
+          ? `Page: ${titleLine}\nAddress: ${addrLine}`
+          : `Address: ${addrLine}`;
       } else {
         return { matched: false, skillId: candidate.id, blockedReason: "unsupported_kind", totalMs: Math.round(performance.now() - t0) };
       }
@@ -222,6 +323,7 @@ export class HotPathEngine {
         skillId: candidate.id,
         kind: candidate.kind,
         businessId: candidate.businessId,
+        autoMatched,
         reply: `[Hot Path: ${candidate.title} — ${totalMs}ms]\n${outputText}`,
         totalMs,
       };

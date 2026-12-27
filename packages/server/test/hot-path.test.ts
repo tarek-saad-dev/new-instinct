@@ -154,4 +154,41 @@ describe("HotPathEngine (System 0 Zero-LLM Reflex + Execution Guard)", () => {
     expect(openedUrls).toEqual(["https://gemini.google.com/app"]);
     expect(rBrowser.reply).toContain("Page: Gemini");
   });
+
+  it("auto-routes safe built-in commands (Google/URL/Tasks/Memory) while falling through on multi-step/risky prompts", async () => {
+    const state = tempState();
+    state.ensure();
+    state.writeText("memory/MEMORY.md", "# Saved\nDRVO HQ: Cairo");
+    const opened: string[] = [];
+    const engine = new HotPathEngine(state, new LatencyProfiler(state), fetch, {}, {
+      listTasks: () => [{ id: "abc", title: "Demo", status: "done", createdAt: "2026-12-28T00:00:00Z" }],
+      openBrowserUrl: async (url) => {
+        opened.push(url);
+        return { ok: true, final_url: url, text: `Page: Example Domain\nAddress: ${url}` };
+      },
+    });
+
+    const r1 = await engine.tryExecute("افتح Google");
+    expect(r1.matched).toBe(true);
+    expect(r1.autoMatched).toBe(true);
+    expect(opened.at(-1)).toBe("https://www.google.com/");
+
+    const r2 = await engine.tryExecute("افتح موقع https://example.com في المتصفح الداخلي وقولي الرابط النهائي وعنوان الصفحة في سطر واحد");
+    expect(r2.matched).toBe(true);
+    expect(r2.autoMatched).toBe(true);
+    expect(r2.reply).toContain("Page: Example Domain");
+
+    const r3 = await engine.tryExecute("اعرض المهام الحالية");
+    expect(r3.matched).toBe(true);
+    expect(r3.reply).toContain("Demo");
+
+    const r4 = await engine.tryExecute("اقرأ الذاكرة المحفوظة");
+    expect(r4.matched).toBe(true);
+    expect(r4.reply).toContain("DRVO HQ: Cairo");
+
+    // Multi-step / extraction / image generation MUST NOT auto-match Hot Path
+    expect((await engine.tryExecute("افتح Gemini واعمل صورة تعبر عن الطموح")).matched).toBe(false);
+    expect((await engine.tryExecute("افتح https://news.ycombinator.com واستخرج أول 3 أخبار")).matched).toBe(false);
+    expect((await engine.tryExecute("افتح https://example.com واضغط على More information")).matched).toBe(false);
+  });
 });

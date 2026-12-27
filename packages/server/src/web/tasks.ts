@@ -33,6 +33,9 @@ export interface Task {
   model?: string;
   createdAt: string;
   startedAt?: string;
+  /** Exact timestamp & latency (ms) when the task executed its first real tool action. */
+  firstActionAt?: string;
+  firstActionMs?: number;
   finishedAt?: string;
   /** What to send when the queue reaches it. */
   next?: string;
@@ -60,6 +63,8 @@ export interface TaskRunnerDeps {
   review?: (task: Task, said: string, declared?: string) => Promise<Verdict>;
   /** Throws when a model cannot be used. */
   checkModel?: (spec: string) => void;
+  /** Simple L1 tasks can answer directly without an extra task_finish LLM roundtrip. */
+  isSimple?: (task: Task) => boolean;
   onSettled?: (task: Task) => void;
   log: (m: string) => void;
   now?: () => Date;
@@ -71,6 +76,7 @@ export class TaskRunner {
   private running: string | undefined;
   private started = false;
   private readonly outcomes = new Map<string, "done" | "failed" | "waiting">();
+  private readonly summaries = new Map<string, string>();
 
   constructor(private readonly deps: TaskRunnerDeps) {
     this.tasks = deps.state.readJson<Task[]>(FILE, []);
@@ -113,6 +119,43 @@ export class TaskRunner {
     this.save();
     this.kick();
     return task;
+  }
+  /** Records a task that completed instantaneously on System 0 Hot Path (0 LLM calls). */
+  createCompleted(input: { title?: string; prompt: string; reply: string; places?: Place[]; createdBy?: Task["createdBy"] }): Task {
+    const prompt = input.prompt.trim();
+    const nowIso = this.iso();
+    const task: Task = {
+      id: randomBytes(5).toString("hex"),
+      title: (input.title?.trim() || prompt.split("\n")[0] || "").slice(0, 120),
+      status: "done",
+      createdBy: input.createdBy ?? "owner",
+      createdAt: nowIso,
+      startedAt: nowIso,
+      firstActionAt: nowIso,
+      firstActionMs: 0,
+      finishedAt: nowIso,
+      places: input.places ?? placesIn(`${input.title ?? ""} ${prompt}`),
+      messages: [
+        { at: nowIso, from: "owner", text: prompt },
+        { at: nowIso, from: "agent", text: input.reply },
+      ],
+    };
+    this.tasks.push(task);
+    this.save();
+    this.deps.onSettled?.(task);
+    return task;
+  }
+  /** Records exact internal Time-to-First-Action when a task completes its first real tool call. */
+  noteFirstAction(id: string): void {
+    const task = this.get(id);
+    if (!task || task.firstActionAt) return;
+    const nowIso = this.iso();
+    task.firstActionAt = nowIso;
+    const origin = task.startedAt ? Date.parse(task.startedAt) : Date.parse(task.createdAt);
+    if (Number.isFinite(origin)) {
+      task.firstActionMs = Math.max(0, Date.parse(nowIso) - origin);
+    }
+    this.save();
   }
   /** Give a task another model, from its next turn. An empty spec: the one in use. */
   setModel(id: string, spec: string): boolean {
@@ -178,12 +221,17 @@ export class TaskRunner {
     this.save();
     await this.guarded(task, async () => {
       await this.deps.onTurn?.(task, text, first);
+      const simple = first && this.deps.isSimple?.(task) === true;
       const msg: InboundMessage = {
         id: `web:${randomBytes(12).toString("hex")}`,
         channel: "chat",
         conversationKey: taskKey(task.id),
         from: "owner",
-        text: first ? `${text}\n\n[This is background task ${task.id} from the task board. Work until it is finished, then call task_finish.]` : text,
+        text: first
+          ? simple
+            ? `${text}\n\n[This is background task ${task.id} from the task board. Answer directly once finished; only call task_finish if it failed or needs the owner.]`
+            : `${text}\n\n[This is background task ${task.id} from the task board. Work until it is finished, then call task_finish.]`
+          : text,
         replyRef: {},
         receivedAt: this.iso(),
         source: "task",
@@ -196,6 +244,7 @@ export class TaskRunner {
   private async guarded(task: Task, turn: () => Promise<{ text: string; failed: boolean }>): Promise<void> {
     const key = taskKey(task.id);
     this.outcomes.delete(task.id);
+    this.summaries.delete(task.id);
     let timedOut = false;
     // Time spent waiting for the owner does not count.
     let left = this.deps.timeoutMs ?? 45 * 60 * 1000;
@@ -234,7 +283,8 @@ export class TaskRunner {
     if (timedOut) result = { text: "The task ran past its time limit and was stopped.", failed: true };
     this.deps.onIdle?.(key);
     if ((task.status as TaskStatus) === "cancelled") return;
-    if (result.text) task.messages.push({ at: this.iso(), from: "agent", text: result.text });
+    const finalReply = result.text || this.summaries.get(task.id) || "";
+    if (finalReply) task.messages.push({ at: this.iso(), from: "agent", text: finalReply });
     // The owner answered while this turn was still writing: the resumed turn decides.
     if (this.collect.has(task.id)) return this.save();
     const declared = this.outcomes.get(task.id);
@@ -377,13 +427,17 @@ export class TaskRunner {
         description:
           "Inside a background task: say how it stands, right before your final message. done: finished and verified. failed: could not be done. " +
           "waiting: you need an answer from the owner; ask the question in your final message.",
-        parameters: Type.Object({ outcome: Type.Unsafe<"done" | "failed" | "waiting">({ type: "string", enum: ["done", "failed", "waiting"] }) }),
+        parameters: Type.Object({
+          outcome: Type.Unsafe<"done" | "failed" | "waiting">({ type: "string", enum: ["done", "failed", "waiting"] }),
+          summary: Type.Optional(Type.String({ description: "Optional concise final answer for the owner" })),
+        }),
         meta: { ...meta, describe: (a) => `task ${(a as { outcome?: string }).outcome ?? ""}` },
-        execute: async ({ outcome }, ctx) => {
+        execute: async ({ outcome, summary }, ctx) => {
           const id = taskIdOf(ctx.conversationKey);
           if (!id) return textResult("This conversation is not a task; just answer.");
           this.outcomes.set(id, outcome);
-          return textResult("Noted. Now write the final message for the owner.");
+          if (summary?.trim()) this.summaries.set(id, summary.trim());
+          return textResult(summary?.trim() ? "Noted. Return your final message now." : "Noted. Now write the final message for the owner.");
         },
       }),
     ];
