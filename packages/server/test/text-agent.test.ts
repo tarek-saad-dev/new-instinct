@@ -58,11 +58,17 @@ describe("text models as agents", () => {
     expect(text).toContain("- browser: ");
     expect(text).not.toContain("- phone:");
     const asked: any[] = [];
-    const replies = ['{"say":"مش ظاهر عندي تحكم في المتصفح دلوقتي"}', '{"tool":"browser","args":{"action":"screenshot"}}'];
+    const replies = ['{"say":"مش ظاهر عندي تحكم في المتصفح دلوقتي"}', '{"say":"الأداة غير متاحة في الجلسة"}', '{"tool":"browser","args":{"action":"screenshot"}}'];
     const fn = withTextModels((() => { throw new Error("no"); }) as any, (async (_u: string, o: any) => { asked.push(JSON.parse(o.body)); return new Response(JSON.stringify({ ok: true, reply: replies.shift() })); }) as any);
     const m = await (await fn(resolveAnyModel("chatgpt/web", [], {}), { messages: [s, user("x")] } as any, {})).result();
     expect(m.content).toMatchObject([{ type: "toolCall", name: "computer" }]);
     expect(asked[1].message).toContain("without trying any tool");
+    // One that cannot see gets no picture and no tool that needs one.
+    const shot = { role: "toolResult", toolName: "browser_open", content: [{ type: "text", text: "Page: x" }, { type: "image", mimeType: "image/jpeg", data: "AAAA" }] };
+    const blind = renderStep([s, user("افتح يوتيوب"), shot] as any, false);
+    expect(blind.image).toBeUndefined();
+    expect(blind.text).not.toContain("- browser: ");
+    expect(blind.text).toContain("You get no pictures");
   });
 
   it("waits out a service that is restarting", async () => {
