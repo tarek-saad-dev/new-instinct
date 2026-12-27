@@ -13,7 +13,7 @@ jobs:
       - run: corepack enable && pnpm install --frozen-lockfile
       - run: pnpm -r --filter './packages/*' run build
       - run: pnpm -r --filter './packages/*' test
-      - run: node --test egress/proxy.test.mjs && python3 -m py_compile desktop/desktopd.py && bash -n desktop/start.sh phone/start.sh deploy/*.sh && python3 -m pip install -q pillow && python3 phone/test_phoned.py
+      - run: node --test egress/proxy.test.mjs && python3 -m py_compile desktop/desktopd.py desktop/page.py && bash -n desktop/start.sh phone/start.sh deploy/*.sh && python3 -m pip install -q pillow && python3 phone/test_phoned.py && python3 desktop/test_page.py
       - name: Build images
         run: |
           docker build -q -t new-instinct-agent:ci -f deploy/Dockerfile.agent .

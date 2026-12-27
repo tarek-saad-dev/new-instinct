@@ -4,10 +4,10 @@
  * at a time.
  */
 import type { RegisteredTool, ToolContext, ToolResultLike } from "@open-instinct/core";
-import { defineTool, textResult } from "@open-instinct/core";
+import { defineTool, textResult, wrapUntrusted } from "@open-instinct/core";
 import { Type } from "typebox";
 import { DesktopdClient, desktopdTools, type DesktopdClientOptions } from "./desktopd.js";
-import { errorResult, isDesktopdError, desktopdToolResult } from "./result.js";
+import { desktopdResultToContent, errorResult, isDesktopdError, desktopdToolResult, type DesktopdResult } from "./result.js";
 
 /** An idle conversation gives the screen up after this long. */
 export const LEASE_MS = 90_000;
@@ -59,7 +59,7 @@ export class SelfHostedDesktop {
         label: "Open in the browser",
         description:
           "Open an address in your own browser and get the screenshot of the page. The quickest way to start: use the site's address, or a results address such as " +
-          "https://www.youtube.com/results?search_query=... or https://www.google.com/search?q=... Then click and type with computer.",
+          "https://www.youtube.com/results?search_query=... or https://www.google.com/search?q=... The page comes back as text too, with a number before every control: use browser_click and browser_fill with that number.",
         parameters: Type.Object({ url: Type.String({ minLength: 4, maxLength: 2000 }), new_tab: Type.Optional(Type.Boolean()) }),
         meta: { capabilities: ["computer.use"], group: "computer", describe: (a) => `open ${String((a as { url?: string })?.url ?? "").slice(0, 120)}` },
         execute: async ({ url, new_tab }) => {
@@ -76,10 +76,42 @@ export class SelfHostedDesktop {
             if (r.is_error) return desktopdToolResult(r);
           }
           await new Promise((r) => setTimeout(r, 3500));
-          return desktopdToolResult(await this.client.action({ action: "screenshot" }));
+          return this.withPage(await this.client.action({ action: "page_read" }));
         },
       }) as RegisteredTool,
     );
+  }
+
+  /** The page as text, then the picture for a model that can see. */
+  private async withPage(page: DesktopdResult): Promise<ToolResultLike> {
+    const shot = await this.client.action({ action: "screenshot" });
+    const lost = isDesktopdError(shot);
+    const failed = isDesktopdError(page);
+    const text = failed ? String(page.error) : typeof page.text === "string" ? wrapUntrusted(page.text, "web page") : "";
+    return { content: [...(text ? [{ type: "text" as const, text }] : []), ...desktopdResultToContent(shot).filter((c) => c.type === "image" || lost)], isError: failed || lost };
+  }
+
+  /** The page by its controls instead of by pixels: exact for every model, and the only way for one that cannot see. */
+  private pageTools(): RegisteredTool[] {
+    const ref = Type.Integer({ minimum: 1, description: "the number in [ ] before the control, from the newest reading of the page" });
+    const make = (name: string, label: string, description: string, parameters: any, action: (a: any) => Record<string, unknown>, describe: (a: any) => string): RegisteredTool =>
+      this.leased(defineTool({ name, label, description, parameters, meta: { capabilities: ["computer.use"], group: "computer", describe }, execute: async (a: any) => this.withPage(await this.client.action(action(a))) }) as RegisteredTool);
+    return [
+      make("browser_read", "Read the page", "Read the page in your own browser as text, with a number before every link, button and field. Use from to read a long page further.", Type.Object({ from: Type.Optional(Type.Integer({ minimum: 1, description: "line to start at" })) }), (a) => ({ action: "page_read", ...a }), () => "read the page"),
+      make("browser_click", "Click in the page", "Click a control of the page by its number. Returns the page after the click, with new numbers.", Type.Object({ ref, double: Type.Optional(Type.Boolean()) }), (a) => ({ action: "page_click", ...a }), (a) => `click [${a?.ref}]`),
+      make("browser_fill", "Fill a field", "Put text in a field by its number, replacing what is there, or pick a choice of a list by its text. Dates are YYYY-MM-DD and times HH:MM. submit presses Enter afterwards.", Type.Object({ ref, text: Type.String({ maxLength: 20_000 }), submit: Type.Optional(Type.Boolean()) }), (a) => ({ action: "page_fill", ...a }), (a) => `fill [${a?.ref}] "${String(a?.text ?? "").slice(0, 40)}"`),
+      make("browser_dialog", "Answer a message box", "Accept or dismiss the message box the page shows (alert, confirm, prompt).", Type.Object({ accept: Type.Boolean(), text: Type.Optional(Type.String({ maxLength: 2000 })) }), (a) => ({ action: "page_dialog", ...a }), (a) => (a?.accept ? "accept the box" : "dismiss the box")),
+      this.leased(defineTool({
+        name: "browser_key", label: "Press a key", description: "Press a key in your own browser: Return, Escape, Tab, Page_Down, End, alt+Left (back), ctrl+w (close the tab), F5.",
+        parameters: Type.Object({ key: Type.String({ minLength: 1, maxLength: 40 }) }), meta: { capabilities: ["computer.use"], group: "computer", describe: (a) => `key ${String((a as { key?: string })?.key ?? "")}` },
+        execute: async ({ key }) => {
+          const r = await this.client.action({ action: "key", text: key, no_screenshot: true });
+          if (isDesktopdError(r)) return desktopdToolResult(r);
+          await new Promise((ok) => setTimeout(ok, 1000));
+          return this.withPage(await this.client.action({ action: "page_read" }));
+        },
+      }) as RegisteredTool),
+    ];
   }
 
   tools(): RegisteredTool[] {
@@ -89,7 +121,7 @@ export class SelfHostedDesktop {
       .filter((t) => t.spec.name !== "request_takeover" && t.spec.name !== "takeover_status")
       .map((t) => (t.spec.name === "computer" || t.spec.name === "computer_batch" ? this.leased(t) : t))
       .map((t) => ({ spec: { ...t.spec, description: t.spec.description.replace("XFCE, Chromium, LibreOffice", "Chromium only").replaceAll("/data or", "/data/workspace or") } }));
-    return [this.openTool(), ...wrapped, this.takeoverTool(), this.shellTool()];
+    return [this.openTool(), ...this.pageTools(), ...wrapped, this.takeoverTool(), this.shellTool()];
   }
 
   private leased(tool: RegisteredTool): RegisteredTool {
