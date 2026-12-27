@@ -71,12 +71,9 @@ export class SelfHostedDesktop {
             return errorResult("not a valid address");
           }
           if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return errorResult("only http and https addresses can be opened");
-          for (const step of [...(new_tab ? [{ action: "key", text: "ctrl+t" }] : []), { action: "key", text: "Escape" }, { action: "key", text: "ctrl+l" }, { action: "type", text: parsed.href }, { action: "key", text: "Return" }]) {
-            const r = await this.client.action({ ...step, no_screenshot: true } as Parameters<DesktopdClient["action"]>[0]);
-            if (r.is_error) return desktopdToolResult(r);
-          }
-          await new Promise((r) => setTimeout(r, 3500));
-          return this.withPage(await this.client.action({ action: "page_read" }));
+          // Native CDP navigation inside the isolated desktop browser: zero dropped characters, zero blind 3.5s sleep.
+          const nav = await this.client.action({ action: "page_open", url: parsed.href, new_tab: Boolean(new_tab) });
+          return this.withPage(nav);
         },
       }) as RegisteredTool,
     );

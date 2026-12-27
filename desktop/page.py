@@ -4,6 +4,7 @@ A screenshot is useless to a model that cannot see, and guessing pixels is the u
 can. This talks to the browser's own debugging port, which listens on this container's loopback only.
 """
 import base64, http.client, json, os, socket, struct, time
+from urllib.parse import quote, urlparse
 
 PORT = int(os.environ.get("BROWSER_DEBUG_PORT", "9222"))
 CAP = 7000
@@ -327,30 +328,165 @@ def forget():
     tab, refs = None, []
 
 
+WAIT_SETTLE = r"""(() => new Promise((resolve) => {
+  const quietMs = 110;
+  const maxMs = 850;
+  let timer = null;
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    try { obs.disconnect(); } catch {}
+    clearTimeout(timer);
+    clearTimeout(hard);
+    resolve(true);
+  };
+  const bump = () => {
+    clearTimeout(timer);
+    timer = setTimeout(finish, quietMs);
+  };
+  const obs = new MutationObserver(bump);
+  if (document.body) obs.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+  const hard = setTimeout(finish, maxMs);
+  bump();
+}))()"""
+
+
+def wait_settled(t, action_name, submit=False):
+    """Event-driven DOM settle wait replacing blind 900ms sleeps.
+    - Non-submit fill: 60ms micro-settle (saves ~840ms per field!)
+    - Click / submit / dialog: in-page MutationObserver settle (returns in ~120-200ms on local UI updates!)
+    """
+    if action_name == "page_fill" and not submit:
+        time.sleep(0.06)
+        return
+    try:
+        t.call("Runtime.evaluate", {"expression": WAIT_SETTLE, "awaitPromise": True, "returnByValue": True}, 2.5)
+    except Exception:
+        # Navigation destroyed execution context mid-settle -> brief grace wait for new document
+        time.sleep(0.25)
+
+
+def new_target(url):
+    """Open a new browser tab directly via Chrome DevTools HTTP API (zero X11 typing)."""
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+    try:
+        encoded = quote(url, safe="")
+        c.request("PUT", f"/json/new?{encoded}")
+        resp = c.getresponse()
+        raw = resp.read()
+        if resp.status == 405:
+            c.close()
+            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+            c.request("GET", f"/json/new?{encoded}")
+            raw = c.getresponse().read()
+        return json.loads(raw)
+    finally:
+        c.close()
+
+
+def open_url(url, new_tab=False):
+    """Navigate natively via CDP (Page.navigate / /json/new) — zero dropped URL characters, zero blind 3.5s sleep."""
+    global tab, refs
+    if not isinstance(url, str) or not url.strip():
+        raise PageError("url is required")
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise PageError("only valid http and https addresses can be opened")
+    clean_url = url.strip()
+
+    if new_tab:
+        target = new_target(clean_url)
+        if not target.get("webSocketDebuggerUrl"):
+            raise PageError("could not open a new browser tab")
+        if tab:
+            tab.close()
+        tab, refs = Tab(target), []
+        tab.call("Page.bringToFront")
+        t = tab
+    else:
+        try:
+            t = current()
+        except PageError:
+            target = new_target(clean_url)
+            if not target.get("webSocketDebuggerUrl"):
+                raise PageError("no browser tab available")
+            tab, refs = Tab(target), []
+            tab.call("Page.bringToFront")
+            t = tab
+        else:
+            t.call("Page.bringToFront")
+            nav = t.call("Page.navigate", {"url": clean_url}, 15)
+            if isinstance(nav, dict) and nav.get("errorText"):
+                raise PageError(f"could not open address ({nav['errorText']})")
+            refs = []
+
+    # Event-driven readiness wait: exit as soon as document is interactive/complete with body text (max ~5s)
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        try:
+            probe = t.call(
+                "Runtime.evaluate",
+                {
+                    "expression": "JSON.stringify({state: document.readyState, href: location.href, len: (document.body?.innerText || '').trim().length})",
+                    "returnByValue": True,
+                },
+                2.5,
+            )
+            if probe is None:
+                return  # dialog opened
+            val = json.loads(probe.get("result", {}).get("value") or "{}")
+            href = str(val.get("href") or "")
+            ready = val.get("state") in ("interactive", "complete")
+            has_body = int(val.get("len") or 0) > 20
+            if href and href != "about:blank" and ready and (has_body or val.get("state") == "complete"):
+                break
+        except Exception:
+            pass
+        time.sleep(0.12)
+
+    wait_settled(t, "page_open", submit=True)
+
+
 def do(a):
     """One action by name; a lost connection is opened again once for a reading, never for a click."""
+    t0 = time.time()
     name = a.get("action")
+    submit = a.get("submit") is True
     try:
-        if name == "page_click":
+        if name == "page_open":
+            open_url(a.get("url"), a.get("new_tab") is True)
+        elif name == "page_click":
             click(a.get("ref"), a.get("double") is True)
         elif name == "page_fill":
-            fill(a.get("ref"), a.get("text"), a.get("submit") is True)
+            fill(a.get("ref"), a.get("text"), submit)
         elif name == "page_dialog":
             dialog(a.get("accept"), a.get("text"))
     except (OSError, ValueError) as e:
         forget()
         raise PageError(f"the browser did not answer ({type(e).__name__}); look at the page before repeating anything")
-    if name != "page_read":
-        time.sleep(0.9)
+    if name not in ("page_read", "page_open"):
+        try:
+            t_cur = current()
+            if not t_cur.dialog:
+                wait_settled(t_cur, name, submit=submit)
+        except Exception:
+            time.sleep(0.2)
     for last in (False, True):
         try:
             r = read(a.get("from") if isinstance(a.get("from"), int) else None)
-            # A page that is just arriving gets a little time.
-            for _ in range(4):
+            # A page that is just arriving gets quick 200ms checks instead of 800ms blind sleeps.
+            for _ in range(8):
                 if "(still loading" not in r["text"] and r["text"].count("\n") > 3:
                     break
-                time.sleep(0.8)
+                time.sleep(0.2)
                 r = read()
+            if name == "page_open" and isinstance(r.get("text"), str):
+                for line in r["text"].splitlines()[:4]:
+                    if line.startswith("Address: "):
+                        r["final_url"] = line[9:].strip()
+                        break
+            r["timing_ms"] = round((time.time() - t0) * 1000)
             return r
         except (OSError, ValueError, KeyError, TypeError) as e:
             forget()
@@ -359,4 +495,4 @@ def do(a):
         except PageError as e:
             if last or "context" not in str(e).lower():
                 raise
-            time.sleep(1)
+            time.sleep(0.35)

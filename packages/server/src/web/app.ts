@@ -28,6 +28,8 @@ import { McpHub } from "./mcp-hub.js";
 import { PcHub } from "./pc.js";
 import { EDITABLE_KEYS, type McpServerConfig, type SettingsStore } from "./settings.js";
 import { TaskRunner, taskIdOf, taskKey } from "./tasks.js";
+import { LatencyProfiler } from "./profiler.js";
+import { HotPathEngine, type HotPathSkill, type SkillRisk, type SkillStatus } from "./hot-path.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -83,6 +85,8 @@ export function createWebApp(deps: WebDeps) {
   const secure = env.INSTINCT_INSECURE_COOKIE !== "1";
   const auth = new WebAuth(state, { ...(env.INSTINCT_SETUP_CODE ? { setupCode: env.INSTINCT_SETUP_CODE.trim() } : {}), open: env.INSTINCT_NO_LOGIN === "1", secureCookie: secure });
   const budget = new Budget(state, () => settings.get().dailyBudgetUsd, () => deps.config.owner.timezone);
+  const profiler = new LatencyProfiler(state);
+  const hotPath = new HotPathEngine(state, profiler, fetch, settings.overlay(env));
   type Held = { key?: string; reason: string; at?: number };
   const idle = (key: string): void => {
     if (takeover?.key !== key) desktop?.lease.release(key);
@@ -174,7 +178,7 @@ export function createWebApp(deps: WebDeps) {
       } catch {
         return undefined;
       }
-      return (system, input, signal) => askModel(budget.wrap(deps.streamFn), model, deps.apiKeyFor(model.provider), system, input, signal);
+      return (system, input, signal) => askModel(profiler.wrapStreamFn(budget.wrap(deps.streamFn)), model, deps.apiKeyFor(model.provider), system, input, signal);
     },
     means: (key) => {
       const open = openPlaces(key);
@@ -519,7 +523,8 @@ export function createWebApp(deps: WebDeps) {
       switch (route) {
         case "GET state":
           return json(res, 200, await snapshot());
-        case "POST chat":
+        case "POST chat": {
+          const ackT0 = performance.now();
           if (parts[1] === "reset") chat.reset();
           else if (parts[1] === "stop") chat.stop();
           else if (parts[1] === "chatgpt") {
@@ -534,11 +539,76 @@ export function createWebApp(deps: WebDeps) {
             chat.answer(str(body.text));
             await answerWait(waits.devices()[0]!, str(body.text), ip);
           } else {
+            const orderText = str(body.text);
+            if (!chat.busy) {
+              const hp = await hotPath.tryExecute(orderText, str(body.businessId) || "default");
+              if (hp.matched && hp.reply) {
+                chat.add("owner", orderText);
+                chat.add("agent", hp.reply);
+                profiler.record({ stage: "ack", ms: performance.now() - ackT0, label: "chat:hot-path", ok: true });
+                return json(res, 200, { ok: true, hotPath: true, skillId: hp.skillId, ms: hp.totalMs });
+              }
+            }
             // The model may otherwise answer from an earlier refusal without trying again.
             const held = takeover || phoneHeld || pc.held;
-            chat.send(str(body.text) + (held ? "\n\n[Dashboard: this message puts the phone, browser and computer at your disposal again. If the order needs one, use its tool now; do not ask the owner to let go of it.]" : ""), str(body.text));
+            chat.send(orderText + (held ? "\n\n[Dashboard: this message puts the phone, browser and computer at your disposal again. If the order needs one, use its tool now; do not ask the owner to let go of it.]" : ""), orderText);
           }
+          profiler.record({ stage: "ack", ms: performance.now() - ackT0, label: "chat", ok: true });
           return json(res, 200, { ok: true });
+        }
+        case "GET profiler":
+          return json(res, 200, profiler.summary());
+        case "POST profiler":
+          if (parts[1] === "reset") {
+            profiler.reset();
+            return json(res, 200, { ok: true });
+          }
+          return json(res, 404, { error: "not found" });
+        case "GET hot-path":
+          return json(res, 200, { skills: hotPath.list() });
+        case "POST hot-path": {
+          if (parts[2] === "delete") {
+            const removed = hotPath.remove(parts[1] ?? "", str(body.businessId) || undefined);
+            return json(res, removed ? 200 : 404, { ok: removed });
+          }
+          const id = str(body.id);
+          const title = str(body.title);
+          const matchPattern = str(body.matchPattern);
+          const skillUrl = str(body.url);
+          const businessId = str(body.businessId) || "default";
+          const status = (str(body.status) || "draft") as SkillStatus;
+          const risk = (str(body.risk) || "low") as SkillRisk;
+          if (!id || !title || !matchPattern || !skillUrl) {
+            return json(res, 400, { error: "id, title, matchPattern, and url are required" });
+          }
+          if (!["draft", "candidate", "verified", "active"].includes(status)) {
+            return json(res, 400, { error: "invalid status" });
+          }
+          if (!["low", "medium", "high"].includes(risk)) {
+            return json(res, 400, { error: "invalid risk" });
+          }
+          try {
+            new RegExp(matchPattern, "i");
+            const u = new URL(skillUrl);
+            if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("bad_proto");
+          } catch {
+            return json(res, 400, { error: "invalid matchPattern or url" });
+          }
+          const skill: HotPathSkill = {
+            id,
+            businessId,
+            title,
+            matchPattern,
+            status,
+            risk,
+            kind: "http_get",
+            url: skillUrl,
+            ...(str(body.authHeaderEnv) ? { authHeaderEnv: str(body.authHeaderEnv) } : {}),
+            ...(typeof body.timeoutMs === "number" && body.timeoutMs > 0 ? { timeoutMs: Math.min(15000, Math.round(body.timeoutMs)) } : {}),
+          };
+          hotPath.register(skill);
+          return json(res, 200, { ok: true, skill });
+        }
         case "GET tasks": {
           const t = tasks.get(parts[1] ?? "");
           if (!t) return json(res, 404, { error: "not found" });
@@ -889,7 +959,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, hotPath, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });
@@ -917,6 +987,7 @@ export function createWebApp(deps: WebDeps) {
       void mcp.startAll();
     },
     async close(): Promise<void> {
+      profiler.flush();
       tasks.stop();
       hub.stop();
       pc.close();
