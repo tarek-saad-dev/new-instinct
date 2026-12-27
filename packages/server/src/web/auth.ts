@@ -21,7 +21,7 @@ export class WebAuth {
   private readonly cookie: string;
   constructor(
     private readonly state: StateDir,
-    private readonly opts: { setupCode?: string; secureCookie: boolean; now?: () => number },
+    private readonly opts: { setupCode?: string; open?: boolean; secureCookie: boolean; now?: () => number },
   ) {
     this.cookie = opts.secureCookie ? "__Host-instinct" : "instinct";
   }
@@ -88,7 +88,9 @@ export class WebAuth {
     }
     return undefined;
   }
+  /** `open` is the owner's choice of a site with no sign-in: whoever has the address is in. */
   authenticated(req: http.IncomingMessage): boolean {
+    if (this.opts.open) return true;
     const token = this.token(req);
     return Boolean(token && this.sessions()[sha(token)]);
   }

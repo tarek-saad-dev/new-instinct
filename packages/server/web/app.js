@@ -51,6 +51,7 @@ function rich(text) {
   return out;
 }
 
+let noLogin = false;
 function gate(setup) {
   const err = h("p", { class: "err", role: "alert", id: "err" });
   const code = h("input", { id: "code", dir: "ltr", autocomplete: "off", required: true, "aria-describedby": "err" });
@@ -609,7 +610,7 @@ async function settingsView(root) {
     h("div", { class: "panel" }, h("label", { class: "app", style: "border:0;margin:0;padding:0" }, h("input", { type: "checkbox", id: "auto", checked: s.autoApprove, onchange: act((e) => api("settings", { autoApprove: e.target.checked }), "اتحفظ") }), h("strong", {}, "موافقة تلقائية على كل حاجة")), h("p", { class: "hint" }, "الوكيل بينفذ أوامرك على طول من غير ما يسألك، وده يشمل الإرسال والنشر. شيل العلامة لو عايز يسألك الأول.")),
     key("k2", "COMPOSIO_API_KEY", "مفتاح Composio (لـGmail والكالندر)", "الوكيل بيعيد التشغيل بعد الحفظ. بعدها قوله في الشات: اربط Gmail."),
     h("form", { class: "panel", onsubmit: act(async (e) => { e.preventDefault(); await api("memory", { text: mem.value }); }, "اتحفظ") }, h("label", { for: "s4", style: "margin-top:0" }, "الميموري"), mem, h("p", { class: "hint" }, "ده اللي الوكيل فاكره عنك. عدّل أو امسح أي سطر."), h("button", { class: "main" }, "احفظ")),
-    h("button", { class: "bad", onclick: async () => { await api("logout", {}); location.reload(); } }, "تسجيل خروج")));
+    !noLogin && h("button", { class: "bad", onclick: async () => { await api("logout", {}); location.reload(); } }, "تسجيل خروج")));
 }
 
 async function refresh() {
@@ -627,6 +628,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && S)
 async function start() {
   const me = await fetch("/api/me").then((r) => r.json());
   document.title = me.name;
+  noLogin = me.open === true;
   if (!me.signedIn) return gate(me.setup);
   frame();
   refresh();

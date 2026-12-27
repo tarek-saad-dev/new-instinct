@@ -18,6 +18,7 @@ services:
       HOME: /home/instinct
       INSTINCT_WEB: "1"
       INSTINCT_COMPUTER: none
+      INSTINCT_NO_LOGIN: "1" # the owner's choice: the site opens with no password. "0" brings the sign-in back
       INSTINCT_AUTO_APPROVE: "1" # the owner's choice; the switch in the settings overrides it
       INSTINCT_DATA_DIR: /data
       INSTINCT_SKILLS_DIR: /app/skills

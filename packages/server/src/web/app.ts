@@ -81,7 +81,7 @@ export type WebApp = ReturnType<typeof createWebApp>;
 export function createWebApp(deps: WebDeps) {
   const { env, state, settings, approvals, desktop, phone, log } = deps;
   const secure = env.INSTINCT_INSECURE_COOKIE !== "1";
-  const auth = new WebAuth(state, { ...(env.INSTINCT_SETUP_CODE ? { setupCode: env.INSTINCT_SETUP_CODE.trim() } : {}), secureCookie: secure });
+  const auth = new WebAuth(state, { ...(env.INSTINCT_SETUP_CODE ? { setupCode: env.INSTINCT_SETUP_CODE.trim() } : {}), open: env.INSTINCT_NO_LOGIN === "1", secureCookie: secure });
   const budget = new Budget(state, () => settings.get().dailyBudgetUsd, () => deps.config.owner.timezone);
   type Held = { key?: string; reason: string; at?: number };
   const idle = (key: string): void => {
@@ -478,7 +478,7 @@ export function createWebApp(deps: WebDeps) {
     if (!p.startsWith("/api/")) return false;
     const ip = String(req.headers["x-real-ip"] ?? req.socket.remoteAddress ?? "?");
     const signedIn = auth.authenticated(req);
-    if (method === "GET" && p === "/api/me") return json(res, 200, { setup: !auth.configured(), signedIn, name: deps.config.agent.name });
+    if (method === "GET" && p === "/api/me") return json(res, 200, { setup: !auth.configured(), signedIn, open: env.INSTINCT_NO_LOGIN === "1", name: deps.config.agent.name });
 
     let body: Record<string, any> = {};
     if (method !== "GET") {
