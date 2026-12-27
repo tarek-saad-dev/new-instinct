@@ -19,20 +19,22 @@ export class ChatGpt {
   async ask(message: string, image?: string, signal?: AbortSignal): Promise<string> {
     if (image !== undefined && (!IMAGE.test(image) || image.length > MAX_IMAGE_BYTES * 1.4)) throw new Error("the image must be PNG, JPEG, WebP or GIF, up to 12 MB");
     const limit = AbortSignal.timeout(150_000);
+    // "address#name" asks for one of the providers behind a shared address.
+    const [address, provider] = this.url.split("#") as [string, string?];
     let res: Response;
     try {
-      res = await this.fetchImpl(this.url, {
+      res = await this.fetchImpl(address, {
         method: "POST",
         headers: { "content-type": "application/json", ...(this.key ? { authorization: `Bearer ${this.key}` } : {}) },
-        body: JSON.stringify({ ...(message ? { message } : {}), ...(image ? { imageBase64: image } : {}), timeoutMs: 100_000 }),
+        body: JSON.stringify({ ...(provider ? { provider } : {}), ...(message ? { message } : {}), ...(image ? { imageBase64: image } : {}), timeoutMs: 100_000 }),
         signal: signal ? AbortSignal.any([signal, limit]) : limit,
       });
     } catch (err) {
       if (signal?.aborted) throw err;
-      throw new Error(limit.aborted ? "ChatGPT did not answer in time" : "the ChatGPT service is not reachable");
+      throw new Error(limit.aborted ? "the model did not answer in time" : "the model's service is not reachable");
     }
     const data = (await res.json().catch(() => undefined)) as { ok?: boolean; reply?: unknown; error?: unknown } | undefined;
-    if (data?.ok !== true || typeof data.reply !== "string" || !data.reply.trim()) throw new Error(`ChatGPT did not answer: ${String(data?.error ?? (data as { warning?: unknown } | undefined)?.warning ?? `status ${res.status}`).slice(0, 200)}`);
+    if (data?.ok !== true || typeof data.reply !== "string" || !data.reply.trim()) throw new Error(`the model did not answer: ${String(data?.error ?? (data as { warning?: unknown } | undefined)?.warning ?? `status ${res.status}`).slice(0, 200)}`);
     return data.reply.trim().slice(0, 60_000);
   }
 
