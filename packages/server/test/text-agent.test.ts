@@ -14,6 +14,8 @@ describe("text models as agents", () => {
     expect(readStep('Sure {not json} {"say":"خلصت"} bye')).toEqual({ say: "خلصت" });
     expect(readStep('{"answer":1} {"tool":"web_search"}')).toEqual({ tool: "web_search", args: {} });
     expect(readStep("تمام، هعمل كده")).toBeUndefined();
+    // As z.ai shows it: the link swallowed the quote.
+    expect(readStep('{"tool": "browser_open", "args": {"url": "https://example.com&quot;}}')).toEqual({ tool: "browser_open", args: { url: "https://example.com" } });
   });
 
   it("writes the step with tools, the newest picture, and no way for a page to pose as the owner", () => {

@@ -184,6 +184,7 @@ function ownModels(p, draw) {
   const see = h("input", { type: "checkbox", id: "mv" });
   const v = (id) => document.getElementById(id).value;
   return h("details", { class: "panel", open: true }, h("summary", {}, p.name), h("p", { class: "hint" }, "القايمة دي بتتحدث لوحدها من خدمة ai-providers. أي موديل تضيفه هناك بيظهر هنا خلال دقيقة."), list,
+    h("details", { style: "margin-top:12px" }, h("summary", {}, "مفتاح خدمة ai-providers"), h("form", { class: "row", style: "flex-wrap:nowrap;margin-top:8px", onsubmit: act(async (e) => { e.preventDefault(); const f = document.getElementById("hubkey"); if (!f.value.trim()) return; await api("settings", { AI_PROVIDERS_KEY: f.value }); f.value = ""; }, "المفتاح اتحفظ") }, h("input", { id: "hubkey", type: "password", dir: "ltr", autocomplete: "off", "aria-label": "مفتاح ai-providers", placeholder: "لو الخدمة بقت بمفتاح" }), h("button", {}, "احفظ"))),
     h("details", { style: "margin-top:12px" }, h("summary", {}, "ضيف موديل"), h("form", { onsubmit: act(async (e) => {
       e.preventDefault();
       await api("models/custom", { name: v("mn"), kind: kind.value, url: v("mu"), modelId: v("mm"), key: v("mkey"), in: v("mi"), out: v("mo"), vision: see.checked });

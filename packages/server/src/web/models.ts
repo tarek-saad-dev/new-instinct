@@ -6,7 +6,7 @@ import { resolveModel } from "@open-instinct/core";
 import { Type } from "typebox";
 import { ChatGpt, DEFAULT_URL } from "./chatgpt.js";
 import { HUB_PREFIX, hubBase, hubTitle, type HubModel } from "./provider-hub.js";
-import { TEXT_API, readStep, renderStep } from "./text-agent.js";
+import { TEXT_API, withTextModels } from "./text-agent.js";
 
 /** Providers offered, the variable their key is saved under, and where the owner gets one. */
 export const PROVIDERS = [
@@ -72,7 +72,9 @@ export function resolveAnyModel(spec: string, custom: readonly CustomModel[], en
     if (!base) throw new Error("the provider service is not set");
     const name = spec.slice(HUB_PREFIX.length);
     // One that left the list still resolves: its calls say what is wrong, and a restart does not fail over it.
-    return made({ name: hubTitle(name), modelId: name, url: `${base}/chat#${name}`, provider: "ai", kind: "text", in: 0, out: 0, vision: name === "auto" || hub.find((m) => m.name === name)?.vision === true });
+    const known = hub.find((m) => m.name === name);
+    // One that takes tools itself is called the way every OpenAI-compatible API is.
+    return made({ name: known?.title ?? hubTitle(name), modelId: name, url: known?.tools ? base : `${base}/chat#${name}`, provider: "ai", kind: known?.tools ? "openai" : "text", in: 0, out: 0, vision: name === "auto" || known?.vision === true });
   }
   const own = custom.find((c) => specOf(c) === spec);
   if (own) return made({ ...own, provider: customProvider(own.id) });
@@ -80,7 +82,10 @@ export function resolveAnyModel(spec: string, custom: readonly CustomModel[], en
   return resolveModel(spec, env);
 }
 /** The key of a model the owner added; "none" for one without, since the libraries insist on a value. */
-export function customKey(provider: string, custom: readonly CustomModel[]): string | undefined {
+export const HUB_KEY = "AI_PROVIDERS_KEY";
+export function customKey(provider: string, custom: readonly CustomModel[], env: NodeJS.ProcessEnv = {}): string | undefined {
+  // The owner's provider service: one key for everything behind it, once it asks for one.
+  if (provider === "ai" || provider === "chatgpt") return env[HUB_KEY]?.trim() || "none";
   const own = custom.find((c) => customProvider(c.id) === provider);
   return own ? own.key || (own.kind === "openai" ? "none" : undefined) : undefined;
 }
@@ -126,13 +131,15 @@ export async function tryModel(streamFn: StreamFn, model: Model<any>, apiKey: st
     if (model.api === TEXT_API) {
       // As long as a real step, and it must come back as one: a service that chats well may still not be able to act.
       const filler = Array.from({ length: 330 }, (_, i) => `- Rule ${i}: note ${i * 7} is kept for later reading, it changes nothing in this step at all.`).join("\n");
-      const { text } = renderStep([
+      const messages = [
         { role: "system", content: filler, toolsAdded: [{ name: "browser_open", description: "Open an address in the browser.", parameters: Type.Object({ url: Type.String() }) }], timestamp: 1 },
         { role: "user", content: "Open example.com", timestamp: 1 },
-      ] as never);
-      const reply = await new ChatGpt(model.baseUrl, fetch, apiKey).ask(text, undefined, signal);
-      const step = readStep(reply);
-      return step && "tool" in step && step.tool === "browser_open" ? undefined : `cannot_act: ${hide(reply)}`;
+      ];
+      // The same road as real work, with its second chances.
+      const act = withTextModels(streamFn, fetch, [3000]);
+      const m = await (await act(model, { messages } as never, { ...(apiKey ? { apiKey } : {}), signal } as never)).result();
+      if (m.stopReason === "error" || m.stopReason === "aborted") return hide(m.errorMessage || "no answer");
+      return m.content.some((c) => c.type === "toolCall" && c.name === "browser_open") ? undefined : `cannot_act: ${hide(m.content.map((c) => (c.type === "text" ? c.text : "")).join(" "))}`;
     }
     const timestamp = Date.now();
     const context = {
