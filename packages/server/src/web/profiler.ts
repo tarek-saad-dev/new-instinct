@@ -60,8 +60,26 @@ export interface StageSummary {
   p50TtftMs: number | null;
 }
 
+export interface StepTrace {
+  at: string;
+  model: string;
+  stage: ProfileStage;
+  toolCount: number;
+  scopedFromTools?: number;
+  payloadChars: number;
+  hasImage: boolean;
+  ttftMs?: number;
+  modelMs: number;
+  totalMs: number;
+  transportSuccess: boolean;
+  protocolSuccess: boolean;
+  taskSuccess?: boolean;
+  errorClassification?: string;
+}
+
 const FILE = "profiler.json";
 const MAX_EVENTS = 500;
+const MAX_TRACES = 100;
 
 function percentile(sorted: number[], p: number): number | null {
   if (!sorted.length) return null;
@@ -71,6 +89,7 @@ function percentile(sorted: number[], p: number): number | null {
 
 export class LatencyProfiler {
   private events: ProfileEvent[];
+  private traces: StepTrace[] = [];
   private dirty = 0;
 
   constructor(private readonly state?: StateDir) {
@@ -127,21 +146,44 @@ export class LatencyProfiler {
     }
   }
 
-  /** Wraps a Pi StreamFn to automatically profile LLM TTFT and total turn latency. */
+  recordStepTrace(trace: StepTrace): StepTrace {
+    this.traces.push(trace);
+    if (this.traces.length > MAX_TRACES) {
+      this.traces = this.traces.slice(-MAX_TRACES);
+    }
+    return trace;
+  }
+
+  /** Wraps a Pi StreamFn to automatically profile LLM TTFT, total turn latency, and full Step Trace. */
   wrapStreamFn(inner: StreamFn): StreamFn {
     return (async (model, context, options) => {
       const t0 = performance.now();
-      const hasImage = Array.isArray(context?.messages)
-        ? context.messages.some(
-            (m: any) => Array.isArray(m?.content) && m.content.some((c: any) => c?.type === "image"),
-          )
-        : false;
+      const msgs = Array.isArray(context?.messages) ? (context.messages as any[]) : [];
+      const hasImage = msgs.some(
+        (m) => Array.isArray(m?.content) && m.content.some((c: any) => c?.type === "image"),
+      );
+      let toolCount = 0;
+      let payloadChars = 0;
+      for (const m of msgs) {
+        if (m?.role === "system" && Array.isArray(m.toolsAdded)) {
+          toolCount += m.toolsAdded.length;
+        }
+        if (typeof m?.content === "string") payloadChars += m.content.length;
+        else if (Array.isArray(m?.content)) {
+          for (const c of m.content) {
+            if (c?.type === "text" && typeof c.text === "string") payloadChars += c.text.length;
+          }
+        }
+      }
+      const scopeInfo = (context as any)?.__toolScope as { originalCount?: number } | undefined;
       const isDeep = /plan|deepseek|claude|qwen|pro/i.test(String(model?.id ?? ""));
       const stage: ProfileStage = hasImage ? "visionModel" : isDeep ? "deepModel" : "fastModel";
+      const modelLabel = `${model?.provider ?? "unknown"}/${model?.id ?? "unknown"}`;
 
       const stream = await inner(model, context, options);
       let ttftMs: number | undefined;
       let recordedEvent: ProfileEvent | undefined;
+      let recordedTrace: StepTrace | undefined;
 
       // Capture TTFT non-intrusively when the consumer iterates stream chunks.
       const origIter = (stream as any)?.[Symbol.asyncIterator];
@@ -155,8 +197,12 @@ export class LatencyProfiler {
                 const evType = String((step.value as any)?.type ?? "");
                 if (evType === "text_delta" || evType === "toolcall_delta" || evType === "thinking_delta" || evType === "done") {
                   ttftMs = performance.now() - t0;
+                  const roundedTtft = Math.max(0, Math.round(ttftMs));
                   if (recordedEvent && recordedEvent.ttftMs === undefined) {
-                    recordedEvent.ttftMs = Math.max(0, Math.round(ttftMs));
+                    recordedEvent.ttftMs = roundedTtft;
+                  }
+                  if (recordedTrace && recordedTrace.ttftMs === undefined) {
+                    recordedTrace.ttftMs = roundedTtft;
                   }
                 }
               }
@@ -173,23 +219,57 @@ export class LatencyProfiler {
 
       void stream.result().then(
         (msg) => {
+          const totalMs = Math.round(performance.now() - t0);
+          const ok = msg.stopReason !== "error" && msg.stopReason !== "aborted";
           recordedEvent = this.record({
             stage,
-            ms: performance.now() - t0,
+            ms: totalMs,
             ...(ttftMs !== undefined ? { ttftMs } : {}),
-            label: `${model?.provider ?? "unknown"}/${model?.id ?? "unknown"}`,
-            ok: msg.stopReason !== "error" && msg.stopReason !== "aborted",
-            meta: { hasImage, stopReason: String(msg.stopReason ?? "stop") },
+            label: modelLabel,
+            ok,
+            meta: { hasImage, toolCount, payloadChars, stopReason: String(msg.stopReason ?? "stop") },
+          });
+          recordedTrace = this.recordStepTrace({
+            at: recordedEvent.at,
+            model: modelLabel,
+            stage,
+            toolCount,
+            ...(scopeInfo?.originalCount ? { scopedFromTools: scopeInfo.originalCount } : {}),
+            payloadChars,
+            hasImage,
+            ...(ttftMs !== undefined ? { ttftMs: Math.round(ttftMs) } : {}),
+            modelMs: totalMs,
+            totalMs,
+            transportSuccess: ok,
+            protocolSuccess: ok,
+            ...(!ok && (msg as any).errorMessage ? { errorClassification: String((msg as any).errorMessage).slice(0, 120) } : {}),
           });
         },
-        () => {
+        (err: unknown) => {
+          const totalMs = Math.round(performance.now() - t0);
+          const errMsg = err instanceof Error ? err.message : "stream_error";
           recordedEvent = this.record({
             stage,
-            ms: performance.now() - t0,
+            ms: totalMs,
             ...(ttftMs !== undefined ? { ttftMs } : {}),
-            label: `${model?.provider ?? "unknown"}/${model?.id ?? "unknown"}`,
+            label: modelLabel,
             ok: false,
-            meta: { hasImage },
+            meta: { hasImage, toolCount, payloadChars },
+          });
+          recordedTrace = this.recordStepTrace({
+            at: recordedEvent.at,
+            model: modelLabel,
+            stage,
+            toolCount,
+            ...(scopeInfo?.originalCount ? { scopedFromTools: scopeInfo.originalCount } : {}),
+            payloadChars,
+            hasImage,
+            ...(ttftMs !== undefined ? { ttftMs: Math.round(ttftMs) } : {}),
+            modelMs: totalMs,
+            totalMs,
+            transportSuccess: false,
+            protocolSuccess: false,
+            errorClassification: errMsg.slice(0, 120),
           });
         },
       );
@@ -205,6 +285,7 @@ export class LatencyProfiler {
 
   reset(): void {
     this.events = [];
+    this.traces = [];
     this.dirty = 0;
     this.flush();
   }
@@ -214,6 +295,7 @@ export class LatencyProfiler {
     budgets: Record<ProfileStage, number>;
     stages: Partial<Record<ProfileStage, StageSummary>>;
     recent: ProfileEvent[];
+    traces: StepTrace[];
   } {
     const grouped = new Map<ProfileStage, ProfileEvent[]>();
     for (const e of this.events) {
@@ -253,6 +335,7 @@ export class LatencyProfiler {
       budgets: LATENCY_BUDGET_MS,
       stages,
       recent: this.events.slice(-25),
+      traces: this.traces.slice(-50),
     };
   }
 }

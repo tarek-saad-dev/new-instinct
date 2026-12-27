@@ -4,6 +4,7 @@ A screenshot is useless to a model that cannot see, and guessing pixels is the u
 can. This talks to the browser's own debugging port, which listens on this container's loopback only.
 """
 import base64, http.client, json, os, socket, struct, time
+from urllib.parse import quote, urlparse
 
 PORT = int(os.environ.get("BROWSER_DEBUG_PORT", "9222"))
 CAP = 7000
@@ -366,13 +367,96 @@ def wait_settled(t, action_name, submit=False):
         time.sleep(0.25)
 
 
+def new_target(url):
+    """Open a new browser tab directly via Chrome DevTools HTTP API (zero X11 typing)."""
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+    try:
+        encoded = quote(url, safe="")
+        c.request("PUT", f"/json/new?{encoded}")
+        resp = c.getresponse()
+        raw = resp.read()
+        if resp.status == 405:
+            c.close()
+            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+            c.request("GET", f"/json/new?{encoded}")
+            raw = c.getresponse().read()
+        return json.loads(raw)
+    finally:
+        c.close()
+
+
+def open_url(url, new_tab=False):
+    """Navigate natively via CDP (Page.navigate / /json/new) — zero dropped URL characters, zero blind 3.5s sleep."""
+    global tab, refs
+    if not isinstance(url, str) or not url.strip():
+        raise PageError("url is required")
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise PageError("only valid http and https addresses can be opened")
+    clean_url = url.strip()
+
+    if new_tab:
+        target = new_target(clean_url)
+        if not target.get("webSocketDebuggerUrl"):
+            raise PageError("could not open a new browser tab")
+        if tab:
+            tab.close()
+        tab, refs = Tab(target), []
+        tab.call("Page.bringToFront")
+        t = tab
+    else:
+        try:
+            t = current()
+        except PageError:
+            target = new_target(clean_url)
+            if not target.get("webSocketDebuggerUrl"):
+                raise PageError("no browser tab available")
+            tab, refs = Tab(target), []
+            tab.call("Page.bringToFront")
+            t = tab
+        else:
+            t.call("Page.bringToFront")
+            nav = t.call("Page.navigate", {"url": clean_url}, 15)
+            if isinstance(nav, dict) and nav.get("errorText"):
+                raise PageError(f"could not open address ({nav['errorText']})")
+            refs = []
+
+    # Event-driven readiness wait: exit as soon as document is interactive/complete with body text (max ~5s)
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        try:
+            probe = t.call(
+                "Runtime.evaluate",
+                {
+                    "expression": "JSON.stringify({state: document.readyState, href: location.href, len: (document.body?.innerText || '').trim().length})",
+                    "returnByValue": True,
+                },
+                2.5,
+            )
+            if probe is None:
+                return  # dialog opened
+            val = json.loads(probe.get("result", {}).get("value") or "{}")
+            href = str(val.get("href") or "")
+            ready = val.get("state") in ("interactive", "complete")
+            has_body = int(val.get("len") or 0) > 20
+            if href and href != "about:blank" and ready and (has_body or val.get("state") == "complete"):
+                break
+        except Exception:
+            pass
+        time.sleep(0.12)
+
+    wait_settled(t, "page_open", submit=True)
+
+
 def do(a):
     """One action by name; a lost connection is opened again once for a reading, never for a click."""
     t0 = time.time()
     name = a.get("action")
     submit = a.get("submit") is True
     try:
-        if name == "page_click":
+        if name == "page_open":
+            open_url(a.get("url"), a.get("new_tab") is True)
+        elif name == "page_click":
             click(a.get("ref"), a.get("double") is True)
         elif name == "page_fill":
             fill(a.get("ref"), a.get("text"), submit)
@@ -381,7 +465,7 @@ def do(a):
     except (OSError, ValueError) as e:
         forget()
         raise PageError(f"the browser did not answer ({type(e).__name__}); look at the page before repeating anything")
-    if name != "page_read":
+    if name not in ("page_read", "page_open"):
         try:
             t_cur = current()
             if not t_cur.dialog:
@@ -397,6 +481,11 @@ def do(a):
                     break
                 time.sleep(0.2)
                 r = read()
+            if name == "page_open" and isinstance(r.get("text"), str):
+                for line in r["text"].splitlines()[:4]:
+                    if line.startswith("Address: "):
+                        r["final_url"] = line[9:].strip()
+                        break
             r["timing_ms"] = round((time.time() - t0) * 1000)
             return r
         except (OSError, ValueError, KeyError, TypeError) as e:

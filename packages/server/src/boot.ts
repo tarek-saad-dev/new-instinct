@@ -53,6 +53,7 @@ const SKILLS_REFRESH_MS = 30_000;
 import { ChannelRouter, whatsappEnabled } from "./whatsapp.js";
 import { customKey, resolveAnyModel } from "./web/models.js";
 import { withTextModels } from "./web/text-agent.js";
+import { withToolScoping } from "./web/tool-scoping.js";
 import { createWebApp, ownerPolicyForWeb, webGuidance, type WebApp } from "./web/app.js";
 import { pcGuidance } from "./web/pc.js";
 import { SettingsStore } from "./web/settings.js";
@@ -483,7 +484,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     a2aStore,
     ...(a2a ? { loadA2ATask: (taskId: string) => a2a.getTask(taskId) } : {}),
     skillsPrompt,
-    streamFn: web ? web.profiler.wrapStreamFn(web.budget.wrap(callModel)) : opts.streamFn ?? (streamSimple as StreamFn),
+    streamFn: web ? withToolScoping(web.profiler.wrapStreamFn(web.budget.wrap(callModel))) : opts.streamFn ?? (streamSimple as StreamFn),
     ...(web ? { onOwnerMessage: web.onOwnerMessage, onChatReply: web.onChatReply, waitForOwner: web.waitForOwner, modelFor: web.modelFor, autoApprove: web.autoApprove, refuseTool: web.refuseTool, afterTool: (...a: Parameters<typeof web.brain.after>) => web!.brain.after(...a) } : {}),
     getApiKey: keyFor,
     // Core cannot import the network package; the server bridges OIP and the network guidance.

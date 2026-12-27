@@ -113,5 +113,9 @@ describe("LatencyProfiler (Phase 1 Timing Profiler & Latency Budget)", () => {
     expect(summary.stages.fastModel?.p50TtftMs).not.toBeNull();
     expect(summary.stages.visionModel?.okCount).toBe(1);
     expect(summary.stages.deepModel?.okCount).toBe(1);
+    expect(summary.traces.length).toBe(3);
+    expect(summary.traces[0]?.transportSuccess).toBe(true);
+    expect(summary.traces[0]?.protocolSuccess).toBe(true);
+    expect(summary.traces[0]?.ttftMs).toBeTypeOf("number");
   });
 });
