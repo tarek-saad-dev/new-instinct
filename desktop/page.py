@@ -327,30 +327,77 @@ def forget():
     tab, refs = None, []
 
 
+WAIT_SETTLE = r"""(() => new Promise((resolve) => {
+  const quietMs = 110;
+  const maxMs = 850;
+  let timer = null;
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    try { obs.disconnect(); } catch {}
+    clearTimeout(timer);
+    clearTimeout(hard);
+    resolve(true);
+  };
+  const bump = () => {
+    clearTimeout(timer);
+    timer = setTimeout(finish, quietMs);
+  };
+  const obs = new MutationObserver(bump);
+  if (document.body) obs.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+  const hard = setTimeout(finish, maxMs);
+  bump();
+}))()"""
+
+
+def wait_settled(t, action_name, submit=False):
+    """Event-driven DOM settle wait replacing blind 900ms sleeps.
+    - Non-submit fill: 60ms micro-settle (saves ~840ms per field!)
+    - Click / submit / dialog: in-page MutationObserver settle (returns in ~120-200ms on local UI updates!)
+    """
+    if action_name == "page_fill" and not submit:
+        time.sleep(0.06)
+        return
+    try:
+        t.call("Runtime.evaluate", {"expression": WAIT_SETTLE, "awaitPromise": True, "returnByValue": True}, 2.5)
+    except Exception:
+        # Navigation destroyed execution context mid-settle -> brief grace wait for new document
+        time.sleep(0.25)
+
+
 def do(a):
     """One action by name; a lost connection is opened again once for a reading, never for a click."""
+    t0 = time.time()
     name = a.get("action")
+    submit = a.get("submit") is True
     try:
         if name == "page_click":
             click(a.get("ref"), a.get("double") is True)
         elif name == "page_fill":
-            fill(a.get("ref"), a.get("text"), a.get("submit") is True)
+            fill(a.get("ref"), a.get("text"), submit)
         elif name == "page_dialog":
             dialog(a.get("accept"), a.get("text"))
     except (OSError, ValueError) as e:
         forget()
         raise PageError(f"the browser did not answer ({type(e).__name__}); look at the page before repeating anything")
     if name != "page_read":
-        time.sleep(0.9)
+        try:
+            t_cur = current()
+            if not t_cur.dialog:
+                wait_settled(t_cur, name, submit=submit)
+        except Exception:
+            time.sleep(0.2)
     for last in (False, True):
         try:
             r = read(a.get("from") if isinstance(a.get("from"), int) else None)
-            # A page that is just arriving gets a little time.
-            for _ in range(4):
+            # A page that is just arriving gets quick 200ms checks instead of 800ms blind sleeps.
+            for _ in range(8):
                 if "(still loading" not in r["text"] and r["text"].count("\n") > 3:
                     break
-                time.sleep(0.8)
+                time.sleep(0.2)
                 r = read()
+            r["timing_ms"] = round((time.time() - t0) * 1000)
             return r
         except (OSError, ValueError, KeyError, TypeError) as e:
             forget()
@@ -359,4 +406,4 @@ def do(a):
         except PageError as e:
             if last or "context" not in str(e).lower():
                 raise
-            time.sleep(1)
+            time.sleep(0.35)

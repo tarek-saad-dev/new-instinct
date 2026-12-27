@@ -177,9 +177,11 @@ def act(a):
             for k in reversed(m.split("+")):
                 xdo("keyup", k)
     if a.get("no_screenshot"):
+        if a.get("_batch_intermediate") and name not in ("screenshot", "wait", "cursor_position", "zoom"):
+            time.sleep(0.12)
         return {"ok": True}
     if name not in ("screenshot", "wait"):
-        time.sleep(0.9 if name in ("left_click", "double_click", "key", "type") else 0.4)
+        time.sleep(0.55 if name in ("left_click", "double_click") else 0.35 if name in ("key", "type") else 0.25)
     return {"ok": True, **screenshot()}
 
 
@@ -300,14 +302,31 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"error": "invalid JSON", "is_error": True}, 400)
         path = urlparse(self.path).path
         if path == "/action":
-            return self.reply(guarded(body))
+            t0 = time.monotonic()
+            r = guarded(body)
+            if isinstance(r, dict) and "timing_ms" not in r:
+                r["timing_ms"] = round((time.monotonic() - t0) * 1000)
+            return self.reply(r)
         if path == "/batch":
+            t0 = time.monotonic()
+            actions = (body.get("actions") or [])[:50]
+            last_idx = len(actions) - 1
             results, failed = [], False
-            for a in (body.get("actions") or [])[:50]:
+            for idx, a in enumerate(actions):
                 if failed:
                     results.append({"error": "not executed: an earlier action failed", "is_error": True})
                     continue
-                r = guarded(a)
+                step = a
+                if (
+                    idx < last_idx
+                    and isinstance(a, dict)
+                    and a.get("action") not in ("screenshot", "zoom")
+                    and not str(a.get("action") or "").startswith("page_")
+                    and "no_screenshot" not in a
+                ):
+                    # Skip expensive scrot + JPEG encoding on intermediate batch actions.
+                    step = {**a, "no_screenshot": True, "_batch_intermediate": True}
+                r = guarded(step)
                 failed = bool(r.get("is_error"))
                 results.append(r)
             # One picture at the end is enough; the ones in between only cost tokens.
@@ -315,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
                 if "image_b64" in r and not failed:
                     for k in ("image_b64", "format", "mime"):
                         r.pop(k, None)
-            return self.reply({"results": results})
+            return self.reply({"results": results, "timing_ms": round((time.monotonic() - t0) * 1000)})
         if path == "/takeover":
             with cond:
                 state.update(mode="human", reason=str(body.get("reason") or "")[:300], since=time.time(), result=None)
