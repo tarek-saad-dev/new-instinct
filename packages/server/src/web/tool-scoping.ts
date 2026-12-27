@@ -1,14 +1,14 @@
 /**
- * Dynamic Tool Scoping for Instinct.
+ * Dynamic Tool Scoping for Instinct (Phase 1.1 — Tight Task-Scoped Toolsets).
  *
- * Instead of sending all 35+ registered tools on every turn (bloating tokens,
- * triggering free-tier 413/429 limits, and confusing smaller fast models),
- * scopes `toolsAdded` strictly to a safe subset relevant to the active order
- * and conversation history — NEVER expanding beyond already-authorized tools.
+ * Scopes `toolsAdded` strictly to the minimal relevant subset (~4 tools for direct text,
+ * ~8-10 tools for browser tasks) so Turn-1 payloads stay well below Groq's 8,000 TPM
+ * ceiling and free-tier DOM tool caps — NEVER widening beyond already-authorized tools.
  */
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 
 export type ToolScopeDomain =
+  | "text_only"
   | "browser"
   | "files"
   | "schedule"
@@ -22,29 +22,29 @@ export type ToolScopeDomain =
 
 const CORE_ALWAYS = new Set([
   "ask_owner",
-  "task_create",
-  "task_list",
-  "request_takeover",
+  "task_finish",
 ]);
+
+const NO_BROWSER_RE = /\b(without browser|no browser|do not open browser)\b|بدون فتح المتصفح|بدون متصفح|من غير متصفح/i;
 
 const DOMAIN_PATTERNS: Array<{ domain: ToolScopeDomain; intentRe: RegExp; toolRe: RegExp }> = [
   {
     domain: "browser",
     intentRe:
-      /\b(browser|web|site|url|http|https|google|gemini|youtube|facebook|instagram|tiktok|chatgpt|login|click|open|page|screenshot|image|photo|search|download)\b|متصفح|موقع|رابط|افتح|جوجل|جيميناي|صورة|صور|يوتيوب|بحث|صفحة|انستجرام|فيسبوك|دخول/i,
-    toolRe: /^(browser_|computer|computer_batch|request_takeover|takeover_|send_file|ask_owner)/,
+      /\b(browser|web|site|url|http|https|google|gemini|youtube|facebook|instagram|tiktok|chatgpt|login|click|open|page|screenshot|image|photo|wikipedia|hacker news|download)\b|متصفح|موقع|رابط|افتح|جوجل|جيميناي|صورة|صور|يوتيوب|صفحة|انستجرام|فيسبوك|دخول/i,
+    toolRe: /^(browser_open|browser_read|browser_click|browser_fill|browser_dialog|browser_key|computer|request_takeover)$/,
   },
   {
     domain: "files",
     intentRe:
       /\b(file|folder|code|script|repo|git|bash|terminal|shell|workspace|csv|json|txt|pdf|build|test|edit|write|read)\b|ملف|كود|برمج|سكربت|مجلد|مشروع|شغل|تعديل/i,
-    toolRe: /^(read|write|edit|bash|find|grep|ls|computer_read_file|computer_write_file|send_file|load_skill)/,
+    toolRe: /^(read|write|edit|bash|find|grep|ls|send_file)$/,
   },
   {
     domain: "schedule",
     intentRe:
       /\b(schedule|remind|reminder|every|daily|weekly|cron|alarm|calendar|tomorrow|meeting)\b|ذكرني|تذكير|جدول|كل يوم|بكره|بكرة|موعد|تقويم/i,
-    toolRe: /^(schedule_|memory_)/,
+    toolRe: /^(schedule_)/,
   },
   {
     domain: "phone",
@@ -64,7 +64,7 @@ const DOMAIN_PATTERNS: Array<{ domain: ToolScopeDomain; intentRe: RegExp; toolRe
   {
     domain: "search",
     intentRe: /\b(search|find out|latest|news|price|weather|research)\b|ابحث|دور|أخبار|سعر|الطقس|بحث/i,
-    toolRe: /^(web_search|fetch_url|keenable_|browser_open|browser_read)/,
+    toolRe: /^(web_search|fetch_url|keenable_)/,
   },
   {
     domain: "memory",
@@ -104,7 +104,7 @@ export function selectScopedTools<T extends { name: string }>(
   tools: readonly T[],
   messages: readonly any[],
 ): { tools: T[]; decision: ToolScopeDecision } {
-  if (tools.length <= 10) {
+  if (tools.length <= 8) {
     return {
       tools: [...tools],
       decision: {
@@ -116,7 +116,6 @@ export function selectScopedTools<T extends { name: string }>(
     };
   }
 
-  // Gather recent owner text (last 3 user messages) + all tools already used in history
   const userTexts: string[] = [];
   const usedInHistory = new Set<string>();
 
@@ -148,13 +147,31 @@ export function selectScopedTools<T extends { name: string }>(
     };
   }
 
-  const matched = DOMAIN_PATTERNS.filter((d) => d.intentRe.test(recentIntent));
+  // Explicit no-browser text request (e.g. summaries, Reels scripts, Q&A) -> minimal 2-4 tools
+  if (NO_BROWSER_RE.test(recentIntent)) {
+    const textTools = tools.filter(
+      (t) => CORE_ALWAYS.has(t.name) || usedInHistory.has(t.name) || t.name === "memory_read" || t.name === "memory_write",
+    );
+    const finalTools = textTools.length > 0 ? textTools : tools.slice(0, 4);
+    return {
+      tools: finalTools,
+      decision: {
+        domains: ["text_only"],
+        originalCount: tools.length,
+        scopedCount: finalTools.length,
+        keptNames: finalTools.map((t) => t.name),
+      },
+    };
+  }
 
-  // If no domain pattern matched (ambiguous general prompt), default to lightweight browser + search + core set
-  // unless history already dictates other tools.
+  // Strip background task wrapper noise so "background task ... call task_finish" doesn't trigger unrelated domains
+  const cleanIntent = recentIntent.replace(/\[This is background task[\s\S]*?\]/g, "");
+  const matched = DOMAIN_PATTERNS.filter((d) => d.intentRe.test(cleanIntent));
+
+  // Default when ambiguous: compact browser + search core (~9 tools)
   const activeDomains: ToolScopeDomain[] = matched.length
     ? matched.map((m) => m.domain)
-    : ["browser", "search", "memory"];
+    : ["browser"];
 
   const kept = tools.filter((t) => {
     if (CORE_ALWAYS.has(t.name) || usedInHistory.has(t.name)) return true;
@@ -164,7 +181,6 @@ export function selectScopedTools<T extends { name: string }>(
     return false;
   });
 
-  // Safety guard: never return an empty toolset if tools were provided
   const finalTools = kept.length > 0 ? kept : [...tools];
 
   return {
@@ -188,7 +204,6 @@ export function withToolScoping(inner: StreamFn): StreamFn {
       return inner(model, context, options);
     }
 
-    // Collect all declared tools across system messages
     const allTools: any[] = [];
     for (const m of context.messages as any[]) {
       if (m?.role === "system" && Array.isArray(m.toolsAdded)) {
@@ -196,7 +211,7 @@ export function withToolScoping(inner: StreamFn): StreamFn {
       }
     }
 
-    if (allTools.length <= 10) {
+    if (allTools.length <= 8) {
       return inner(model, context, options);
     }
 

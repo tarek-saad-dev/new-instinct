@@ -29,7 +29,8 @@ import { PcHub } from "./pc.js";
 import { EDITABLE_KEYS, type McpServerConfig, type SettingsStore } from "./settings.js";
 import { TaskRunner, taskIdOf, taskKey } from "./tasks.js";
 import { LatencyProfiler } from "./profiler.js";
-import { HotPathEngine, type HotPathSkill, type SkillRisk, type SkillStatus } from "./hot-path.js";
+import { HotPathEngine, type HotPathSkill, type HotPathSkillKind, type SkillRisk, type SkillStatus } from "./hot-path.js";
+import { classifyTask, type TaskClassification } from "./task-classifier.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -86,7 +87,24 @@ export function createWebApp(deps: WebDeps) {
   const auth = new WebAuth(state, { ...(env.INSTINCT_SETUP_CODE ? { setupCode: env.INSTINCT_SETUP_CODE.trim() } : {}), open: env.INSTINCT_NO_LOGIN === "1", secureCookie: secure });
   const budget = new Budget(state, () => settings.get().dailyBudgetUsd, () => deps.config.owner.timezone);
   const profiler = new LatencyProfiler(state);
-  const hotPath = new HotPathEngine(state, profiler, fetch, settings.overlay(env));
+  const taskLevels = new Map<string, TaskClassification>();
+  const classifyAndTrack = (key: string, order: string): TaskClassification => {
+    const t0 = performance.now();
+    const cls = classifyTask(order);
+    profiler.record({ stage: "classify", ms: performance.now() - t0, label: `${cls.level}:${cls.risk}`, ok: true });
+    taskLevels.set(key, cls);
+    if (taskLevels.size > 100) taskLevels.delete(taskLevels.keys().next().value!);
+    return cls;
+  };
+  const adaptiveReview = async (key: string, said: string, declared?: string) => {
+    const cls = taskLevels.get(key);
+    const asks = /[?؟]/.test(said);
+    if (cls?.shouldPostReview === "never") return { kind: "accept" as const };
+    if (cls?.shouldPostReview === "on_question_or_error" && !asks && !brain.hadErrors(key)) {
+      return { kind: "accept" as const };
+    }
+    return profiler.measure("brainReview", cls?.level ?? "default", () => brain.review(key, said, declared));
+  };
   type Held = { key?: string; reason: string; at?: number };
   const idle = (key: string): void => {
     if (takeover?.key !== key) desktop?.lease.release(key);
@@ -98,9 +116,12 @@ export function createWebApp(deps: WebDeps) {
       // "Go on" and a remark in the middle belong to the job that is open.
       if (brain.has(key) && (isGo(order) || chat.busy)) {
         if (!isGo(order)) brain.add(key, order);
-      } else brain.begin(key, order, before);
+      } else {
+        const cls = classifyAndTrack(key, order);
+        brain.begin(key, order, before, undefined, { allowLazyPlan: cls.level === "L3" });
+      }
     },
-    review: (key, said) => (phoneHeld?.key === key || takeover?.key === key || pc.held?.key === key ? Promise.resolve({ kind: "accept" as const }) : brain.review(key, said)),
+    review: (key, said) => (phoneHeld?.key === key || takeover?.key === key || pc.held?.key === key ? Promise.resolve({ kind: "accept" as const }) : adaptiveReview(key, said)),
   });
   const waits = new Waits();
   let modelSpec = deps.modelSpec;
@@ -110,6 +131,14 @@ export function createWebApp(deps: WebDeps) {
     if (added.length) chat.add("notice", `موديلات جديدة جاهزة: ${names(added)}`);
     if (gone.length) chat.add("notice", `موديلات وقفت في الخدمة: ${names(gone)}`);
     log(`provider service: +${added.map((m) => m.name).join(",") || "-"} -${gone.map((m) => m.name).join(",") || "-"}`);
+    // If active model comes from ProviderHub, re-resolve so upgraded capabilities (e.g. tools/vision) take effect immediately without manual re-select.
+    if (modelSpec.startsWith(HUB_PREFIX)) {
+      try {
+        deps.runtime().setModel(resolve(modelSpec));
+      } catch {
+        /* runtime not yet initialized during boot */
+      }
+    }
   }, () => settings.overlay(env)[HUB_KEY]?.trim() || undefined);
   const resolve = (spec: string) => resolveAnyModel(spec, settings.get().custom, settings.overlay(env), hub.models());
   /** The model of a spec that can be used right now. */
@@ -230,17 +259,41 @@ export function createWebApp(deps: WebDeps) {
     onIdle: idle,
     onTurn: async (task, order, first) => {
       const key = taskKey(task.id);
-      if (first || !brain.has(key)) brain.begin(key, first ? order : task.messages.filter((m) => m.from === "owner").map((m) => m.text).join("\n"), "", first ? undefined : task.plan);
-      else if (!isGo(order) && !order.startsWith("The ")) brain.add(key, order);
-      await brain.plan(key);
+      let cls = taskLevels.get(key);
+      if (first || !brain.has(key)) {
+        const fullOrder = first ? order : task.messages.filter((m) => m.from === "owner").map((m) => m.text).join("\n");
+        cls = classifyAndTrack(key, fullOrder);
+        brain.begin(key, fullOrder, "", first ? undefined : task.plan, { allowLazyPlan: cls.level === "L3" });
+      } else if (!isGo(order) && !order.startsWith("The ")) {
+        brain.add(key, order);
+      }
+      if (cls?.shouldPrePlan) {
+        await profiler.measure("brainPlan", `${cls.level}:${task.id}`, () => brain.plan(key));
+      }
     },
-    review: (task, said, declared) => brain.review(taskKey(task.id), said, declared),
+    review: (task, said, declared) => adaptiveReview(taskKey(task.id), said, declared),
     placesFor: (key) => (key === chat.key ? chatPlaces : undefined),
     checkModel: (spec) => void usable(spec),
     onSettled: (t) => {
       if (t.status === "done" || t.status === "failed" || t.status === "waiting") chat.add("notice", `${t.status}|${t.id}|${t.title}`);
     },
     ...(Number(env.INSTINCT_TASK_TIMEOUT_MIN) ? { timeoutMs: Number(env.INSTINCT_TASK_TIMEOUT_MIN) * 60_000 } : {}),
+  });
+  const hotPath = new HotPathEngine(state, profiler, fetch, settings.overlay(env), {
+    listTasks: () => tasks.list(),
+    ...(desktop
+      ? {
+          openBrowserUrl: async (url: string) => {
+            const r = await desktop.client.action({ action: "page_open", url, new_tab: false });
+            return {
+              ok: !r.is_error,
+              ...(typeof r.text === "string" ? { text: r.text } : {}),
+              ...(typeof r.error === "string" ? { error: r.error } : {}),
+              ...(typeof r.final_url === "string" ? { final_url: r.final_url } : {}),
+            };
+          },
+        }
+      : {}),
   });
   const pc: PcHub = new PcHub({
     state, log,
@@ -574,12 +627,18 @@ export function createWebApp(deps: WebDeps) {
           const id = str(body.id);
           const title = str(body.title);
           const matchPattern = str(body.matchPattern);
+          const kind = (str(body.kind) || "http_get") as HotPathSkillKind;
           const skillUrl = str(body.url);
+          const filePath = str(body.filePath);
+          const memoryQuery = str(body.memoryQuery);
           const businessId = str(body.businessId) || "default";
           const status = (str(body.status) || "draft") as SkillStatus;
           const risk = (str(body.risk) || "low") as SkillRisk;
-          if (!id || !title || !matchPattern || !skillUrl) {
-            return json(res, 400, { error: "id, title, matchPattern, and url are required" });
+          if (!id || !title || !matchPattern) {
+            return json(res, 400, { error: "id, title, and matchPattern are required" });
+          }
+          if (!["http_get", "file_read", "memory_read", "task_status", "browser_open"].includes(kind)) {
+            return json(res, 400, { error: "invalid kind" });
           }
           if (!["draft", "candidate", "verified", "active"].includes(status)) {
             return json(res, 400, { error: "invalid status" });
@@ -589,10 +648,15 @@ export function createWebApp(deps: WebDeps) {
           }
           try {
             new RegExp(matchPattern, "i");
-            const u = new URL(skillUrl);
-            if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("bad_proto");
+            if (kind === "http_get" || kind === "browser_open") {
+              if (!skillUrl) throw new Error("url required");
+              const u = new URL(skillUrl);
+              if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("bad_proto");
+            } else if (kind === "file_read" && !filePath) {
+              throw new Error("filePath required");
+            }
           } catch {
-            return json(res, 400, { error: "invalid matchPattern or url" });
+            return json(res, 400, { error: "invalid matchPattern, url, or filePath" });
           }
           const skill: HotPathSkill = {
             id,
@@ -601,8 +665,10 @@ export function createWebApp(deps: WebDeps) {
             matchPattern,
             status,
             risk,
-            kind: "http_get",
-            url: skillUrl,
+            kind,
+            ...(skillUrl ? { url: skillUrl } : {}),
+            ...(filePath ? { filePath } : {}),
+            ...(memoryQuery ? { memoryQuery } : {}),
             ...(str(body.authHeaderEnv) ? { authHeaderEnv: str(body.authHeaderEnv) } : {}),
             ...(typeof body.timeoutMs === "number" && body.timeoutMs > 0 ? { timeoutMs: Math.min(15000, Math.round(body.timeoutMs)) } : {}),
           };

@@ -52,6 +52,7 @@ import { createSkillCatalog, formatSkillsIndex, loadSkillTool, ownerSkillsDir, r
 const SKILLS_REFRESH_MS = 30_000;
 import { ChannelRouter, whatsappEnabled } from "./whatsapp.js";
 import { customKey, resolveAnyModel } from "./web/models.js";
+import type { HubModel } from "./web/provider-hub.js";
 import { withTextModels } from "./web/text-agent.js";
 import { withToolScoping } from "./web/tool-scoping.js";
 import { createWebApp, ownerPolicyForWeb, webGuidance, type WebApp } from "./web/app.js";
@@ -130,7 +131,8 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
   const memory = new MemoryStore(state);
   const a2aStore = new A2AStore(state);
 
-  const model = opts.model ?? (settings ? resolveAnyModel(config.model.primary, settings.get().custom, env) : resolveModel(config.model.primary, env));
+  const cachedHub = settings ? state.readJson<HubModel[]>("ai-providers.json", []) : [];
+  const model = opts.model ?? (settings ? resolveAnyModel(config.model.primary, settings.get().custom, env, cachedHub) : resolveModel(config.model.primary, env));
   const modelSpec = `${model.provider}/${model.id}`;
 
   const inkbox = inkboxSettings(env, config);
