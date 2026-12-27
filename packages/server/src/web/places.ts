@@ -28,7 +28,7 @@ export function placesGuidance(open: readonly Place[]): string {
   const names = { phone: "the owner's phone", pc: "the owner's own computer" };
   return [
     "## Where to work",
-    "Your own browser on the server (browser_open, computer) is the place for every order: sites, YouTube, searching, forms, downloads. \"Chrome\", \"Google\" or \"open a site\" means this browser. It is ready now and you control it; never say you have no browser.",
+    "Your own browser on the server (browser_open, browser_click, browser_fill) is the place for every order: sites, YouTube, searching, forms, downloads. \"Chrome\", \"Google\" or \"open a site\" means this browser. It is ready now and you control it; never say you have no browser.",
     open.length ? `The owner named ${open.map((p) => names[p]).join(" and ")}, so work there for this order. If the newest order names no device and does not continue that work, use your browser.` : "",
     closed.length ? `Not named, so closed: ${closed.map((p) => names[p]).join(" and ")}. Do not ask for them; if the order truly cannot be done in your browser, say that the owner should add "في التليفون" or "في الكمبيوتر".` : "",
     closed.length ? `Closed tools: ${closed.flatMap((p) => PLACE_TOOLS[p]).join(", ")}` : "",

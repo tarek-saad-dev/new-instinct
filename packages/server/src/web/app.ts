@@ -148,7 +148,7 @@ export function createWebApp(deps: WebDeps) {
       if (key === chat.key) deviceUsed = Date.now();
       return undefined;
     }
-    return `Closed: the order does not name the owner's ${place === "phone" ? "phone" : "computer"}. Do this in your own browser instead, with browser_open or computer. It is ready.`;
+    return `Closed: the order does not name the owner's ${place === "phone" ? "phone" : "computer"}. Do this in your own browser instead, with browser_open. It is ready.`;
   };
   /** A reply can open one more device for its task. */
   const addPlaces = (id: string, text: string): void => {
@@ -180,7 +180,7 @@ export function createWebApp(deps: WebDeps) {
       const open = openPlaces(key);
       const names = deps.registry.all().map((t) => t.spec.name).filter((n) => !placeOf(n) || open.includes(placeOf(n)!));
       return [
-        "- Its own Chromium browser on a server (browser_open, computer). It keeps the owner's sign-ins from earlier work; whether a site is signed in shows only when it is opened. No sound reaches the owner.",
+        "- Its own Chromium browser on a server (browser_open, browser_click, browser_fill). It keeps the owner's sign-ins from earlier work; whether a site is signed in shows only when it is opened. No sound reaches the owner.",
         "- A Linux shell (bash) next to that browser: curl, python3, ffmpeg, git, node, open internet on web ports. The folder /data/workspace is shared by the shell, the file tools and the browser. A site's upload dialog takes a path: click upload, press ctrl+l, type the full path, press Return.",
         open.includes("phone") ? "- The owner's Android phone, named in this order." : "- The owner's phone is closed: the order does not name it.",
         open.includes("pc") ? "- The owner's own Windows computer, named in this order." : "- The owner's own computer is closed: the order does not name it.",

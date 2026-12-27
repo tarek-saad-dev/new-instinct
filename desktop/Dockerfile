@@ -8,7 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd -g 10001 desk && useradd -u 10001 -g desk -m -d /home/desk -s /bin/bash desk \
   && mkdir -p /data/workspace /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix && chown -R desk:desk /data /home/desk
-COPY start.sh desktopd.py /opt/desktop/
+COPY start.sh desktopd.py page.py /opt/desktop/
 RUN chmod 0755 /opt/desktop/start.sh
 # Chromium saves downloads where the agent's file tools can read them.
 RUN mkdir -p /etc/chromium/policies/managed && printf '%s' '{"DownloadDirectory":"/data/workspace/downloads","PasswordManagerEnabled":false,"BrowserSignin":0,"DefaultNotificationsSetting":2,"URLBlocklist":["file://*"]}' > /etc/chromium/policies/managed/agent.json
