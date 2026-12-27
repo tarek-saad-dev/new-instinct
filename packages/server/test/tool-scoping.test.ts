@@ -17,24 +17,29 @@ const MOCK_35_TOOLS = [
 ].map((name) => ({ name, description: `Tool ${name}`, parameters: { type: "object", properties: {} } }));
 
 describe("Dynamic Tool Scoping (withToolScoping)", () => {
-  it("scopes a 35-tool registry down to ~10 browser/core tools for a Google Gemini browser task", () => {
+  it("scopes a 35-tool registry down to <=10 browser/core tools for a Google Gemini browser task and <=4 for no-browser text tasks", () => {
     const { tools, decision } = selectScopedTools(MOCK_35_TOOLS, [
       { role: "user", content: "اعمل صورة تعبر عن الطموح في google gemini" },
     ]);
 
     expect(decision.originalCount).toBe(35);
-    expect(decision.scopedCount).toBeLessThanOrEqual(14);
+    expect(decision.scopedCount).toBeLessThanOrEqual(10);
     expect(decision.domains).toContain("browser");
 
     const names = tools.map((t) => t.name);
     expect(names).toContain("browser_open");
     expect(names).toContain("browser_click");
     expect(names).toContain("ask_owner");
-    // Unrelated phone/pc/mail/network tools must be excluded
     expect(names).not.toContain("phone_open");
     expect(names).not.toContain("pc_click");
     expect(names).not.toContain("atomicmail_send");
     expect(names).not.toContain("contacts_list");
+
+    const textOnly = selectScopedTools(MOCK_35_TOOLS, [
+      { role: "user", content: "لخصلي الفرق بين REST و GraphQL بدون فتح المتصفح" },
+    ]);
+    expect(textOnly.decision.domains).toEqual(["text_only"]);
+    expect(textOnly.decision.scopedCount).toBeLessThanOrEqual(4);
   });
 
   it("preserves tools already used in prior multi-turn history and never widens permissions", () => {

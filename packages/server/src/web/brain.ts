@@ -24,6 +24,7 @@ interface Job {
   before: string;
   plan?: Plan;
   planning?: Promise<void>;
+  allowLazyPlan?: boolean;
   log: string[];
   picture?: string;
   calls: string[];
@@ -117,9 +118,25 @@ export class Brain {
   }
 
   /** A new order. `before`: what was said just before it, for "the same again" and "send that". */
-  begin(key: string, order: string, before = "", plan?: Plan): void {
-    this.jobs.set(key, { order, before, ...(plan ? { plan } : {}), log: [], calls: [], errors: 0, since: 0, corrections: 0, reviews: 0, tried: [] });
+  begin(key: string, order: string, before = "", plan?: Plan, opts?: { allowLazyPlan?: boolean }): void {
+    this.jobs.set(key, {
+      order,
+      before,
+      ...(plan ? { plan } : {}),
+      allowLazyPlan: opts?.allowLazyPlan ?? true,
+      log: [],
+      calls: [],
+      errors: 0,
+      since: 0,
+      corrections: 0,
+      reviews: 0,
+      tried: [],
+    });
     if (this.jobs.size > 60) this.jobs.delete(this.jobs.keys().next().value!);
+  }
+  hadErrors(key: string): boolean {
+    const job = this.jobs.get(key);
+    return Boolean(job && (job.errors > 0 || job.corrections > 0));
   }
   has(key: string): boolean {
     return this.jobs.has(key);
@@ -175,7 +192,7 @@ export class Brain {
     job.calls = [...job.calls, call].slice(-8);
     job.errors = failed ? job.errors + 1 : 0;
     job.since++;
-    if (!job.plan && !job.planning) {
+    if (!job.plan && !job.planning && job.allowLazyPlan !== false) {
       await this.plan(key, signal);
       job.since = 0;
       return job.plan ? `[Plan for this order]\n${planText(job.plan)}` : undefined;

@@ -110,4 +110,48 @@ describe("HotPathEngine (System 0 Zero-LLM Reflex + Execution Guard)", () => {
     expect(engine.remove("draft-skill", "default")).toBe(false);
     expect(new HotPathEngine(state).list().map((s) => s.id)).toEqual(["danger-skill"]);
   });
+
+  it("supports real operational System 0 skills: file_read (confined), memory_read, task_status, and browser_open", async () => {
+    const state = tempState();
+    state.ensure();
+    state.writeText("workspace/branches.txt", "CUT Nasr City\nCUT Maadi\nCUT Zamalek");
+    state.writeText("memory/MEMORY.md", "# Facts\nCUT hours: 10am-11pm\nCasher port: 3000");
+
+    const openedUrls: string[] = [];
+    const profiler = new LatencyProfiler(state);
+    const engine = new HotPathEngine(state, profiler, fetch, {}, {
+      listTasks: () => [{ id: "t1", title: "Daily Audit", status: "done", createdAt: "2026-12-27T00:00:00Z" }],
+      openBrowserUrl: async (url) => {
+        openedUrls.push(url);
+        return { ok: true, final_url: url, text: `Page: Gemini\nAddress: ${url}` };
+      },
+    });
+
+    engine.register({ id: "cut-branches", businessId: "cut", title: "CUT Branches", matchPattern: "فروع CUT", status: "verified", risk: "low", kind: "file_read", filePath: "branches.txt" });
+    engine.register({ id: "bad-traversal", businessId: "cut", title: "Escape", matchPattern: "escape file", status: "verified", risk: "low", kind: "file_read", filePath: "../../etc/passwd" });
+    engine.register({ id: "mem-hours", businessId: "cut", title: "CUT Hours Memory", matchPattern: "مواعيد CUT", status: "verified", risk: "low", kind: "memory_read", memoryQuery: "CUT hours" });
+    engine.register({ id: "task-board", businessId: "default", title: "Task Status", matchPattern: "حالة المهام", status: "verified", risk: "low", kind: "task_status" });
+    engine.register({ id: "open-gemini", businessId: "default", title: "Open Gemini", matchPattern: "^افتح جيميناي$", status: "verified", risk: "low", kind: "browser_open", url: "https://gemini.google.com/app" });
+
+    const rFile = await engine.tryExecute("فروع CUT", "cut");
+    expect(rFile.matched).toBe(true);
+    expect(rFile.reply).toContain("CUT Maadi");
+
+    const rEscape = await engine.tryExecute("escape file", "cut");
+    expect(rEscape.matched).toBe(false);
+    expect(rEscape.blockedReason).toBe("file_not_found_or_outside_workspace");
+
+    const rMem = await engine.tryExecute("مواعيد CUT", "cut");
+    expect(rMem.matched).toBe(true);
+    expect(rMem.reply).toContain("10am-11pm");
+
+    const rTask = await engine.tryExecute("حالة المهام", "default");
+    expect(rTask.matched).toBe(true);
+    expect(rTask.reply).toContain("Daily Audit");
+
+    const rBrowser = await engine.tryExecute("افتح جيميناي", "default");
+    expect(rBrowser.matched).toBe(true);
+    expect(openedUrls).toEqual(["https://gemini.google.com/app"]);
+    expect(rBrowser.reply).toContain("Page: Gemini");
+  });
 });

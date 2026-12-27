@@ -10,12 +10,16 @@ import type { StateDir } from "@open-instinct/core";
 
 export type ProfileStage =
   | "ack"
+  | "classify"
+  | "brainPlan"
+  | "brainReview"
   | "observe"
   | "stateValidation"
   | "routing"
   | "fastModel"
   | "visionModel"
   | "deepModel"
+  | "toolExec"
   | "localExec"
   | "verify"
   | "hotPath";
@@ -23,12 +27,16 @@ export type ProfileStage =
 /** Agreed Latency Budget ceilings (ms) per execution stage. */
 export const LATENCY_BUDGET_MS: Record<ProfileStage, number> = {
   ack: 100,
+  classify: 10,
+  brainPlan: 5000,
+  brainReview: 5000,
   observe: 50,
   stateValidation: 20,
   routing: 15,
   fastModel: 1000,
   visionModel: 2000,
   deepModel: 10000,
+  toolExec: 3000,
   localExec: 150,
   verify: 500,
   hotPath: 150,
@@ -67,6 +75,9 @@ export interface StepTrace {
   toolCount: number;
   scopedFromTools?: number;
   payloadChars: number;
+  systemPromptChars?: number;
+  historyChars?: number;
+  toolSchemaChars?: number;
   hasImage: boolean;
   ttftMs?: number;
   modelMs: number;
@@ -164,16 +175,28 @@ export class LatencyProfiler {
       );
       let toolCount = 0;
       let payloadChars = 0;
+      let systemPromptChars = 0;
+      let historyChars = 0;
+      let toolSchemaChars = 0;
       for (const m of msgs) {
         if (m?.role === "system" && Array.isArray(m.toolsAdded)) {
           toolCount += m.toolsAdded.length;
-        }
-        if (typeof m?.content === "string") payloadChars += m.content.length;
-        else if (Array.isArray(m?.content)) {
-          for (const c of m.content) {
-            if (c?.type === "text" && typeof c.text === "string") payloadChars += c.text.length;
+          try {
+            toolSchemaChars += JSON.stringify(m.toolsAdded).length;
+          } catch {
+            toolSchemaChars += m.toolsAdded.length * 450;
           }
         }
+        let msgChars = 0;
+        if (typeof m?.content === "string") msgChars += m.content.length;
+        else if (Array.isArray(m?.content)) {
+          for (const c of m.content) {
+            if (c?.type === "text" && typeof c.text === "string") msgChars += c.text.length;
+          }
+        }
+        payloadChars += msgChars;
+        if (m?.role === "system") systemPromptChars += msgChars;
+        else historyChars += msgChars;
       }
       const scopeInfo = (context as any)?.__toolScope as { originalCount?: number } | undefined;
       const isDeep = /plan|deepseek|claude|qwen|pro/i.test(String(model?.id ?? ""));
@@ -236,6 +259,9 @@ export class LatencyProfiler {
             toolCount,
             ...(scopeInfo?.originalCount ? { scopedFromTools: scopeInfo.originalCount } : {}),
             payloadChars,
+            systemPromptChars,
+            historyChars,
+            toolSchemaChars,
             hasImage,
             ...(ttftMs !== undefined ? { ttftMs: Math.round(ttftMs) } : {}),
             modelMs: totalMs,
@@ -263,6 +289,9 @@ export class LatencyProfiler {
             toolCount,
             ...(scopeInfo?.originalCount ? { scopedFromTools: scopeInfo.originalCount } : {}),
             payloadChars,
+            systemPromptChars,
+            historyChars,
+            toolSchemaChars,
             hasImage,
             ...(ttftMs !== undefined ? { ttftMs: Math.round(ttftMs) } : {}),
             modelMs: totalMs,
