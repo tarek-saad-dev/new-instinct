@@ -118,4 +118,50 @@ describe("LatencyProfiler (Phase 1 Timing Profiler & Latency Budget)", () => {
     expect(summary.traces[0]?.protocolSuccess).toBe(true);
     expect(summary.traces[0]?.ttftMs).toBeTypeOf("number");
   });
+
+  it("captures X-DRVO-* Gateway trace headers via options.onResponse and token usage in StepTrace", async () => {
+    const profiler = new LatencyProfiler();
+    const fakeStreamFn = async (_m: any, _ctx: any, opts: any) => {
+      await opts?.onResponse?.(
+        {
+          status: 200,
+          headers: {
+            "x-drvo-provider": "groq",
+            "x-drvo-model": "llama-3.3-70b-versatile",
+            "x-drvo-queue-wait-ms": "12",
+            "x-drvo-attempts": "2",
+            "x-drvo-fallback-reason": "gemini:429",
+          },
+        },
+        _m,
+      );
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "done", reason: "stop" };
+        },
+        async result() {
+          return { stopReason: "stop", content: [], usage: { input: 640, output: 85 } };
+        },
+      };
+    };
+
+    const wrapped = profiler.wrapStreamFn(fakeStreamFn as any);
+    const s = await wrapped(
+      { provider: "ai", id: "role:agent-act" } as any,
+      { messages: [{ role: "user", content: "ping" }], __toolScope: { originalCount: 55, systemPromptBeforeChars: 22000, visionReason: "skipped_dom_sufficient" } } as any,
+    );
+    await s.result();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const trace = profiler.summary().traces[0]!;
+    expect(trace.actualProvider).toBe("groq");
+    expect(trace.actualModel).toBe("llama-3.3-70b-versatile");
+    expect(trace.queueWaitMs).toBe(12);
+    expect(trace.providerAttempts).toBe(2);
+    expect(trace.fallbackReason).toBe("gemini:429");
+    expect(trace.visionReason).toBe("skipped_dom_sufficient");
+    expect(trace.systemPromptBeforeChars).toBe(22000);
+    expect(trace.promptTokens).toBe(640);
+    expect(trace.outputTokens).toBe(85);
+  });
 });

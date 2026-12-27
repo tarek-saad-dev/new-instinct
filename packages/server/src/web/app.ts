@@ -31,6 +31,7 @@ import { TaskRunner, taskIdOf, taskKey } from "./tasks.js";
 import { LatencyProfiler } from "./profiler.js";
 import { HotPathEngine, type HotPathSkill, type HotPathSkillKind, type SkillRisk, type SkillStatus } from "./hot-path.js";
 import { classifyTask, type TaskClassification } from "./task-classifier.js";
+import { LoopGuard } from "./loop-guard.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -87,6 +88,7 @@ export function createWebApp(deps: WebDeps) {
   const auth = new WebAuth(state, { ...(env.INSTINCT_SETUP_CODE ? { setupCode: env.INSTINCT_SETUP_CODE.trim() } : {}), open: env.INSTINCT_NO_LOGIN === "1", secureCookie: secure });
   const budget = new Budget(state, () => settings.get().dailyBudgetUsd, () => deps.config.owner.timezone);
   const profiler = new LatencyProfiler(state);
+  const loopGuard = new LoopGuard(profiler);
   const taskLevels = new Map<string, TaskClassification>();
   const classifyAndTrack = (key: string, order: string): TaskClassification => {
     const t0 = performance.now();
@@ -278,6 +280,7 @@ export function createWebApp(deps: WebDeps) {
       }
     },
     review: (task, said, declared) => adaptiveReview(taskKey(task.id), said, declared),
+    isSimple: (t) => !hasExplicitThinker() && classifyTask(t.messages[0]?.text ?? "").level === "L1",
     placesFor: (key) => (key === chat.key ? chatPlaces : undefined),
     checkModel: (spec) => void usable(spec),
     onSettled: (t) => {
@@ -584,7 +587,10 @@ export function createWebApp(deps: WebDeps) {
           return json(res, 200, await snapshot());
         case "POST chat": {
           const ackT0 = performance.now();
-          if (parts[1] === "reset") chat.reset();
+          if (parts[1] === "reset") {
+            chat.reset();
+            loopGuard.reset(chat.key);
+          }
           else if (parts[1] === "stop") chat.stop();
           else if (parts[1] === "chatgpt") {
             const image = typeof body.image === "string" && body.image ? body.image : undefined;
@@ -599,17 +605,17 @@ export function createWebApp(deps: WebDeps) {
             await answerWait(waits.devices()[0]!, str(body.text), ip);
           } else {
             const orderText = str(body.text);
-            if (!chat.busy) {
+            const held = takeover || phoneHeld || pc.held;
+            if (!chat.busy && !held && body.bypassHotPath !== true) {
               const hp = await hotPath.tryExecute(orderText, str(body.businessId) || "default");
               if (hp.matched && hp.reply) {
                 chat.add("owner", orderText);
                 chat.add("agent", hp.reply);
                 profiler.record({ stage: "ack", ms: performance.now() - ackT0, label: "chat:hot-path", ok: true });
-                return json(res, 200, { ok: true, hotPath: true, skillId: hp.skillId, ms: hp.totalMs });
+                return json(res, 200, { ok: true, hotPath: true, skillId: hp.skillId, autoMatched: hp.autoMatched, ms: hp.totalMs });
               }
             }
             // The model may otherwise answer from an earlier refusal without trying again.
-            const held = takeover || phoneHeld || pc.held;
             chat.send(orderText + (held ? "\n\n[Dashboard: this message puts the phone, browser and computer at your disposal again. If the order needs one, use its tool now; do not ask the owner to let go of it.]" : ""), orderText);
           }
           profiler.record({ stage: "ack", ms: performance.now() - ackT0, label: "chat", ok: true });
@@ -686,11 +692,22 @@ export function createWebApp(deps: WebDeps) {
           if (!t) return json(res, 404, { error: "not found" });
           const steps = deps.audit.read({ kinds: ["tool_call", "error"] }).filter((e) => e.conversationKey === taskKey(t.id)).slice(-80)
             .map((e) => ({ at: e.at, tool: e.detail.tool ?? "error", text: String(e.detail.summary ?? e.detail.message ?? "").slice(0, 300), error: e.kind === "error" || e.detail.isError === true }));
-          return json(res, 200, { ...t, steps });
+          return json(res, 200, { ...t, steps, repeatedActions: loopGuard.repeatedCount(taskKey(t.id)) });
         }
         case "POST tasks": {
           const [, id, verb] = parts;
-          if (!id) return json(res, 200, { id: tasks.create({ title: str(body.title), prompt: str(body.prompt), ...(str(body.model) ? { model: str(body.model) } : {}) }).id });
+          if (!id) {
+            const prompt = str(body.prompt);
+            const modelOverride = str(body.model);
+            if (prompt && !modelOverride && body.bypassHotPath !== true) {
+              const hp = await hotPath.tryExecute(prompt, str(body.businessId) || "default");
+              if (hp.matched && hp.reply) {
+                const doneTask = tasks.createCompleted({ title: str(body.title), prompt, reply: hp.reply });
+                return json(res, 200, { id: doneTask.id, hotPath: true, skillId: hp.skillId, autoMatched: hp.autoMatched, ms: hp.totalMs });
+              }
+            }
+            return json(res, 200, { id: tasks.create({ title: str(body.title), prompt, ...(modelOverride ? { model: modelOverride } : {}) }).id });
+          }
           const ok =
             verb === "cancel" ? tasks.cancel(id)
             : verb === "reply" && str(body.text) ? (addPlaces(id, str(body.text)), await answerWait(taskKey(id), str(body.text), ip)) || Boolean(tasks.resume(id, str(body.text)))
@@ -1031,7 +1048,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, hotPath, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });

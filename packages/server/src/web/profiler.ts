@@ -71,13 +71,22 @@ export interface StageSummary {
 export interface StepTrace {
   at: string;
   model: string;
+  actualProvider?: string;
+  actualModel?: string;
+  queueWaitMs?: number;
+  providerAttempts?: number;
+  fallbackReason?: string;
+  visionReason?: string;
   stage: ProfileStage;
   toolCount: number;
   scopedFromTools?: number;
   payloadChars: number;
   systemPromptChars?: number;
+  systemPromptBeforeChars?: number;
   historyChars?: number;
   toolSchemaChars?: number;
+  promptTokens?: number;
+  outputTokens?: number;
   hasImage: boolean;
   ttftMs?: number;
   modelMs: number;
@@ -194,16 +203,52 @@ export class LatencyProfiler {
             if (c?.type === "text" && typeof c.text === "string") msgChars += c.text.length;
           }
         }
+        if (m?.role === "system" && m.sections && typeof m.sections === "object") {
+          for (const v of Object.values(m.sections as Record<string, unknown>)) {
+            if (typeof v === "string") msgChars += v.length;
+          }
+        }
         payloadChars += msgChars;
         if (m?.role === "system") systemPromptChars += msgChars;
         else historyChars += msgChars;
       }
-      const scopeInfo = (context as any)?.__toolScope as { originalCount?: number } | undefined;
+      const scopeInfo = (context as any)?.__toolScope as
+        | { originalCount?: number; systemPromptBeforeChars?: number; visionReason?: string }
+        | undefined;
       const isDeep = /plan|deepseek|claude|qwen|pro/i.test(String(model?.id ?? ""));
       const stage: ProfileStage = hasImage ? "visionModel" : isDeep ? "deepModel" : "fastModel";
       const modelLabel = `${model?.provider ?? "unknown"}/${model?.id ?? "unknown"}`;
 
-      const stream = await inner(model, context, options);
+      let respMeta: {
+        actualProvider?: string;
+        actualModel?: string;
+        queueWaitMs?: number;
+        providerAttempts?: number;
+        fallbackReason?: string;
+      } = {};
+      const origOnResponse = (options as any)?.onResponse;
+      const nextOptions = {
+        ...(options ?? {}),
+        onResponse: async (info: { status?: number; headers?: Record<string, string> }, m: unknown) => {
+          const h = info?.headers ?? {};
+          const getH = (k: string) => h[k] ?? h[k.toLowerCase()];
+          const prov = getH("x-drvo-provider");
+          const mod = getH("x-drvo-model");
+          const qw = getH("x-drvo-queue-wait-ms");
+          const att = getH("x-drvo-attempts");
+          const fb = getH("x-drvo-fallback-reason");
+          respMeta = {
+            ...(prov ? { actualProvider: prov } : {}),
+            ...(mod ? { actualModel: mod } : {}),
+            ...(qw !== undefined && Number.isFinite(Number(qw)) ? { queueWaitMs: Number(qw) } : {}),
+            ...(att !== undefined && Number.isFinite(Number(att)) ? { providerAttempts: Number(att) } : {}),
+            ...(fb ? { fallbackReason: fb } : {}),
+          };
+          await origOnResponse?.(info, m);
+        },
+      };
+
+      const stream = await inner(model, context, nextOptions);
       let ttftMs: number | undefined;
       let recordedEvent: ProfileEvent | undefined;
       let recordedTrace: StepTrace | undefined;
@@ -255,13 +300,18 @@ export class LatencyProfiler {
           recordedTrace = this.recordStepTrace({
             at: recordedEvent.at,
             model: modelLabel,
+            ...respMeta,
+            ...(scopeInfo?.visionReason ? { visionReason: scopeInfo.visionReason } : {}),
             stage,
             toolCount,
             ...(scopeInfo?.originalCount ? { scopedFromTools: scopeInfo.originalCount } : {}),
             payloadChars,
             systemPromptChars,
+            ...(scopeInfo?.systemPromptBeforeChars ? { systemPromptBeforeChars: scopeInfo.systemPromptBeforeChars } : {}),
             historyChars,
             toolSchemaChars,
+            ...(typeof msg.usage?.input === "number" ? { promptTokens: msg.usage.input } : {}),
+            ...(typeof msg.usage?.output === "number" ? { outputTokens: msg.usage.output } : {}),
             hasImage,
             ...(ttftMs !== undefined ? { ttftMs: Math.round(ttftMs) } : {}),
             modelMs: totalMs,
@@ -285,11 +335,14 @@ export class LatencyProfiler {
           recordedTrace = this.recordStepTrace({
             at: recordedEvent.at,
             model: modelLabel,
+            ...respMeta,
+            ...(scopeInfo?.visionReason ? { visionReason: scopeInfo.visionReason } : {}),
             stage,
             toolCount,
             ...(scopeInfo?.originalCount ? { scopedFromTools: scopeInfo.originalCount } : {}),
             payloadChars,
             systemPromptChars,
+            ...(scopeInfo?.systemPromptBeforeChars ? { systemPromptBeforeChars: scopeInfo.systemPromptBeforeChars } : {}),
             historyChars,
             toolSchemaChars,
             hasImage,

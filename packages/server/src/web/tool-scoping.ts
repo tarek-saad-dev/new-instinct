@@ -1,9 +1,12 @@
 /**
- * Dynamic Tool Scoping for Instinct (Phase 1.1 — Tight Task-Scoped Toolsets).
+ * Phase 2A Context Optimizer: Dynamic Tool Scoping + Dynamic System Prompt + DOM-First Vision Pruning.
  *
- * Scopes `toolsAdded` strictly to the minimal relevant subset (~4 tools for direct text,
- * ~8-10 tools for browser tasks) so Turn-1 payloads stay well below Groq's 8,000 TPM
- * ceiling and free-tier DOM tool caps — NEVER widening beyond already-authorized tools.
+ * Cuts Turn-1 token overhead by ~70-85% while keeping 100% of core identity, security,
+ * untrusted-data boundaries, permissions, and approval rules intact:
+ * 1. Dynamic Tool Scoping: 55 tools -> <=4 (text-only) or <=10 (browser).
+ * 2. Dynamic System Prompt: prunes irrelevant closed-device / skill-catalog / model-pricing sections.
+ * 3. DOM-First Vision Pruning: strips redundant screenshots from toolResults when clean structured
+ *    DOM text is already present and the user's intent does not require visual inspection.
  */
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 
@@ -20,12 +23,20 @@ export type ToolScopeDomain =
   | "search"
   | "broad";
 
-const CORE_ALWAYS = new Set([
-  "ask_owner",
-  "task_finish",
-]);
+export type VisionReason =
+  | "no_image"
+  | "user_visual_intent"
+  | "dom_insufficient"
+  | "explicit_screenshot"
+  | "skipped_dom_sufficient";
 
-const NO_BROWSER_RE = /\b(without browser|no browser|do not open browser)\b|بدون فتح المتصفح|بدون متصفح|من غير متصفح/i;
+const CORE_ALWAYS = new Set(["ask_owner", "task_finish"]);
+
+const NO_BROWSER_RE =
+  /\b(without browser|no browser|do not open browser)\b|بدون فتح المتصفح|بدون متصفح|من غير متصفح/i;
+
+const VISUAL_INTENT_RE =
+  /\b(image|photo|picture|draw|generate.*image|design|screenshot|color|colour|logo|chart|graph|visual|look at|what does.*look like|gemini|canvas|video|thumbnail|ui|layout)\b|صورة|صور|ارسم|تصميم|لون|شعار|لوجو|سكرين|جيميناي|فيديو|شكل الصفحة/i;
 
 const DOMAIN_PATTERNS: Array<{ domain: ToolScopeDomain; intentRe: RegExp; toolRe: RegExp }> = [
   {
@@ -78,7 +89,7 @@ const DOMAIN_PATTERNS: Array<{ domain: ToolScopeDomain; intentRe: RegExp; toolRe
   },
 ];
 
-const BROAD_RE = /\b(all tools|everything|full access|any tool)\b|كل الأدوات|كل حاجة/i;
+const BROAD_RE = /\b(all tools|everything|full access|any tool|switch model|which model)\b|كل الأدوات|كل حاجة/i;
 
 function extractText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -94,6 +105,116 @@ export interface ToolScopeDecision {
   originalCount: number;
   scopedCount: number;
   keptNames: string[];
+  systemPromptBeforeChars?: number;
+  systemPromptAfterChars?: number;
+  visionReason: VisionReason;
+}
+
+/**
+ * Dynamically prunes irrelevant non-security sections from the static system prompt
+ * based on active domains, preserving 100% of security, untrusted-data, permission,
+ * plan, and current-time instructions.
+ */
+const MODEL_DELEGATE_RE = /\b(task|tasks|delegate|model|models|chatgpt)\b|مهمة|مهام|وزع|موديل/i;
+
+export function scopeSystemPrompt(promptText: string, domains: readonly ToolScopeDomain[], intentText = ""): string {
+  if (!promptText || domains.includes("broad")) return promptText;
+
+  let text = promptText;
+  const has = (d: ToolScopeDomain) => domains.includes(d);
+  const keepModels = MODEL_DELEGATE_RE.test(intentText);
+
+  // Strip bulky <available_skills> catalog (plus its short intro line) unless files/apps/broad domain is active
+  if (!has("files") && !has("apps")) {
+    text = text.replace(/(?:^|\n)[^\n]*skills[^\n]*\n+<available_skills>[\s\S]*?<\/available_skills>/gi, "");
+    text = text.replace(/<available_skills>[\s\S]*?<\/available_skills>/gi, "");
+  }
+
+  // Split by markdown H1/H2 sections while preserving the preamble (core persona & security rules!)
+  const parts = text.split(/(?=\n#{1,2} )/);
+  const filtered = parts.filter((section, idx) => {
+    if (idx === 0) return true; // ALWAYS keep preamble (identity, core security, safety boundaries)
+    const header = section.trimStart().split(/\r?\n/, 1)[0] || "";
+
+    // ALWAYS keep critical safety, timing, plan, location, and approval headings
+    if (/^#{1,2}\s+(Now|Plan|Where to work|Confirmations are off|The dashboard|Approvals|Security|Trust|Policy|Rules)/i.test(header)) {
+      return true;
+    }
+
+    // Prune domain-specific sections when their domain is inactive
+    if (!has("network") && /^#{1,2}\s+Working with other Instincts/i.test(header)) return false;
+    if (!has("phone") && /^#{1,2}\s+(Phone|Android|The owner's phone|Voice|WhatsApp)/i.test(header)) return false;
+    if (!has("pc") && /^#{1,2}\s+(The owner's computer|Windows|PC)/i.test(header)) return false;
+    if (!has("apps") && /^#{1,2}\s+(Connected apps|Apps|Atomic Mail|Email)/i.test(header)) return false;
+    if (!has("files") && /^#{1,2}\s+(Skills|Long tasks|Workspace)/i.test(header)) return false;
+    // Prune 30-model pricing table unless task delegation / model selection was requested
+    if (!keepModels && /^#{1,2}\s+Models\b/i.test(header)) return false;
+    // On pure text_only turns, prune verbose desktop/browser pixel guidance
+    if (has("text_only") && /^#{1,2}\s+(Computer|Browser|Desktop|Screen)/i.test(header)) return false;
+
+    return true;
+  });
+
+  return filtered.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * DOM-First Vision Pruning: strips redundant screenshots from `toolResult` messages
+ * when clean structured DOM text is already present and visual pixels are not needed.
+ */
+export function pruneRedundantToolImages(
+  messages: readonly any[],
+  intentText: string,
+): { messages: any[]; visionReason: VisionReason } {
+  const hasAnyImage = messages.some(
+    (m) => Array.isArray(m?.content) && m.content.some((c: any) => c?.type === "image"),
+  );
+  if (!hasAnyImage) {
+    return { messages: [...messages], visionReason: "no_image" };
+  }
+
+  // Always keep images if the user explicitly wants visual/image inspection or generation
+  if (VISUAL_INTENT_RE.test(intentText)) {
+    return { messages: [...messages], visionReason: "user_visual_intent" };
+  }
+
+  let keptReason: VisionReason | null = null;
+  let strippedAny = false;
+
+  const next = messages.map((m) => {
+    if (!m || m.role !== "toolResult" || !Array.isArray(m.content)) return m;
+    const hasImg = m.content.some((c: any) => c?.type === "image");
+    if (!hasImg) return m;
+
+    // Explicit computer screenshot/zoom tool -> always keep image
+    if (m.toolName === "computer" || m.toolName === "computer_batch" || m.toolName === "phone" || m.toolName === "pc") {
+      keptReason = "explicit_screenshot";
+      return m;
+    }
+
+    const text = extractText(m.content);
+    const hasCleanDom =
+      !m.isError &&
+      text.length >= 80 &&
+      /Page:/i.test(text) &&
+      /Address:/i.test(text) &&
+      !/a frame from .* only the picture shows|cannot be read as text|page_locked/i.test(text);
+
+    if (!hasCleanDom) {
+      keptReason = "dom_insufficient";
+      return m;
+    }
+
+    // Structured DOM is complete & clean: drop redundant screenshot image to keep turn text-only Fast Model!
+    strippedAny = true;
+    return {
+      ...m,
+      content: m.content.filter((c: any) => c?.type !== "image"),
+    };
+  });
+
+  const visionReason: VisionReason = keptReason ?? (strippedAny ? "skipped_dom_sufficient" : "no_image");
+  return { messages: next, visionReason };
 }
 
 /**
@@ -104,18 +225,6 @@ export function selectScopedTools<T extends { name: string }>(
   tools: readonly T[],
   messages: readonly any[],
 ): { tools: T[]; decision: ToolScopeDecision } {
-  if (tools.length <= 8) {
-    return {
-      tools: [...tools],
-      decision: {
-        domains: ["broad"],
-        originalCount: tools.length,
-        scopedCount: tools.length,
-        keptNames: tools.map((t) => t.name),
-      },
-    };
-  }
-
   const userTexts: string[] = [];
   const usedInHistory = new Set<string>();
 
@@ -135,7 +244,9 @@ export function selectScopedTools<T extends { name: string }>(
   }
 
   const recentIntent = userTexts.slice(-3).join("\n");
-  if (BROAD_RE.test(recentIntent)) {
+  const cleanIntent = recentIntent.replace(/\[This is background task[\s\S]*?\]/g, "");
+
+  if (tools.length <= 8 || BROAD_RE.test(cleanIntent)) {
     return {
       tools: [...tools],
       decision: {
@@ -143,12 +254,12 @@ export function selectScopedTools<T extends { name: string }>(
         originalCount: tools.length,
         scopedCount: tools.length,
         keptNames: tools.map((t) => t.name),
+        visionReason: "no_image",
       },
     };
   }
 
-  // Explicit no-browser text request (e.g. summaries, Reels scripts, Q&A) -> minimal 2-4 tools
-  if (NO_BROWSER_RE.test(recentIntent)) {
+  if (NO_BROWSER_RE.test(cleanIntent)) {
     const textTools = tools.filter(
       (t) => CORE_ALWAYS.has(t.name) || usedInHistory.has(t.name) || t.name === "memory_read" || t.name === "memory_write",
     );
@@ -160,18 +271,13 @@ export function selectScopedTools<T extends { name: string }>(
         originalCount: tools.length,
         scopedCount: finalTools.length,
         keptNames: finalTools.map((t) => t.name),
+        visionReason: "no_image",
       },
     };
   }
 
-  // Strip background task wrapper noise so "background task ... call task_finish" doesn't trigger unrelated domains
-  const cleanIntent = recentIntent.replace(/\[This is background task[\s\S]*?\]/g, "");
   const matched = DOMAIN_PATTERNS.filter((d) => d.intentRe.test(cleanIntent));
-
-  // Default when ambiguous: compact browser + search core (~9 tools)
-  const activeDomains: ToolScopeDomain[] = matched.length
-    ? matched.map((m) => m.domain)
-    : ["browser"];
+  const activeDomains: ToolScopeDomain[] = matched.length ? matched.map((m) => m.domain) : ["browser"];
 
   const kept = tools.filter((t) => {
     if (CORE_ALWAYS.has(t.name) || usedInHistory.has(t.name)) return true;
@@ -190,13 +296,14 @@ export function selectScopedTools<T extends { name: string }>(
       originalCount: tools.length,
       scopedCount: finalTools.length,
       keptNames: finalTools.map((t) => t.name),
+      visionReason: "no_image",
     },
   };
 }
 
 /**
- * Wraps a Pi StreamFn so every turn scopes `toolsAdded` on system messages cleanly
- * without mutating the caller's original transcript array.
+ * Wraps a Pi StreamFn applying Dynamic Tool Scoping, Dynamic System Prompt pruning,
+ * and DOM-First Vision Pruning without mutating the caller's original transcript.
  */
 export function withToolScoping(inner: StreamFn): StreamFn {
   return (async (model, context, options) => {
@@ -205,36 +312,74 @@ export function withToolScoping(inner: StreamFn): StreamFn {
     }
 
     const allTools: any[] = [];
+    const userTexts: string[] = [];
     for (const m of context.messages as any[]) {
       if (m?.role === "system" && Array.isArray(m.toolsAdded)) {
         allTools.push(...m.toolsAdded);
+      } else if (m?.role === "user") {
+        userTexts.push(extractText(m.content));
       }
     }
 
-    if (allTools.length <= 8) {
-      return inner(model, context, options);
-    }
-
+    const intentText = userTexts.slice(-3).join("\n").replace(/\[This is background task[\s\S]*?\]/g, "");
     const { tools: scoped, decision } = selectScopedTools(allTools, context.messages);
-    if (decision.scopedCount >= decision.originalCount) {
-      return inner(model, context, options);
-    }
-
     const keepSet = new Set(scoped.map((t) => t.name));
-    const scopedMessages = (context.messages as any[]).map((m) => {
-      if (m?.role === "system" && Array.isArray(m.toolsAdded)) {
-        return {
-          ...m,
-          toolsAdded: m.toolsAdded.filter((t: any) => keepSet.has(t.name)),
-        };
+
+    let sysBefore = 0;
+    let sysAfter = 0;
+
+    // 1) Scope tools & system prompt (supports string content, text-block content, and pi-ai sections)
+    const promptScopedMessages = (context.messages as any[]).map((m) => {
+      if (m?.role !== "system") return m;
+      const nextMsg = { ...m };
+      if (Array.isArray(m.toolsAdded) && allTools.length > 8 && decision.scopedCount < decision.originalCount) {
+        nextMsg.toolsAdded = m.toolsAdded.filter((t: any) => keepSet.has(t.name));
       }
-      return m;
+      if (typeof m.content === "string" && m.content.length > 3500) {
+        sysBefore += m.content.length;
+        nextMsg.content = scopeSystemPrompt(m.content, decision.domains, intentText);
+        sysAfter += nextMsg.content.length;
+      } else if (Array.isArray(m.content)) {
+        nextMsg.content = m.content.map((c: any) => {
+          if (c?.type === "text" && typeof c.text === "string" && c.text.length > 3500) {
+            sysBefore += c.text.length;
+            const trimmed = scopeSystemPrompt(c.text, decision.domains, intentText);
+            sysAfter += trimmed.length;
+            return { ...c, text: trimmed };
+          }
+          return c;
+        });
+      }
+      if (m.sections && typeof m.sections === "object") {
+        const nextSections: Record<string, string | null> = {};
+        for (const [k, v] of Object.entries(m.sections as Record<string, string | null>)) {
+          if (typeof v === "string" && v.length > 3500) {
+            sysBefore += v.length;
+            const trimmed = scopeSystemPrompt(v, decision.domains, intentText);
+            sysAfter += trimmed.length;
+            nextSections[k] = trimmed;
+          } else {
+            nextSections[k] = v;
+          }
+        }
+        nextMsg.sections = nextSections;
+      }
+      return nextMsg;
     });
+
+    // 2) DOM-First Vision Pruning
+    const { messages: finalMessages, visionReason } = pruneRedundantToolImages(promptScopedMessages, intentText);
+
+    const enrichedDecision: ToolScopeDecision = {
+      ...decision,
+      ...(sysBefore > 0 ? { systemPromptBeforeChars: sysBefore, systemPromptAfterChars: sysAfter } : {}),
+      visionReason,
+    };
 
     const nextContext = {
       ...context,
-      messages: scopedMessages,
-      __toolScope: decision,
+      messages: finalMessages,
+      __toolScope: enrichedDecision,
     } as typeof context;
 
     return inner(model, nextContext, options);

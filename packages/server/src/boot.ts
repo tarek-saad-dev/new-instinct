@@ -56,6 +56,7 @@ import type { HubModel } from "./web/provider-hub.js";
 import { withTextModels } from "./web/text-agent.js";
 import { withToolScoping } from "./web/tool-scoping.js";
 import { createWebApp, ownerPolicyForWeb, webGuidance, type WebApp } from "./web/app.js";
+import { taskIdOf } from "./web/tasks.js";
 import { pcGuidance } from "./web/pc.js";
 import { SettingsStore } from "./web/settings.js";
 
@@ -487,7 +488,24 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     ...(a2a ? { loadA2ATask: (taskId: string) => a2a.getTask(taskId) } : {}),
     skillsPrompt,
     streamFn: web ? withToolScoping(web.profiler.wrapStreamFn(web.budget.wrap(callModel))) : opts.streamFn ?? (streamSimple as StreamFn),
-    ...(web ? { onOwnerMessage: web.onOwnerMessage, onChatReply: web.onChatReply, waitForOwner: web.waitForOwner, modelFor: web.modelFor, autoApprove: web.autoApprove, refuseTool: web.refuseTool, afterTool: (...a: Parameters<typeof web.brain.after>) => web!.brain.after(...a) } : {}),
+    ...(web
+      ? {
+          onOwnerMessage: web.onOwnerMessage,
+          onChatReply: web.onChatReply,
+          waitForOwner: web.waitForOwner,
+          modelFor: web.modelFor,
+          autoApprove: web.autoApprove,
+          refuseTool: web.refuseTool,
+          afterTool: async (...a: Parameters<typeof web.brain.after>) => {
+            const [key, tool, args, isError, content] = a;
+            const tid = taskIdOf(key);
+            if (tid) web!.tasks.noteFirstAction(tid);
+            const guardHint = web!.loopGuard.inspectAfterTool(key, tool, args, isError, content);
+            const brainHint = await web!.brain.after(...a);
+            return [guardHint, brainHint].filter(Boolean).join("\n\n") || undefined;
+          },
+        }
+      : {}),
     getApiKey: keyFor,
     // Core cannot import the network package; the server bridges OIP and the network guidance.
     describeData: describeDataPart,
