@@ -81,7 +81,7 @@ export type WebApp = ReturnType<typeof createWebApp>;
 export function createWebApp(deps: WebDeps) {
   const { env, state, settings, approvals, desktop, phone, log } = deps;
   const secure = env.INSTINCT_INSECURE_COOKIE !== "1";
-  const auth = new WebAuth(state, { ...(env.INSTINCT_SETUP_CODE ? { setupCode: env.INSTINCT_SETUP_CODE.trim() } : {}), secureCookie: secure });
+  const auth = new WebAuth(state, { ...(env.INSTINCT_SETUP_CODE ? { setupCode: env.INSTINCT_SETUP_CODE.trim() } : {}), open: env.INSTINCT_NO_LOGIN === "1", secureCookie: secure });
   const budget = new Budget(state, () => settings.get().dailyBudgetUsd, () => deps.config.owner.timezone);
   type Held = { key?: string; reason: string; at?: number };
   const idle = (key: string): void => {
@@ -148,7 +148,7 @@ export function createWebApp(deps: WebDeps) {
       if (key === chat.key) deviceUsed = Date.now();
       return undefined;
     }
-    return `Closed: the order does not name the owner's ${place === "phone" ? "phone" : "computer"}. Do this in your own browser instead, with browser_open or computer. It is ready.`;
+    return `Closed: the order does not name the owner's ${place === "phone" ? "phone" : "computer"}. Do this in your own browser instead, with browser_open. It is ready.`;
   };
   /** A reply can open one more device for its task. */
   const addPlaces = (id: string, text: string): void => {
@@ -180,7 +180,7 @@ export function createWebApp(deps: WebDeps) {
       const open = openPlaces(key);
       const names = deps.registry.all().map((t) => t.spec.name).filter((n) => !placeOf(n) || open.includes(placeOf(n)!));
       return [
-        "- Its own Chromium browser on a server (browser_open, computer). It keeps the owner's sign-ins from earlier work; whether a site is signed in shows only when it is opened. No sound reaches the owner.",
+        "- Its own Chromium browser on a server (browser_open, browser_click, browser_fill). It keeps the owner's sign-ins from earlier work; whether a site is signed in shows only when it is opened. No sound reaches the owner.",
         "- A Linux shell (bash) next to that browser: curl, python3, ffmpeg, git, node, open internet on web ports. The folder /data/workspace is shared by the shell, the file tools and the browser. A site's upload dialog takes a path: click upload, press ctrl+l, type the full path, press Return.",
         open.includes("phone") ? "- The owner's Android phone, named in this order." : "- The owner's phone is closed: the order does not name it.",
         open.includes("pc") ? "- The owner's own Windows computer, named in this order." : "- The owner's own computer is closed: the order does not name it.",
@@ -478,7 +478,7 @@ export function createWebApp(deps: WebDeps) {
     if (!p.startsWith("/api/")) return false;
     const ip = String(req.headers["x-real-ip"] ?? req.socket.remoteAddress ?? "?");
     const signedIn = auth.authenticated(req);
-    if (method === "GET" && p === "/api/me") return json(res, 200, { setup: !auth.configured(), signedIn, name: deps.config.agent.name });
+    if (method === "GET" && p === "/api/me") return json(res, 200, { setup: !auth.configured(), signedIn, open: env.INSTINCT_NO_LOGIN === "1", name: deps.config.agent.name });
 
     let body: Record<string, any> = {};
     if (method !== "GET") {

@@ -30,6 +30,7 @@ browser=$(command -v chromium || command -v google-chrome)
     "$browser" "${sandbox[@]}" --user-data-dir="$HOME/chrome" --no-first-run --no-default-browser-check \
       --start-maximized --window-position=0,0 --window-size=1280,800 --disable-dev-shm-usage --disable-gpu \
       --password-store=basic --hide-crash-restore-bubble --lang="${BROWSER_LANG:-ar}" \
+      --remote-debugging-port="${BROWSER_DEBUG_PORT:-9222}" \
       --webrtc-ip-handling-policy=disable_non_proxied_udp \
       ${BROWSER_PROXY:+--proxy-server="$BROWSER_PROXY"} "${BROWSER_HOME:-about:blank}" >/tmp/chrome.log 2>&1 || true
     sleep 2

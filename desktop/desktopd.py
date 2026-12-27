@@ -16,6 +16,8 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
 
+import page
+
 TOKEN = os.environ.get("DESKTOP_TOKEN", "")
 W, H = 1280, 800
 FW, FH = 1200, 750
@@ -106,6 +108,8 @@ def type_text(text):
 
 def act(a):
     name = a.get("action")
+    if str(name).startswith("page_"):
+        return page.do(a)
     repeat = max(1, min(100, int(a.get("repeat") or 1)))
     mods = [keyname(a["modifier"])] if a.get("modifier") else []
     if a.get("coordinate") is not None and name not in ("left_click_drag",):
@@ -189,7 +193,7 @@ def guarded(a):
     try:
         with lock:
             return act(a)
-    except (ActionError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+    except (ActionError, page.PageError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
         return {"error": str(e)[:300], "is_error": True}
 
 

@@ -1,4 +1,0 @@
-import { resolveAnyModel, tryModel } from "../packages/server/dist/web/models.js"; import { parseHub } from "../packages/server/dist/web/provider-hub.js";
-const list = parseHub(await (await fetch("https://ai-providers.drvotech.com/api/v1/providers")).json()); console.log("## list", JSON.stringify(list));
-for (const m of [...list.filter((x) => x.available && ["chatgpt","zai","lumo","deepseek","grepkit"].includes(x.name)), { name: "auto" }]) { const t = Date.now(); let r = await tryModel(() => {}, resolveAnyModel("ai/" + m.name, [], {}, list), undefined); if (r && !/cannot_act/.test(r)) { await new Promise((x) => setTimeout(x, 5000)); r = await tryModel(() => {}, resolveAnyModel("ai/" + m.name, [], {}, list), undefined); } console.log(`## ${m.name}: ${r ? "NO " + r.slice(0, 220).replace(/\n/g, " ") : "ACTS"} (${((Date.now() - t) / 1000).toFixed(0)}s)`); }
-process.exit(0);

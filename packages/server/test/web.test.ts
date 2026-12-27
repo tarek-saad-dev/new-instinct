@@ -96,6 +96,17 @@ async function until<T>(read: () => Promise<T | undefined | false>): Promise<T> 
 const task = (h: Awaited<ReturnType<typeof start>>, id: string, status: string) => until(async () => { const t = (await h.call(`tasks/${id}`)).body; return t.status === status && t; });
 
 describe("dashboard login", () => {
+  it("opens with no password when the owner chose that, and still refuses other sites", async () => {
+    const h = await start({ env: { INSTINCT_NO_LOGIN: "1" } });
+    const me = await (await fetch(`${h.base}/api/me`)).json();
+    expect(me).toMatchObject({ signedIn: true, open: true });
+    expect((await fetch(`${h.base}/api/state`)).status).toBe(200);
+    expect((await fetch(`${h.base}/api/chat`, { method: "POST", body: '{"text":"hi"}' })).status).toBe(403);
+    expect((await fetch(`${h.base}/status`)).status).toBe(401);
+    const live = new WebSocket(`${h.base.replace("http", "ws")}/phone-live`, { origin: "https://evil.example" });
+    await expect(new Promise((ok, no) => { live.on("open", ok); live.on("error", no); })).rejects.toThrow("403");
+  });
+
   it("needs the setup code, then the password, and serves nothing without a session", async () => {
     const h = await start();
     expect((await h.call("state")).status).toBe(401);
