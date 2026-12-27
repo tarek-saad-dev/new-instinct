@@ -14,7 +14,10 @@ const IMAGE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
 const MIME: Record<string, string> = { ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp", ".gif": "gif" };
 
 export class ChatGpt {
-  constructor(private readonly url = DEFAULT_URL, private readonly fetchImpl: typeof fetch = fetch, private readonly key?: string) {}
+  constructor(private readonly url = DEFAULT_URL, private readonly fetchImpl: typeof fetch = fetch, private readonly keyOf?: string | (() => string | undefined)) {}
+  private get key(): string | undefined {
+    return (typeof this.keyOf === "function" ? this.keyOf() : this.keyOf)?.trim() || undefined;
+  }
 
   async ask(message: string, image?: string, signal?: AbortSignal): Promise<string> {
     if (image !== undefined && (!IMAGE.test(image) || image.length > MAX_IMAGE_BYTES * 1.4)) throw new Error("the image must be PNG, JPEG, WebP or GIF, up to 12 MB");
@@ -25,7 +28,7 @@ export class ChatGpt {
     try {
       res = await this.fetchImpl(address, {
         method: "POST",
-        headers: { "content-type": "application/json", ...(this.key ? { authorization: `Bearer ${this.key}` } : {}) },
+        headers: { "content-type": "application/json", ...(this.key && this.key !== "none" ? { authorization: `Bearer ${this.key}` } : {}) },
         body: JSON.stringify({ ...(provider ? { provider } : {}), ...(message ? { message } : {}), ...(image ? { imageBase64: image } : {}), timeoutMs: 100_000 }),
         signal: signal ? AbortSignal.any([signal, limit]) : limit,
       });

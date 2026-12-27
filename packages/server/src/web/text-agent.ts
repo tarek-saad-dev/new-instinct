@@ -22,7 +22,7 @@ const ALIAS: Record<string, string> = { computer: "browser", computer_batch: "br
 const REAL = Object.fromEntries(Object.entries(ALIAS).map(([a, b]) => [b, a]));
 const alias = (t: string): string => t.replaceAll("computer_batch", "browser_batch").replaceAll("request_takeover", "browser_takeover").replaceAll("`computer`", "`browser`").replaceAll("(browser_open, computer)", "(tools browser_open and browser)").replaceAll("with computer.", "with browser.").replaceAll("browser_open or computer", "browser_open or browser").replaceAll("computer is your own browser", "browser is your own browser");
 /** Giving up without having tried anything. */
-const GIVES_UP = /(مش|لا|ما|غير|مفيش).{0,24}(قادر|هقدر|أقدر|اقدر|ظاهر|متاح|أستطيع|استطيع|يمكنني|صلاحية|تحكم|وصول)|مقدرتش|ماقدرتش|معرفتش|ماعرفتش|تعذر|تعذّر|للأسف|خطأ|فشل|\b(can't|cannot|can not|unable|failed|error|don't have|do not have|no access)\b/i;
+const GIVES_UP = /(مش|لا|ما|غير|مفيش).{0,24}(قادر|هقدر|أقدر|اقدر|ظاهر|متاح|أستطيع|استطيع|يمكنني|صلاحية|تحكم|وصول)|مقدرتش|ماقدرتش|معرفتش|ماعرفتش|تعذر|تعذّر|للأسف|خطأ|فشل|\b(can't|cannot|can not|unable|failed|error|don't have|do not have|no access|not available|not exposed|need more information)\b/i;
 
 type Schema = Record<string, any>;
 /** A JSON schema as one short line. */
@@ -101,8 +101,12 @@ export function renderStep(messages: Message[]): { text: string; image?: string 
   return { text: cut(head, MAX_CHARS - LOG_CHARS - 12) + intro + [first, ...(dropped ? ['{"note":"earlier steps left out"}'] : []), ...lines].join("\n") + tail, ...(image ? { image } : {}) };
 }
 
-/** The first JSON object in the answer that is a step. */
-export function readStep(reply: string): { tool: string; args: Record<string, unknown> } | { say: string } | undefined {
+/** The first JSON object in the answer that is a step. Some sites show quotes as HTML codes or curly ones. */
+export function readStep(reply: string): ReturnType<typeof findStep> {
+  const plain = reply.replace(/&quot;|&#34;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  return findStep(reply) ?? findStep(plain) ?? findStep(plain.replace(/[\u201c\u201d]/g, '"').replace(/\u00a0/g, " "));
+}
+function findStep(reply: string): { tool: string; args: Record<string, unknown> } | { say: string } | undefined {
   for (let start = reply.indexOf("{"); start >= 0; start = reply.indexOf("{", start + 1)) {
     let depth = 0;
     let quoted = false;

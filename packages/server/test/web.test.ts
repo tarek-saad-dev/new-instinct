@@ -282,8 +282,9 @@ describe("chat and tasks", () => {
   it("follows the provider service: what is added there can act here, by itself", async () => {
     let list: any[] = [{ name: "chatgpt", transport: "dom", available: true, supportsImages: true }, { name: "zai", transport: "dom", available: true, supportsImages: false }, { name: "groq", transport: "api", available: false, supportsImages: false }, { name: "../evil", available: true }];
     const asked: any[] = [];
-    const replies = ['{"tool":"browser_open","args":{"url":"example.com"}}', '{"say":"خلصت"}', "I am a chat model."];
-    const svc = http.createServer((req, res) => { let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => { const j = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o)); if (req.url === "/providers") return j({ ok: true, providers: list }); asked.push({ path: req.url, ...JSON.parse(raw) }); j({ ok: true, reply: replies.shift() }); }); });
+    const keys: any[] = [];
+    const replies = ['{"say":"the tool is not available"}', '{"tool":"browser_open","args":{"url":"example.com"}}', '{"say":"خلصت"}', "I am a chat model.", "Still chatting.", "And again."];
+    const svc = http.createServer((req, res) => { let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => { const j = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o)); if (req.url === "/providers") { keys.push(req.headers.authorization); return j({ ok: true, providers: list }); } if (false) return j({ ok: true, providers: list }); asked.push({ path: req.url, ...JSON.parse(raw) }); j({ ok: true, reply: replies.shift() }); }); });
     await new Promise<void>((r) => svc.listen(0, "127.0.0.1", r));
     cleanups.push(() => new Promise((r) => svc.close(r)));
     const h = await start({ env: { INSTINCT_PROVIDERS_URL: `http://127.0.0.1:${(svc.address() as { port: number }).port}` } });
@@ -304,9 +305,17 @@ describe("chat and tasks", () => {
     expect(asked[0].message.length).toBeGreaterThan(20_000);
     const id = (await h.call("tasks", { prompt: "x", model: "ai/kimi" })).body.id;
     await task(h, id, "done");
-    expect(asked[1].provider).toBe("kimi");
+    expect(asked[2].provider).toBe("kimi");
     expect((await h.call("models", { model: "ai/zai" })).body.error).toContain("cannot_act");
     expect((await h.call("state")).body.model).toBe("ai/groq");
+    // The service starts asking for a key, and one of its models takes tools itself.
+    await h.call("settings", { AI_PROVIDERS_KEY: "hub-key" });
+    list = [...list.slice(0, 3), { ...list[3], supportsTools: true, title: "Kimi K3" }];
+    await h.app.web!.hub.refresh();
+    expect(keys.at(-1)).toBe("Bearer hub-key");
+    expect((await h.call("models")).body.providers[0].models.at(-1).name).toBe("Kimi K3");
+    h.faux.setResponses([fauxAssistantMessage("ok")]);
+    expect((await h.call("models", { model: "ai/kimi" })).body).toMatchObject({ ok: true });
     // A broken answer keeps the list, and a restart starts from it.
     list = [];
     await h.app.web!.hub.refresh();
