@@ -20,7 +20,7 @@ import { Budget } from "./budget.js";
 import { Brain } from "./brain.js";
 import { WebChat } from "./chat.js";
 import { ChatGpt, DEFAULT_URL } from "./chatgpt.js";
-import { CHATGPT_SPEC, PROVIDERS, checkCustom, modelChoices, askModel, resolveAnyModel, specOf, tryModel, type ModelChoice } from "./models.js";
+import { CHATGPT_SPEC, HUB_KEY, PROVIDERS, checkCustom, modelChoices, askModel, resolveAnyModel, specOf, tryModel, type ModelChoice } from "./models.js";
 import { HUB_PREFIX, ProviderHub, hubBase, hubTitle } from "./provider-hub.js";
 import { nextPlaces, placeOf, placesGuidance, placesIn, type Place } from "./places.js";
 import { Waits, isGo, verdict, type Outcome, type WaitKind } from "./waits.js";
@@ -106,7 +106,7 @@ export function createWebApp(deps: WebDeps) {
     if (added.length) chat.add("notice", `موديلات جديدة جاهزة: ${names(added)}`);
     if (gone.length) chat.add("notice", `موديلات وقفت في الخدمة: ${names(gone)}`);
     log(`provider service: +${added.map((m) => m.name).join(",") || "-"} -${gone.map((m) => m.name).join(",") || "-"}`);
-  });
+  }, () => settings.overlay(env)[HUB_KEY]?.trim() || undefined);
   const resolve = (spec: string) => resolveAnyModel(spec, settings.get().custom, settings.overlay(env), hub.models());
   /** The model of a spec that can be used right now. */
   const usable = (spec: string) => {
@@ -127,7 +127,7 @@ export function createWebApp(deps: WebDeps) {
   const ownModels = (): Array<ModelChoice & { custom?: string; slow?: boolean; off?: boolean; hub?: boolean }> => [
     { spec: CHATGPT_SPEC, name: "ChatGPT", in: 0, out: 0, vision: true, top: true, slow: true },
     ...(hub.models().length ? [{ spec: `${HUB_PREFIX}auto`, name: hubTitle("auto"), in: 0, out: 0, vision: true, top: true, slow: true, hub: true }] : []),
-    ...hub.models().filter((m) => m.name !== "chatgpt").map((m) => ({ spec: `${HUB_PREFIX}${m.name}`, name: hubTitle(m.name), in: 0, out: 0, vision: m.vision, top: true, hub: true, ...(m.fast ? {} : { slow: true }), ...(m.available ? {} : { off: true }) })),
+    ...hub.models().filter((m) => m.name !== "chatgpt").map((m) => ({ spec: `${HUB_PREFIX}${m.name}`, name: m.title ?? hubTitle(m.name), in: 0, out: 0, vision: m.vision, top: true, hub: true, ...(m.fast ? {} : { slow: true }), ...(m.available ? {} : { off: true }) })),
     ...settings.get().custom.map((c) => ({ spec: specOf(c), name: c.name, in: c.in, out: c.out, vision: c.vision, top: true, custom: c.id, ...(c.kind === "text" ? { slow: true } : {}) })),
   ];
   let chatPlaces: Place[] = [];
@@ -202,7 +202,7 @@ export function createWebApp(deps: WebDeps) {
     return `## Models\nYou run on ${modelSpec}. A task can run on another one (task_create, model). Ready now:\n${ready.map((m) => `- ${m.spec}: ${m.name}, $${m.in}/$${m.out} per million tokens${m.vision ? ", sees pictures" : ", text only"}${"slow" in m && m.slow ? ", about 30 seconds per step" : ""}`).join("\n")}`;
   };
   const providerOf = (spec: string) => PROVIDERS.find((p) => spec.startsWith(`${p.id}/`));
-  const chatgpt = new ChatGpt(env.INSTINCT_CHATGPT_URL?.trim() || undefined);
+  const chatgpt = new ChatGpt(env.INSTINCT_CHATGPT_URL?.trim() || undefined, fetch, () => settings.overlay(env)[HUB_KEY]);
   const waitMs = (Number(env.INSTINCT_OWNER_WAIT_MIN) || 180) * 60_000;
   let takeover: Held | undefined = state.readJson<Held | null>("takeover.json", null) ?? undefined;
   const setTakeover = (t: typeof takeover): void => {

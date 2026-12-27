@@ -10,10 +10,13 @@ export interface HubModel {
   fast: boolean;
   available: boolean;
   vision: boolean;
+  /** Takes tools itself, at the service's OpenAI-compatible address. */
+  tools?: boolean;
+  title?: string;
 }
 export const HUB_PREFIX = "ai/";
 const FILE = "ai-providers.json";
-const NAME = /^[a-z0-9][a-z0-9_.-]{0,40}$/i;
+const NAME = /^[a-z0-9][a-z0-9_.:/-]{0,80}$/i;
 const NAMES: Record<string, string> = { auto: "تلقائي (أول موديل يرد)", chatgpt: "ChatGPT", zai: "GLM (Z.ai)", lumo: "Lumo (Proton)", deepseek: "DeepSeek (الموقع)", duckai: "Duck.ai", deepai: "DeepAI", grepkit: "GrepKit", iask: "iAsk", plai: "PLAI", openrouter: "OpenRouter" };
 export const hubTitle = (name: string): string => NAMES[name] ?? name.charAt(0).toUpperCase() + name.slice(1);
 
@@ -32,7 +35,7 @@ export function parseHub(body: unknown): HubModel[] | undefined {
     const name = typeof p?.name === "string" ? p.name : "";
     if (!NAME.test(name) || name === "auto" || seen.has(name)) return [];
     seen.add(name);
-    return [{ name, fast: p.transport === "api", available: p.available !== false, vision: p.supportsImages === true }];
+    return [{ name, fast: p.transport === "api", available: p.available !== false, vision: p.supportsImages === true, ...(p.supportsTools === true ? { tools: true } : {}), ...(typeof p.title === "string" && p.title.trim() ? { title: p.title.trim().slice(0, 60) } : {}) }];
   });
 }
 
@@ -45,6 +48,7 @@ export class ProviderHub {
     private readonly state: StateDir,
     readonly base: string | undefined,
     private readonly onChange: (added: HubModel[], gone: HubModel[]) => void,
+    private readonly key: () => string | undefined = () => undefined,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {
     this.list = base ? state.readJson<HubModel[]>(FILE, []) : [];
@@ -67,7 +71,7 @@ export class ProviderHub {
     if (!this.base) return false;
     let next: HubModel[] | undefined;
     try {
-      const res = await this.fetchImpl(`${this.base}/providers`, { signal: AbortSignal.timeout(15_000) });
+      const res = await this.fetchImpl(`${this.base}/providers`, { headers: this.key() ? { authorization: `Bearer ${this.key()}` } : {}, signal: AbortSignal.timeout(15_000) });
       if (res.ok) next = parseHub(await res.json());
     } catch {
       return false;

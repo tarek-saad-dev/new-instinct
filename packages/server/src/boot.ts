@@ -457,7 +457,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
   };
 
   const callModel = withTextModels(opts.streamFn ?? (streamSimple as StreamFn));
-  const keyFor = (provider: string): string | undefined => (settings && customKey(provider, settings.get().custom)) || apiKeyFor(provider, settings ? settings.overlay(baseEnv) : env);
+  const keyFor = (provider: string): string | undefined => (settings && customKey(provider, settings.get().custom, settings.overlay(baseEnv))) || apiKeyFor(provider, settings ? settings.overlay(baseEnv) : env);
   // eslint-disable-next-line prefer-const
   let runtime: AgentRuntime;
   if (settings) {
