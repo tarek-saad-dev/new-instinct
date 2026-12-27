@@ -96,12 +96,18 @@ export function createWebApp(deps: WebDeps) {
     if (taskLevels.size > 100) taskLevels.delete(taskLevels.keys().next().value!);
     return cls;
   };
+  const hasExplicitThinker = (): boolean => {
+    const t = settings.get().thinker;
+    return Boolean(t && t !== "off");
+  };
   const adaptiveReview = async (key: string, said: string, declared?: string) => {
     const cls = taskLevels.get(key);
     const asks = /[?؟]/.test(said);
-    if (cls?.shouldPostReview === "never") return { kind: "accept" as const };
-    if (cls?.shouldPostReview === "on_question_or_error" && !asks && !brain.hadErrors(key)) {
-      return { kind: "accept" as const };
+    if (!hasExplicitThinker()) {
+      if (cls?.shouldPostReview === "never") return { kind: "accept" as const };
+      if (cls?.shouldPostReview === "on_question_or_error" && !asks && !brain.hadErrors(key)) {
+        return { kind: "accept" as const };
+      }
     }
     return profiler.measure("brainReview", cls?.level ?? "default", () => brain.review(key, said, declared));
   };
@@ -118,7 +124,7 @@ export function createWebApp(deps: WebDeps) {
         if (!isGo(order)) brain.add(key, order);
       } else {
         const cls = classifyAndTrack(key, order);
-        brain.begin(key, order, before, undefined, { allowLazyPlan: cls.level === "L3" });
+        brain.begin(key, order, before, undefined, { allowLazyPlan: hasExplicitThinker() || cls.level === "L3" });
       }
     },
     review: (key, said) => (phoneHeld?.key === key || takeover?.key === key || pc.held?.key === key ? Promise.resolve({ kind: "accept" as const }) : adaptiveReview(key, said)),
@@ -263,12 +269,12 @@ export function createWebApp(deps: WebDeps) {
       if (first || !brain.has(key)) {
         const fullOrder = first ? order : task.messages.filter((m) => m.from === "owner").map((m) => m.text).join("\n");
         cls = classifyAndTrack(key, fullOrder);
-        brain.begin(key, fullOrder, "", first ? undefined : task.plan, { allowLazyPlan: cls.level === "L3" });
+        brain.begin(key, fullOrder, "", first ? undefined : task.plan, { allowLazyPlan: hasExplicitThinker() || cls.level === "L3" });
       } else if (!isGo(order) && !order.startsWith("The ")) {
         brain.add(key, order);
       }
-      if (cls?.shouldPrePlan) {
-        await profiler.measure("brainPlan", `${cls.level}:${task.id}`, () => brain.plan(key));
+      if (hasExplicitThinker() || cls?.shouldPrePlan) {
+        await profiler.measure("brainPlan", `${cls?.level ?? "explicit"}:${task.id}`, () => brain.plan(key));
       }
     },
     review: (task, said, declared) => adaptiveReview(taskKey(task.id), said, declared),
