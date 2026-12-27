@@ -5,7 +5,8 @@ import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { resolveModel } from "@open-instinct/core";
 import { Type } from "typebox";
 import { ChatGpt, DEFAULT_URL } from "./chatgpt.js";
-import { TEXT_API } from "./text-agent.js";
+import { HUB_PREFIX, hubBase, hubTitle, type HubModel } from "./provider-hub.js";
+import { TEXT_API, readStep, renderStep } from "./text-agent.js";
 
 /** Providers offered, the variable their key is saved under, and where the owner gets one. */
 export const PROVIDERS = [
@@ -60,12 +61,19 @@ const customProvider = (id: string): string => `custom-${id}`;
 export const specOf = (c: CustomModel): string => `${customProvider(c.id)}/${c.modelId}`;
 
 /** Every spec the owner can name: the catalog, what they added, and their ChatGPT service. */
-export function resolveAnyModel(spec: string, custom: readonly CustomModel[], env: NodeJS.ProcessEnv): Model<any> {
+export function resolveAnyModel(spec: string, custom: readonly CustomModel[], env: NodeJS.ProcessEnv, hub: readonly HubModel[] = []): Model<any> {
   const made = (c: { name: string; modelId: string; url: string; provider: string; kind: CustomModel["kind"]; in: number; out: number; vision: boolean }): Model<any> => ({
     id: c.modelId, name: c.name, api: c.kind === "text" ? TEXT_API : "openai-completions", provider: c.provider, baseUrl: c.url, reasoning: false,
     input: c.vision ? ["text", "image"] : ["text"], cost: { input: c.in, output: c.out, cacheRead: c.in, cacheWrite: c.in }, contextWindow: 128_000, maxTokens: 8192,
   }) as Model<any>;
   if (spec === CHATGPT_SPEC) return made({ name: "ChatGPT", modelId: "web", url: env.INSTINCT_CHATGPT_URL?.trim() || DEFAULT_URL, provider: "chatgpt", kind: "text", in: 0, out: 0, vision: true });
+  if (spec.startsWith(HUB_PREFIX)) {
+    const base = hubBase(env, env.INSTINCT_CHATGPT_URL?.trim() || DEFAULT_URL);
+    if (!base) throw new Error("the provider service is not set");
+    const name = spec.slice(HUB_PREFIX.length);
+    // One that left the list still resolves: its calls say what is wrong, and a restart does not fail over it.
+    return made({ name: hubTitle(name), modelId: name, url: `${base}/chat#${name}`, provider: "ai", kind: "text", in: 0, out: 0, vision: name === "auto" || hub.find((m) => m.name === name)?.vision === true });
+  }
   const own = custom.find((c) => specOf(c) === spec);
   if (own) return made({ ...own, provider: customProvider(own.id) });
   if (spec.startsWith("custom-")) throw new Error("this model was removed");
@@ -115,6 +123,17 @@ export async function tryModel(streamFn: StreamFn, model: Model<any>, apiKey: st
   const signal = AbortSignal.timeout(seconds * 1000);
   const hide = (t: string): string => (apiKey ? t.split(apiKey).join("…") : t).replace(/\b(sk|key|AIza|xai|gsk)[-_A-Za-z0-9*]{8,}/g, "…").slice(0, 240);
   try {
+    if (model.api === TEXT_API) {
+      // As long as a real step, and it must come back as one: a service that chats well may still not be able to act.
+      const filler = Array.from({ length: 330 }, (_, i) => `- Rule ${i}: note ${i * 7} is kept for later reading, it changes nothing in this step at all.`).join("\n");
+      const { text } = renderStep([
+        { role: "system", content: filler, toolsAdded: [{ name: "browser_open", description: "Open an address in the browser.", parameters: Type.Object({ url: Type.String() }) }], timestamp: 1 },
+        { role: "user", content: "Open example.com", timestamp: 1 },
+      ] as never);
+      const reply = await new ChatGpt(model.baseUrl, fetch, apiKey).ask(text, undefined, signal);
+      const step = readStep(reply);
+      return step && "tool" in step && step.tool === "browser_open" ? undefined : `cannot_act: ${hide(reply)}`;
+    }
     const timestamp = Date.now();
     const context = {
       messages: [

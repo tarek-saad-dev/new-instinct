@@ -44,3 +44,5 @@ dc exec -T desktop pgrep -f user-data-dir >/dev/null && echo "PASS chromium runn
 dc exec -T agent node -e '
 fetch(process.env.INSTINCT_CHATGPT_URL||"https://ai-providers.drvotech.com/api/v1/chatgpt/chat",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({message:"Reply with the single word: ready"}),signal:AbortSignal.timeout(100000)})
 .then(async r=>{const b=await r.json();console.log(b.ok&&b.reply?"INFO ChatGPT answers through its service":"INFO ChatGPT service refused: "+r.status+" "+String(b.error).slice(0,120))}).catch(e=>console.log("INFO ChatGPT service not reachable: "+(e.cause?.code||e.name)))' || true
+dc exec -T agent node -e '
+fetch("https://ai-providers.drvotech.com/api/v1/providers",{signal:AbortSignal.timeout(15000)}).then(r=>r.json()).then(b=>console.log("INFO provider service offers: "+b.providers.filter(p=>p.available).map(p=>p.name).join(" "))).catch(e=>console.log("INFO provider list not reachable: "+e.name))' || true

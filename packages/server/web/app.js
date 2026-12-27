@@ -126,11 +126,11 @@ async function smaller(file) {
   throw new Error("الصورة كبيرة قوي");
 }
 let MODELS;
-async function loadModels() { MODELS = await api("models"); return MODELS; }
+async function loadModels() { const version = S?.modelsVersion; MODELS = await api("models"); MODELS.version = version; return MODELS; }
 const modelName = (spec) => MODELS?.providers.flatMap((p) => p.models).find((m) => m.spec === spec)?.name.replace(/^[^:]+: /, "") || spec.split("/").pop();
 /** Who answers: the agent on one of the models that have a key, or ChatGPT, which only talks. */
 function fillReply(to) {
-  const ready = (MODELS?.providers || []).filter((p) => p.hasKey), known = ready.flatMap((p) => p.models.filter((m) => m.top || m.spec === S.model));
+  const ready = (MODELS?.providers || []).filter((p) => p.hasKey), known = ready.flatMap((p) => p.models.filter((m) => !m.off && (m.top || m.spec === S.model)));
   if (!known.some((m) => m.spec === S.model)) known.unshift({ spec: S.model, name: modelName(S.model) });
   to.replaceChildren(h("optgroup", { label: "بينفذ" }, known.map((m) => h("option", { value: m.spec }, m.name.replace(/^[^:]+: /, ""))), h("option", { value: "more" }, "موديلات تانية…")));
   to.value = S.model;
@@ -140,7 +140,7 @@ function modelPick(id, chosen = "", onchange) {
   const el = h("select", { id, onchange: () => onchange?.(el.value) });
   const fill = () => {
     const ready = (MODELS?.providers || []).filter((p) => p.hasKey);
-    el.replaceChildren(h("option", { value: "" }, "الموديل الحالي"), ...ready.map((p) => h("optgroup", { label: p.name }, p.models.filter((m) => m.top || m.spec === chosen).map((m) => h("option", { value: m.spec }, m.name.replace(/^[^:]+: /, ""))))));
+    el.replaceChildren(h("option", { value: "" }, "الموديل الحالي"), ...ready.map((p) => h("optgroup", { label: p.name }, p.models.filter((m) => !m.off && (m.top || m.spec === chosen)).map((m) => h("option", { value: m.spec }, m.name.replace(/^[^:]+: /, ""))))));
     if (chosen && ![...el.options].some((o) => o.value === chosen)) el.append(h("option", { value: chosen }, chosen));
     el.value = chosen;
   };
@@ -166,6 +166,7 @@ async function useModel(spec) {
 }
 function modelError(m) {
   if (/verification|captcha/i.test(m)) return "ChatGPT طالب تأكيد إنك مش روبوت، فالخدمة واقفة. فضلنا على الموديل القديم.";
+  if (/cannot_act/.test(m)) return "الموديل ده بيرد بس مش بيعرف ينفذ خطوات. فضلنا على الموديل القديم.";
   if (/no_key/.test(m)) return "ضيف مفتاح الشركة دي الأول من الإعدادات.";
   const why = m.replace(/^model_failed: /, "");
   if (/401|403|invalid.*key|incorrect.*key|unauthori|authentication/i.test(why)) return "المفتاح غلط أو مش مفعّل. فضلنا على الموديل القديم.";
@@ -174,15 +175,15 @@ function modelError(m) {
 }
 /** The owner's ChatGPT service and every model they add by address. */
 function ownModels(p, draw) {
-  const price = (m) => m.slow ? "حوالي 30 ثانية للخطوة" : m.in || m.out ? `$${m.in} / $${m.out}` : "من غير سعر";
-  const list = h("div", { class: "models" }, p.models.map((m) => h("div", { class: "own" }, h("button", { type: "button", class: `model${m.spec === MODELS.current ? " on" : ""}`, "aria-pressed": String(m.spec === MODELS.current), onclick: async (e) => { if (m.spec === MODELS.current) return; const b = e.currentTarget; b.disabled = true; await useModel(m.spec); draw(p.id); } }, h("bdi", {}, m.name), h("span", { class: "hint" }, h("bdi", {}, price(m)), m.vision ? "" : " · مابيشوفش صور")),
+  const price = (m) => m.off ? "مش متاح في الخدمة (ناقص مفتاح)" : m.hub && !m.slow ? "سريع" : m.slow ? "حوالي 30 ثانية للخطوة" : m.in || m.out ? `$${m.in} / $${m.out}` : "من غير سعر";
+  const list = h("div", { class: "models" }, p.models.map((m) => h("div", { class: "own" }, h("button", { type: "button", class: `model${m.spec === MODELS.current ? " on" : ""}`, disabled: m.off, "aria-pressed": String(m.spec === MODELS.current), onclick: async (e) => { if (m.spec === MODELS.current) return; const b = e.currentTarget; b.disabled = true; await useModel(m.spec); draw(p.id); } }, h("bdi", {}, m.name), h("span", { class: "hint" }, h("bdi", {}, price(m)), m.vision ? "" : " · مابيشوفش صور")),
     m.custom && h("button", { type: "button", class: "quiet bad", onclick: async () => { if (!confirm(`تمسح ${m.name}؟`)) return; try { await api(`models/custom/${m.custom}/delete`, {}); await loadModels(); draw(p.id); } catch (x) { toast(/in_use/.test(x.message) ? "شغال دلوقتي. اختار موديل تاني الأول." : x.message); } } }, "امسح"))));
   const f = (id, label, a = {}) => [h("label", { for: id }, label), h("input", { id, autocomplete: "off", ...a })];
   const kind = h("select", { id: "mk", onchange: () => { api_only.hidden = kind.value === "text"; } }, h("option", { value: "openai" }, "API متوافق مع OpenAI"), h("option", { value: "text" }, "خدمة نص (زي خدمة ChatGPT بتاعتك)"));
   const api_only = h("div", {}, ...f("mm", "اسم الموديل في الـAPI", { dir: "ltr", placeholder: "qwen3-max" }), h("div", { class: "two" }, h("div", {}, ...f("mi", "سعر الداخل لكل مليون token", { type: "number", min: 0, step: "any", dir: "ltr" })), h("div", {}, ...f("mo", "سعر الخارج", { type: "number", min: 0, step: "any", dir: "ltr" }))));
   const see = h("input", { type: "checkbox", id: "mv" });
   const v = (id) => document.getElementById(id).value;
-  return h("details", { class: "panel", open: true }, h("summary", {}, p.name), list,
+  return h("details", { class: "panel", open: true }, h("summary", {}, p.name), h("p", { class: "hint" }, "القايمة دي بتتحدث لوحدها من خدمة ai-providers. أي موديل تضيفه هناك بيظهر هنا خلال دقيقة."), list,
     h("details", { style: "margin-top:12px" }, h("summary", {}, "ضيف موديل"), h("form", { onsubmit: act(async (e) => {
       e.preventDefault();
       await api("models/custom", { name: v("mn"), kind: kind.value, url: v("mu"), modelId: v("mm"), key: v("mkey"), in: v("mi"), out: v("mo"), vision: see.checked });
@@ -612,7 +613,12 @@ async function settingsView(root) {
 
 async function refresh() {
   clearTimeout(timer);
-  try { S = await api("state"); paint(); } catch (e) { if (e.message === "signed out") return; }
+  try {
+    S = await api("state");
+    // The list of models changed on the server: read it again and refill what shows it.
+    if (MODELS && MODELS.version !== S.modelsVersion) { await loadModels().catch(() => {}); const to = document.getElementById("to"); if (to) fillReply(to); }
+    paint();
+  } catch (e) { if (e.message === "signed out") return; }
   const quick = S && (S.chat.busy || S.tasks.some((t) => t.status === "running"));
   timer = setTimeout(refresh, document.hidden ? 15000 : quick ? 1500 : 4000);
 }

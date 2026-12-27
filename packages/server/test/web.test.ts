@@ -55,7 +55,7 @@ async function start(opts: { dir?: string; env?: NodeJS.ProcessEnv; other?: (mod
   models.setProvider(faux.provider);
   const app: BootResult = await boot(
     {
-      INSTINCT_WEB: "1", INSTINCT_SETUP_CODE: CODE, INSTINCT_INSECURE_COOKIE: "1", INSTINCT_DATA_DIR: dir, INSTINCT_OWNER_NAME: "Tarek", INSTINCT_COMPUTER: "none", INSTINCT_THINKER: "off",
+      INSTINCT_WEB: "1", INSTINCT_SETUP_CODE: CODE, INSTINCT_INSECURE_COOKIE: "1", INSTINCT_DATA_DIR: dir, INSTINCT_OWNER_NAME: "Tarek", INSTINCT_COMPUTER: "none", INSTINCT_THINKER: "off", INSTINCT_PROVIDERS_URL: "off",
       INSTINCT_CHAT_TOKEN: "legacy", INSTINCT_MODEL: "faux/faux-1", INSTINCT_SKILLS_DIR: join(dir, "none"), INSTINCT_DESKTOP_URL: desktop.url, INSTINCT_DESKTOP_TOKEN: "dtok", INSTINCT_VNC_PASSWORD: "v", INSTINCT_PHONE_URL: desktop.url, INSTINCT_PHONE_TOKEN: "dtok", ...opts.env,
     },
     { model: faux.getModel("faux-1"), streamFn: ((model: any, context: any, options: any) => {
@@ -277,6 +277,40 @@ describe("chat and tasks", () => {
     const lines = await until(async () => { const c = (await h.call("state")).body.chat; return !c.busy && c.lines; });
     expect(first).toContain("[Plan for this order]");
     expect(lines.filter((l: any) => l.from !== "notice").map((l: any) => l.text)).toEqual(["نزل الملف", "خلصت"]);
+  });
+
+  it("follows the provider service: what is added there can act here, by itself", async () => {
+    let list: any[] = [{ name: "chatgpt", transport: "dom", available: true, supportsImages: true }, { name: "zai", transport: "dom", available: true, supportsImages: false }, { name: "groq", transport: "api", available: false, supportsImages: false }, { name: "../evil", available: true }];
+    const asked: any[] = [];
+    const replies = ['{"tool":"browser_open","args":{"url":"example.com"}}', '{"say":"خلصت"}', "I am a chat model."];
+    const svc = http.createServer((req, res) => { let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => { const j = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o)); if (req.url === "/providers") return j({ ok: true, providers: list }); asked.push({ path: req.url, ...JSON.parse(raw) }); j({ ok: true, reply: replies.shift() }); }); });
+    await new Promise<void>((r) => svc.listen(0, "127.0.0.1", r));
+    cleanups.push(() => new Promise((r) => svc.close(r)));
+    const h = await start({ env: { INSTINCT_PROVIDERS_URL: `http://127.0.0.1:${(svc.address() as { port: number }).port}` } });
+    await h.call("setup", { code: CODE, password: PASSWORD });
+    const mine = async () => (await h.call("models")).body.providers[0].models.map((m: any) => `${m.spec}${m.off ? " off" : ""}`);
+    await until(async () => (await mine()).length > 1);
+    expect(await mine()).toEqual(["chatgpt/web", "ai/auto", "ai/zai", "ai/groq off"]);
+    const v = (await h.call("state")).body.modelsVersion;
+    // The owner adds one and gives another its key.
+    list = [...list.slice(0, 2), { ...list[2], available: true }, { name: "kimi", transport: "dom", available: true, supportsImages: true }];
+    await h.app.web!.hub.refresh();
+    expect(await mine()).toEqual(["chatgpt/web", "ai/auto", "ai/zai", "ai/groq", "ai/kimi"]);
+    const s = (await h.call("state")).body;
+    expect(s.modelsVersion).toBe(v + 1);
+    expect(s.chat.lines.at(-1)).toMatchObject({ from: "notice", text: "موديلات جديدة جاهزة: Groq، Kimi" });
+    expect((await h.call("models", { model: "ai/groq" })).body).toMatchObject({ ok: true });
+    expect(asked[0]).toMatchObject({ path: "/chat", provider: "groq" });
+    expect(asked[0].message.length).toBeGreaterThan(20_000);
+    const id = (await h.call("tasks", { prompt: "x", model: "ai/kimi" })).body.id;
+    await task(h, id, "done");
+    expect(asked[1].provider).toBe("kimi");
+    expect((await h.call("models", { model: "ai/zai" })).body.error).toContain("cannot_act");
+    expect((await h.call("state")).body.model).toBe("ai/groq");
+    // A broken answer keeps the list, and a restart starts from it.
+    list = [];
+    await h.app.web!.hub.refresh();
+    expect(await mine()).toHaveLength(5);
   });
 
   it("asks ChatGPT from the chat and from the agent", async () => {
