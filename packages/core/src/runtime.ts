@@ -88,7 +88,7 @@ export interface RuntimeDeps {
   /** Words to add to a tool's result, from whoever watches over the work. */
   afterTool?: (conversationKey: string, toolName: string, args: unknown, isError: boolean, content: unknown, signal?: AbortSignal) => Promise<string | undefined>;
   /** Why a tool is closed for this conversation right now, told to the model; undefined: open. */
-  refuseTool?: (conversationKey: string, toolName: string) => string | undefined;
+  refuseTool?: (conversationKey: string, toolName: string, args?: unknown) => string | undefined;
   /** The owner turned confirmations off for their own conversations. Paying from a wallet still asks. */
   autoApprove?: () => boolean;
   /** The model of one conversation, when it has its own. */
@@ -806,7 +806,7 @@ export class AgentRuntime {
       if (limit) return { block: true, reason: limit };
     }
 
-    const closed = this.deps.refuseTool?.(conv.key, toolName);
+    const closed = this.deps.refuseTool?.(conv.key, toolName, args);
     if (closed) return { block: true, reason: closed };
 
     const decision = policy.evaluate(principal, meta, args);
