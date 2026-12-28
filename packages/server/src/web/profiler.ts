@@ -119,6 +119,9 @@ export interface LlmLiveHooks {
       actualProvider?: string;
       actualModel?: string;
       fallbackReason?: string;
+      tokensIn?: number;
+      tokensOut?: number;
+      costUsd?: number;
       toolCalls: Array<{ name: string; arguments: unknown }>;
       error?: string;
     },
@@ -337,6 +340,9 @@ export class LatencyProfiler {
               durationMs: totalMs,
               ...(ttftMs !== undefined ? { ttftMs: Math.round(ttftMs) } : {}),
               ...respMeta,
+              ...(typeof msg.usage?.input === "number" ? { tokensIn: msg.usage.input } : {}),
+              ...(typeof msg.usage?.output === "number" ? { tokensOut: msg.usage.output } : {}),
+              ...(typeof (msg.usage as any)?.cost?.total === "number" ? { costUsd: (msg.usage as any).cost.total } : {}),
               toolCalls,
               ...(!ok && (msg as any).errorMessage ? { error: String((msg as any).errorMessage).slice(0, 140) } : {}),
             });
