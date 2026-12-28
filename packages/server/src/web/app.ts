@@ -37,6 +37,7 @@ import { DurableStore } from "./durable-store.js";
 import { BackupManager } from "./backup-manager.js";
 import { ProjectStore, type ProjectStatus } from "./projects.js";
 import { AssetVault, assetVaultTools, type AssetClass, type AssetScope } from "./asset-vault.js";
+import { ProjectContextEngine } from "./project-context.js";
 import { ResourceLeaseManager } from "./resource-leases.js";
 import { ActionLedger, buildIdempotencyKey, isSideEffectTool } from "./action-ledger.js";
 import { buildIdentityAnchor, ScopedMemoryStore } from "./scoped-memory.js";
@@ -568,6 +569,7 @@ export function createWebApp(deps: WebDeps) {
     },
     ...(Number(env.INSTINCT_TASK_TIMEOUT_MIN) ? { timeoutMs: Number(env.INSTINCT_TASK_TIMEOUT_MIN) * 60_000 } : {}),
   });
+  const projectContext = new ProjectContextEngine(projects, scopedMemory, assetVault, tasks, leases);
   const hotPath = new HotPathEngine(state, profiler, fetch, settings.overlay(env), {
     listTasks: () => tasks.list(),
     canUseBrowser: () => !leases.isHeldByHuman("browser"),
@@ -1080,6 +1082,10 @@ export function createWebApp(deps: WebDeps) {
             const sinceId = url.searchParams.get("sinceId") ? Number(url.searchParams.get("sinceId")) : undefined;
             return json(res, 200, { events: projects.listEvents(pr.id, { sinceId, limit: Number(url.searchParams.get("limit") || 50) }) });
           }
+          if (parts[2] === "context") {
+            const ctxSnap = projectContext.buildContext(pr.id);
+            return json(res, ctxSnap ? 200 : 404, ctxSnap ?? { error: "project not found" });
+          }
           if (parts[2] === "whats-new") {
             const wn = projects.whatsNew(pr.id);
             const pTasks = tasks.list().filter((t) => (t.projectId || "general") === pr.id);
@@ -1134,6 +1140,20 @@ export function createWebApp(deps: WebDeps) {
           }
           if (verb === "read") {
             return json(res, 200, { ok: true, cursor: projects.markRead(pid) });
+          }
+          if (verb === "continue") {
+            const cRes = projectContext.executeContinue(pid, {
+              conversationId: str(body.conversationId) || chat.conversationId,
+              actor: str(body.actor) || "owner",
+            });
+            return json(res, cRes.ok ? 200 : 404, cRes);
+          }
+          if (verb === "command") {
+            const cmdRes = projectContext.handleCommand(str(body.text), pid, {
+              conversationId: str(body.conversationId) || chat.conversationId,
+              actor: str(body.actor) || "owner",
+            });
+            return json(res, 200, cmdRes);
           }
           if (verb === "state" || verb === "update") {
             try {
@@ -1218,6 +1238,17 @@ export function createWebApp(deps: WebDeps) {
             if (phoneHeld && !leases.isHeldByHuman("phone")) setPhoneHeld(undefined);
             const activeTakeoverForTask = Boolean((phoneHeld?.key && leases.isHeldByHuman("phone")) || (takeover?.key && leases.isHeldByHuman("browser")) || pc.held?.key);
             if (!chat.busy && !activeTakeoverForTask && body.bypassHotPath !== true) {
+              const pCmd = projectContext.handleCommand(orderText, chat.projectId, {
+                conversationId: chat.conversationId,
+                actor: "owner",
+              });
+              if (pCmd.matched && pCmd.reply && (pCmd.command !== "continue" || pCmd.data?.executed || pCmd.data?.alreadyRunning || pCmd.data?.waitingForOwner)) {
+                const cmdTrace = live.recordHotPath(chat.key, `project:${pCmd.command}`, orderText.slice(0, 90), pCmd.ms);
+                chat.add("owner", orderText);
+                chat.add("agent", pCmd.reply, undefined, cmdTrace);
+                profiler.record({ stage: "ack", ms: performance.now() - ackT0, label: `project:${pCmd.command}`, ok: true });
+                return json(res, 200, { ok: true, hotPath: true, projectCommand: pCmd.command, ms: pCmd.ms });
+              }
               const hp = await hotPath.tryExecute(orderText, str(body.businessId) || "default");
               if (hp.matched && hp.reply) {
                 const hpTrace = live.recordHotPath(chat.key, hp.skillId || "hot-path", orderText.slice(0, 90), hp.totalMs);
