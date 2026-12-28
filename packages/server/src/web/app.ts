@@ -28,7 +28,7 @@ import { McpHub } from "./mcp-hub.js";
 import { PcHub } from "./pc.js";
 import { EDITABLE_KEYS, type McpServerConfig, type SettingsStore } from "./settings.js";
 import { TaskRunner, taskIdOf, taskKey } from "./tasks.js";
-import { LatencyProfiler } from "./profiler.js";
+import { LatencyProfiler, type LlmLiveHooks } from "./profiler.js";
 import { HotPathEngine, type HotPathSkill, type HotPathSkillKind, type SkillRisk, type SkillStatus } from "./hot-path.js";
 import { classifyTask, type TaskClassification } from "./task-classifier.js";
 import { LoopGuard } from "./loop-guard.js";
@@ -37,6 +37,7 @@ import { ResourceLeaseManager } from "./resource-leases.js";
 import { ActionLedger } from "./action-ledger.js";
 import { buildIdentityAnchor, ScopedMemoryStore } from "./scoped-memory.js";
 import { SubtaskStore } from "./long-task-scheduler.js";
+import { describeToolAction, LiveActivityTracker } from "./live-activity.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -103,13 +104,91 @@ export function createWebApp(deps: WebDeps) {
   const scopedMemory = new ScopedMemoryStore(durable);
   const subtasks = new SubtaskStore(durable);
   const loopGuard = new LoopGuard(profiler);
+  const live = new LiveActivityTracker();
+  const llmLiveHooks: LlmLiveHooks = {
+    onStart: (info) => {
+      const key = live.currentRunningKey() ?? chat.key;
+      const visionMode = info.hasImage
+        ? "vision"
+        : info.visionReason === "skipped_dom_sufficient"
+          ? "dom_only"
+          : "text_only";
+      const toolsScoped =
+        info.scopedFromTools && info.scopedFromTools > info.toolCount
+          ? `${info.toolCount}/${info.scopedFromTools} أداة`
+          : `${info.toolCount} أداة`;
+      const step = live.addStep(key, {
+        kind: "llm",
+        status: "running",
+        title: info.hasImage ? "بيحلل الشاشة وياخد قرار" : "بيفكر وياخد القرار الجاي",
+        model: info.modelLabel.split("/").pop() || info.modelLabel,
+        visionMode,
+        toolsScoped,
+        phase: info.hasImage ? "بيحلل الصورة ويقرر الخطوة الجاية…" : "بيسأل الموديل عشان يقرر الخطوة الجاية…",
+      });
+      return `${key}::${step.id}`;
+    },
+    onHeaders: (token, meta) => {
+      const sep = token.indexOf("::");
+      if (sep < 0) return;
+      const key = token.slice(0, sep);
+      const stepId = token.slice(sep + 2);
+      const label = meta.actualModel || meta.actualProvider;
+      live.updateStep(key, stepId, {
+        ...(meta.actualProvider ? { provider: meta.actualProvider } : {}),
+        ...(meta.actualModel ? { model: meta.actualModel } : {}),
+        ...(meta.fallbackReason ? { fallbackReason: meta.fallbackReason } : {}),
+        ...(label ? { phase: `بيسأل ${label}…` } : {}),
+      });
+    },
+    onDone: (token, info) => {
+      const sep = token.indexOf("::");
+      if (sep < 0) return;
+      const key = token.slice(0, sep);
+      const stepId = token.slice(sep + 2);
+      const decision = !info.ok
+        ? info.error || "فشل استدعاء الموديل"
+        : info.toolCalls.length > 0
+          ? `قرّر: ${info.toolCalls
+              .map((tc) => {
+                const d = describeToolAction(tc.name, tc.arguments);
+                return d.detail ? `${d.done} (${d.detail})` : d.done;
+              })
+              .join(" ثم ")}`
+          : "قرّر يكتب الرد النهائي";
+      live.updateStep(key, stepId, {
+        status: info.ok ? "done" : "error",
+        durationMs: info.durationMs,
+        ...(info.ttftMs !== undefined ? { ttftMs: info.ttftMs } : {}),
+        ...(info.actualProvider ? { provider: info.actualProvider } : {}),
+        ...(info.actualModel ? { model: info.actualModel } : {}),
+        ...(info.fallbackReason ? { fallbackReason: info.fallbackReason } : {}),
+        decision,
+        phase: info.toolCalls.length > 0 ? "بينفذ القرار…" : "جهّز الرد النهائي",
+      });
+      // Immediately open the live "running" tool step so the UI shows what's happening NOW!
+      if (info.ok && info.toolCalls.length > 0) {
+        const first = info.toolCalls[0]!;
+        live.startTool(key, first.name, first.arguments);
+      }
+    },
+  };
   const taskLevels = new Map<string, TaskClassification>();
   const classifyAndTrack = (key: string, order: string): TaskClassification => {
     const t0 = performance.now();
     const cls = classifyTask(order);
-    profiler.record({ stage: "classify", ms: performance.now() - t0, label: `${cls.level}:${cls.risk}`, ok: true });
+    const ms = Math.round(performance.now() - t0);
+    profiler.record({ stage: "classify", ms, label: `${cls.level}:${cls.risk}`, ok: true });
     taskLevels.set(key, cls);
     if (taskLevels.size > 100) taskLevels.delete(taskLevels.keys().next().value!);
+    live.startRun(key, "بيحلل الطلب ويجهّز الخطوات…", cls.level);
+    live.addStep(key, {
+      kind: "classify",
+      status: "done",
+      title: `تصنيف الطلب (${cls.level})`,
+      decision: cls.level === "L3" ? "مهمة معقدة — تخطيط كامل" : cls.level === "L2" ? "تنفيذ خطوات متتالية" : "تنفيذ مباشر سريع",
+      durationMs: ms,
+    });
     return cls;
   };
   const hasExplicitThinker = (): boolean => {
@@ -125,7 +204,18 @@ export function createWebApp(deps: WebDeps) {
         return { kind: "accept" as const };
       }
     }
-    return profiler.measure("brainReview", cls?.level ?? "default", () => brain.review(key, said, declared));
+    const st = live.addStep(key, { kind: "brain", status: "running", title: "مراجعة جودة الرد", phase: "بيراجع النتيجة قبل ما يعرضها…" });
+    try {
+      const verdictRes = await profiler.measure("brainReview", cls?.level ?? "default", () => brain.review(key, said, declared));
+      live.updateStep(key, st.id, {
+        status: "done",
+        decision: verdictRes.kind === "accept" ? "النتيجة تمام" : verdictRes.kind === "go" ? "محتاج خطوة إضافية" : "محتاج يسألك",
+      });
+      return verdictRes;
+    } catch (err) {
+      live.updateStep(key, st.id, { status: "error", decision: (err as Error).message.slice(0, 100) });
+      throw err;
+    }
   };
   type Held = { key?: string; reason: string; at?: number };
   const idle = (key: string): void => {
@@ -144,6 +234,7 @@ export function createWebApp(deps: WebDeps) {
       }
     },
     review: (key, said) => (phoneHeld?.key === key || takeover?.key === key || pc.held?.key === key ? Promise.resolve({ kind: "accept" as const }) : adaptiveReview(key, said)),
+    finish: (key, status) => live.finishRun(key, status),
   });
   const waits = new Waits();
   let modelSpec = deps.modelSpec;
@@ -309,7 +400,14 @@ export function createWebApp(deps: WebDeps) {
         brain.add(key, order);
       }
       if (hasExplicitThinker() || cls?.shouldPrePlan) {
-        await profiler.measure("brainPlan", `${cls?.level ?? "explicit"}:${task.id}`, () => brain.plan(key));
+        const pst = live.addStep(key, { kind: "brain", status: "running", title: "تخطيط المهمة (Deep Planner)", phase: "بيجهّز خطة التنفيذ…" });
+        try {
+          await profiler.measure("brainPlan", `${cls?.level ?? "explicit"}:${task.id}`, () => brain.plan(key));
+          live.updateStep(key, pst.id, { status: "done", decision: "الخطة جاهزة للتنفيذ" });
+        } catch (err) {
+          live.updateStep(key, pst.id, { status: "error", decision: (err as Error).message.slice(0, 100) });
+          throw err;
+        }
       }
     },
     review: (task, said, declared) => adaptiveReview(taskKey(task.id), said, declared),
@@ -317,6 +415,7 @@ export function createWebApp(deps: WebDeps) {
     placesFor: (key) => (key === chat.key ? chatPlaces : undefined),
     checkModel: (spec) => void usable(spec),
     onSettled: (t) => {
+      live.finishRun(taskKey(t.id), t.status === "done" ? "done" : t.status === "waiting" ? "waiting" : "failed");
       if (t.status === "done" || t.status === "failed" || t.status === "waiting") chat.add("notice", `${t.status}|${t.id}|${t.title}`);
     },
     ...(Number(env.INSTINCT_TASK_TIMEOUT_MIN) ? { timeoutMs: Number(env.INSTINCT_TASK_TIMEOUT_MIN) * 60_000 } : {}),
@@ -533,8 +632,8 @@ export function createWebApp(deps: WebDeps) {
       model: modelSpec,
       hasKey: !providerOf(modelSpec) || Boolean(deps.apiKeyFor(providerOf(modelSpec)!.id)),
       modelsVersion: hub.version,
-      chat: { lines: chat.lines(), busy: chat.busy, waiting: Boolean(waits.get(chat.key)) },
-      tasks: tasks.list().map((t) => ({ id: t.id, title: t.title, status: t.status, waitingFor: t.waitingFor, model: t.model, createdAt: t.createdAt, finishedAt: t.finishedAt, createdBy: t.createdBy, last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined })).reverse(),
+      chat: { lines: chat.lines(), busy: chat.busy, waiting: Boolean(waits.get(chat.key)), key: chat.key, live: live.get(chat.key) ?? null },
+      tasks: tasks.list().map((t) => ({ id: t.id, title: t.title, businessId: t.businessId, priority: t.priority, progressPct: t.progressPct, status: t.status, waitingFor: t.waitingFor, model: t.model, createdAt: t.createdAt, finishedAt: t.finishedAt, createdBy: t.createdBy, last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined })).reverse(),
       approvals: approvals.pending().map((a) => ({ token: a.token, summary: a.summary, tool: a.toolName, task: taskIdOf(a.conversationKey), createdAt: a.createdAt, expiresAt: a.expiresAt })),
       desktop: desktop ? { online: mode?.mode !== undefined, mode: mode?.mode, reason: takeover?.reason, task: takeover?.key ? taskIdOf(takeover.key) : undefined, holder: holder ? taskIdOf(holder) ?? "chat" : undefined } : undefined,
       phone: phone
@@ -647,8 +746,9 @@ export function createWebApp(deps: WebDeps) {
             if (!chat.busy && !activeTakeoverForTask && body.bypassHotPath !== true) {
               const hp = await hotPath.tryExecute(orderText, str(body.businessId) || "default");
               if (hp.matched && hp.reply) {
+                const hpTrace = live.recordHotPath(chat.key, hp.skillId || "hot-path", orderText.slice(0, 90), hp.totalMs);
                 chat.add("owner", orderText);
-                chat.add("agent", hp.reply);
+                chat.add("agent", hp.reply, undefined, hpTrace);
                 profiler.record({ stage: "ack", ms: performance.now() - ackT0, label: "chat:hot-path", ok: true });
                 return json(res, 200, { ok: true, hotPath: true, skillId: hp.skillId, autoMatched: hp.autoMatched, ms: hp.totalMs });
               }
@@ -726,6 +826,12 @@ export function createWebApp(deps: WebDeps) {
           hotPath.register(skill);
           return json(res, 200, { ok: true, skill });
         }
+        case "GET live":
+          if (parts[1] === "stream") {
+            live.subscribe(res);
+            return true;
+          }
+          return json(res, 200, { active: live.allActive() });
         case "GET leases":
           return json(res, 200, leases.snapshot());
         case "GET ledger": {
@@ -819,7 +925,7 @@ export function createWebApp(deps: WebDeps) {
           }
           const steps = deps.audit.read({ kinds: ["tool_call", "error"] }).filter((e) => e.conversationKey === taskKey(t.id)).slice(-80)
             .map((e) => ({ at: e.at, tool: e.detail.tool ?? "error", text: String(e.detail.summary ?? e.detail.message ?? "").slice(0, 300), error: e.kind === "error" || e.detail.isError === true }));
-          return json(res, 200, { ...t, steps, checkpoints: tasks.checkpoints(t.id), subtasksSummary: subtasks.computeProgress(t.id), repeatedActions: loopGuard.repeatedCount(taskKey(t.id)) });
+          return json(res, 200, { ...t, steps, checkpoints: tasks.checkpoints(t.id), subtasksSummary: subtasks.computeProgress(t.id), live: live.getLast(taskKey(t.id)) ?? null, repeatedActions: loopGuard.repeatedCount(taskKey(t.id)) });
         }
         case "POST tasks": {
           const [, id, verb] = parts;
@@ -1228,7 +1334,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, scopedMemory, subtasks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, scopedMemory, subtasks, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });
@@ -1256,6 +1362,7 @@ export function createWebApp(deps: WebDeps) {
       void mcp.startAll();
     },
     async close(): Promise<void> {
+      live.close();
       profiler.flush();
       tasks.stop();
       hub.stop();

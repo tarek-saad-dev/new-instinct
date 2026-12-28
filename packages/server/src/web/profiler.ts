@@ -97,6 +97,33 @@ export interface StepTrace {
   errorClassification?: string;
 }
 
+export interface LlmLiveHooks {
+  onStart?: (info: {
+    modelLabel: string;
+    stage: ProfileStage;
+    hasImage: boolean;
+    toolCount: number;
+    scopedFromTools?: number;
+    visionReason?: string;
+  }) => string | undefined;
+  onHeaders?: (
+    stepId: string,
+    meta: { actualProvider?: string; actualModel?: string; fallbackReason?: string; queueWaitMs?: number },
+  ) => void;
+  onDone?: (
+    stepId: string,
+    info: {
+      ok: boolean;
+      durationMs: number;
+      ttftMs?: number;
+      actualProvider?: string;
+      actualModel?: string;
+      fallbackReason?: string;
+      toolCalls: Array<{ name: string; arguments: unknown }>;
+      error?: string;
+    },
+  ) => void;
+}
 const FILE = "profiler.json";
 const MAX_EVENTS = 500;
 const MAX_TRACES = 100;
@@ -175,7 +202,7 @@ export class LatencyProfiler {
   }
 
   /** Wraps a Pi StreamFn to automatically profile LLM TTFT, total turn latency, and full Step Trace. */
-  wrapStreamFn(inner: StreamFn): StreamFn {
+  wrapStreamFn(inner: StreamFn, liveHooks?: LlmLiveHooks): StreamFn {
     return (async (model, context, options) => {
       const t0 = performance.now();
       const msgs = Array.isArray(context?.messages) ? (context.messages as any[]) : [];
@@ -219,6 +246,15 @@ export class LatencyProfiler {
       const stage: ProfileStage = hasImage ? "visionModel" : isDeep ? "deepModel" : "fastModel";
       const modelLabel = `${model?.provider ?? "unknown"}/${model?.id ?? "unknown"}`;
 
+      const liveStepId = liveHooks?.onStart?.({
+        modelLabel,
+        stage,
+        hasImage,
+        toolCount,
+        ...(scopeInfo?.originalCount ? { scopedFromTools: scopeInfo.originalCount } : {}),
+        ...(scopeInfo?.visionReason ? { visionReason: scopeInfo.visionReason } : {}),
+      });
+
       let respMeta: {
         actualProvider?: string;
         actualModel?: string;
@@ -244,6 +280,7 @@ export class LatencyProfiler {
             ...(att !== undefined && Number.isFinite(Number(att)) ? { providerAttempts: Number(att) } : {}),
             ...(fb ? { fallbackReason: fb } : {}),
           };
+          if (liveStepId) liveHooks?.onHeaders?.(liveStepId, respMeta);
           await origOnResponse?.(info, m);
         },
       };
@@ -289,6 +326,21 @@ export class LatencyProfiler {
         (msg) => {
           const totalMs = Math.round(performance.now() - t0);
           const ok = msg.stopReason !== "error" && msg.stopReason !== "aborted";
+          const toolCalls = Array.isArray(msg.content)
+            ? (msg.content as any[])
+                .filter((c) => c?.type === "toolCall" && typeof c.name === "string")
+                .map((c) => ({ name: String(c.name), arguments: c.arguments }))
+            : [];
+          if (liveStepId) {
+            liveHooks?.onDone?.(liveStepId, {
+              ok,
+              durationMs: totalMs,
+              ...(ttftMs !== undefined ? { ttftMs: Math.round(ttftMs) } : {}),
+              ...respMeta,
+              toolCalls,
+              ...(!ok && (msg as any).errorMessage ? { error: String((msg as any).errorMessage).slice(0, 140) } : {}),
+            });
+          }
           recordedEvent = this.record({
             stage,
             ms: totalMs,
@@ -324,6 +376,16 @@ export class LatencyProfiler {
         (err: unknown) => {
           const totalMs = Math.round(performance.now() - t0);
           const errMsg = err instanceof Error ? err.message : "stream_error";
+          if (liveStepId) {
+            liveHooks?.onDone?.(liveStepId, {
+              ok: false,
+              durationMs: totalMs,
+              ...(ttftMs !== undefined ? { ttftMs: Math.round(ttftMs) } : {}),
+              ...respMeta,
+              toolCalls: [],
+              error: errMsg.slice(0, 140),
+            });
+          }
           recordedEvent = this.record({
             stage,
             ms: totalMs,
