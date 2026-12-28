@@ -136,8 +136,8 @@ export function scopeSystemPrompt(promptText: string, domains: readonly ToolScop
     if (idx === 0) return true; // ALWAYS keep preamble (identity, core security, safety boundaries)
     const header = section.trimStart().split(/\r?\n/, 1)[0] || "";
 
-    // ALWAYS keep critical safety, timing, plan, location, and approval headings
-    if (/^#{1,2}\s+(Now|Plan|Where to work|Confirmations are off|The dashboard|Approvals|Security|Trust|Policy|Rules)/i.test(header)) {
+    // ALWAYS keep critical safety, timing, plan, location, identity, scoped memory, and approval headings
+    if (/^#{1,2}\s+(Now|Plan|Where to work|Confirmations are off|The dashboard|Approvals|Security|Trust|Policy|Rules|Canonical Identity|Scoped Memory)/i.test(header)) {
       return true;
     }
 

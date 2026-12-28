@@ -34,6 +34,8 @@ import { classifyTask, type TaskClassification } from "./task-classifier.js";
 import { LoopGuard } from "./loop-guard.js";
 import { DurableStore } from "./durable-store.js";
 import { ResourceLeaseManager } from "./resource-leases.js";
+import { ActionLedger } from "./action-ledger.js";
+import { buildIdentityAnchor, ScopedMemoryStore } from "./scoped-memory.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -92,6 +94,12 @@ export function createWebApp(deps: WebDeps) {
   const profiler = new LatencyProfiler(state);
   const durable = new DurableStore(state);
   const leases = new ResourceLeaseManager(durable);
+  const ledger = new ActionLedger(durable);
+  const recoveredUncertain = ledger.reconcileInFlightOnBoot();
+  if (recoveredUncertain > 0) {
+    log(`action ledger: marked ${recoveredUncertain} interrupted side-effecting action(s) as uncertain pending reconciliation`);
+  }
+  const scopedMemory = new ScopedMemoryStore(durable);
   const loopGuard = new LoopGuard(profiler);
   const taskLevels = new Map<string, TaskClassification>();
   const classifyAndTrack = (key: string, order: string): TaskClassification => {
@@ -201,6 +209,13 @@ export function createWebApp(deps: WebDeps) {
     if (task) task.places = [...new Set([...(task.places ?? []), ...placesIn(text)])];
   };
   const whereToWork = (key: string): string => placesGuidance(openPlaces(key));
+  const identityGuidance = (key: string): string => {
+    const id = taskIdOf(key);
+    const biz = (id ? tasks.get(id)?.businessId : undefined) || "default";
+    const anchor = buildIdentityAnchor({ ownerName: deps.config.owner.name, businessId: biz });
+    const digest = biz !== "default" ? scopedMemory.renderScopeDigest({ businessId: biz }) : "";
+    return digest ? `${anchor}\n\n${digest}` : anchor;
+  };
   /** The model that thinks: the owner's choice, else DeepSeek, which also sees the screen, else the one in use. */
   const thinker = (): string => {
     const chosen = settings.get().thinker;
@@ -711,6 +726,64 @@ export function createWebApp(deps: WebDeps) {
         }
         case "GET leases":
           return json(res, 200, leases.snapshot());
+        case "GET ledger": {
+          const taskId = url.searchParams.get("taskId") || undefined;
+          const businessId = url.searchParams.get("businessId") || undefined;
+          return json(res, 200, { actions: ledger.list({ ...(taskId ? { taskId } : {}), ...(businessId ? { businessId } : {}) }) });
+        }
+        case "POST ledger": {
+          if (parts[1] === "reconcile") {
+            const key = str(body.idempotencyKey);
+            if (!key || typeof body.verifiedSucceeded !== "boolean") {
+              return json(res, 400, { error: "idempotencyKey and verifiedSucceeded(boolean) are required" });
+            }
+            const rec = ledger.reconcileExternal(key, {
+              verifiedSucceeded: body.verifiedSucceeded,
+              ...(str(body.externalRef) ? { externalRef: str(body.externalRef) } : {}),
+              ...(str(body.evidence) ? { evidence: str(body.evidence) } : {}),
+            });
+            return json(res, rec ? 200 : 404, rec ? { ok: true, action: rec } : { error: "not found" });
+          }
+          return json(res, 404, { error: "not found" });
+        }
+        case "GET scoped-memory": {
+          const businessId = url.searchParams.get("businessId")?.trim();
+          if (!businessId) return json(res, 400, { error: "businessId query param is required" });
+          const scope = {
+            businessId,
+            ...(url.searchParams.get("userId") ? { userId: url.searchParams.get("userId")! } : {}),
+            ...(url.searchParams.get("projectId") ? { projectId: url.searchParams.get("projectId")! } : {}),
+            ...(url.searchParams.get("conversationKey") ? { conversationKey: url.searchParams.get("conversationKey")! } : {}),
+          };
+          const key = url.searchParams.get("key")?.trim() || undefined;
+          const entries = key && url.searchParams.get("history") === "1"
+            ? scopedMemory.history(scope, key)
+            : scopedMemory.listActive(scope, key);
+          return json(res, 200, { scope, entries });
+        }
+        case "POST scoped-memory": {
+          const businessId = str(body.businessId);
+          const key = str(body.key);
+          if (!businessId || !key) return json(res, 400, { error: "businessId and key are required" });
+          const scope = {
+            businessId,
+            ...(str(body.userId) ? { userId: str(body.userId) } : {}),
+            ...(str(body.projectId) ? { projectId: str(body.projectId) } : {}),
+            ...(str(body.conversationKey) ? { conversationKey: str(body.conversationKey) } : {}),
+          };
+          if (parts[1] === "rollback") {
+            const ver = Number(body.version);
+            if (!Number.isInteger(ver) || ver < 1) return json(res, 400, { error: "valid version is required" });
+            const rolled = scopedMemory.rollback(scope, key, ver);
+            return json(res, rolled ? 200 : 404, rolled ? { ok: true, entry: rolled } : { error: "version not found" });
+          }
+          const value = typeof body.value === "string" ? body.value : "";
+          const entry = scopedMemory.put(scope, key, value, {
+            verified: body.verified === true,
+            source: str(body.source) || "owner",
+          });
+          return json(res, 200, { ok: true, entry });
+        }
         case "GET durable":
           if (parts[1] === "health") return json(res, 200, durable.health());
           return json(res, 404, { error: "not found" });
@@ -1090,7 +1163,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, durable, leases, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, scopedMemory, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });
