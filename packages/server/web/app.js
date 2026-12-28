@@ -587,6 +587,10 @@ function projectsView(root) {
   when_changed("projects-board", [S.businesses, S.projects, S.chat.projectId, selectedProjectDetail], () => {
     const box = document.getElementById("proj-grid");
     if (!box) return;
+    if (document.activeElement && box.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) {
+      sig["projects-board"] = "";
+      return;
+    }
     const bizMap = Object.fromEntries((S.businesses || []).map((b) => [b.id, b]));
     const pName = h("input", { placeholder: "اسم المشروع (مثلًا: CUT Marketing)", required: true });
     const pBiz = h("select", {}, ...(S.businesses || []).map((b) => h("option", { value: b.id }, `${b.icon || "🏢"} ${b.name}`)));
@@ -708,8 +712,6 @@ function libraryView(root) {
     root.dataset.view = "library";
     root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "المكتبة والتخزين والنسخ الاحتياطي"), h("div", { id: "lib-body" }, h("p", { class: "hint" }, "بيحمّل بيانات التخزين والمكتبة…"))));
     loadLibraryData().then(() => drawLibrary()).catch((e) => toast(e.message));
-  } else if (libState.loaded) {
-    drawLibrary();
   }
 }
 
