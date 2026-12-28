@@ -9,9 +9,9 @@ This report tracks all Phase 3 milestones, architecture invariants, real benchma
 | Phase | Scope | PR / Commit | Status | Live Verified |
 |---|---|---|---|---|
 | **3.0** | Data Safety, Zero-Pruning, SQLite WAL Source of Truth, Encrypted Backup + Isolated Restore Verification, Baseline Telemetry | PR #32 (`26de6a5`) | 🟢 Merged | Deploying |
-| **3.1** | Projects + Multi-Chat + Project State Foundation + My Projects Dashboard | `feat/phase3-1-projects-multichat` | 🟢 Implemented & Testing | Pending PR |
-| **3.2A** | Local Asset Vault + `BlobStorageBackend` + Storage Policies + Auto-Ingestion + Versioning + Telemetry | — | ⚪ Queued | — |
-| **3.3** | Project Context Engine + Memory Inheritance (`Personal → Business → Project → Task`) + Continue Engine | — | ⚪ Queued | — |
+| **3.1** | Projects + Multi-Chat + Project State Foundation + My Projects Dashboard | PR #33 | 🟢 Implemented & In CI | Pending merge |
+| **3.2A** | Local Asset Vault + `BlobStorageBackend` + Storage Policies + Auto-Ingestion + Versioning + Telemetry | `feat/phase3-2a-asset-vault` | 🟢 Implemented & Tested | Pending PR |
+| **3.3** | Project Context Engine + Memory Inheritance (`Personal → Business → Project → Task`) + Continue Engine | — | 🟡 Next | — |
 | **3.2B** | Google Drive Multi-Account Adapter + Background Sync + Offsite Encrypted Backup | — | ⚪ Queued (on Drive account readiness) | — |
 
 ---

@@ -36,6 +36,7 @@ import { LoopGuard } from "./loop-guard.js";
 import { DurableStore } from "./durable-store.js";
 import { BackupManager } from "./backup-manager.js";
 import { ProjectStore, type ProjectStatus } from "./projects.js";
+import { AssetVault, assetVaultTools, type AssetClass, type AssetScope } from "./asset-vault.js";
 import { ResourceLeaseManager } from "./resource-leases.js";
 import { ActionLedger, buildIdempotencyKey, isSideEffectTool } from "./action-ledger.js";
 import { buildIdentityAnchor, ScopedMemoryStore } from "./scoped-memory.js";
@@ -103,6 +104,20 @@ export function createWebApp(deps: WebDeps) {
   const durable = new DurableStore(state);
   const backups = new BackupManager(durable, state.path(""));
   const projects = new ProjectStore(durable);
+  const assetVault = new AssetVault(durable, state.path(""));
+  const resolveConversationScope = (conversationKey: string): { businessId: string; projectId: string } => {
+    const tid = taskIdOf(conversationKey);
+    if (tid) {
+      const t = tasks?.get(tid);
+      if (t) return { businessId: t.businessId || "personal", projectId: t.projectId || "general" };
+    }
+    const conv = projects.getConversationByKey(conversationKey);
+    if (conv) return { businessId: conv.businessId, projectId: conv.projectId };
+    return { businessId: chat?.businessId || "personal", projectId: chat?.projectId || "general" };
+  };
+  for (const tool of assetVaultTools(assetVault, resolveConversationScope)) {
+    deps.registry.register(tool);
+  }
   const leases = new ResourceLeaseManager(durable);
   const ledger = new ActionLedger(durable);
   const inFlightLedgerKeys = new Map<string, string>();
@@ -876,6 +891,151 @@ export function createWebApp(deps: WebDeps) {
       switch (route) {
         case "GET state":
           return json(res, 200, await snapshot());
+        case "GET storage":
+          if (parts[1] === "stats" || !parts[1]) {
+            return json(res, 200, {
+              ...assetVault.telemetry(),
+              backups: backups.status(),
+            });
+          }
+          return json(res, 404, { error: "not found" });
+        case "POST storage":
+          if (parts[1] === "cleanup") {
+            const maxAgeHours = Number(body.maxAgeHours || 24);
+            return json(res, 200, { ok: true, ...assetVault.cleanupSafeEphemeral(maxAgeHours) });
+          }
+          return json(res, 404, { error: "not found" });
+        case "GET assets": {
+          const aid = parts[1];
+          if (!aid) {
+            const businessId = url.searchParams.get("businessId") || chat.businessId || "personal";
+            const projectId = url.searchParams.get("projectId") || undefined;
+            const query = url.searchParams.get("q") || "";
+            const approvedOnly = url.searchParams.get("approvedOnly") === "true";
+            const limit = Number(url.searchParams.get("limit") || 50);
+            const items = query
+              ? assetVault.searchAssets({ businessId, projectId, query, approvedOnly, limit })
+              : assetVault.listAssets({
+                  businessId,
+                  projectId,
+                  approvedOnly,
+                  includeShared: url.searchParams.get("includeShared") !== "false",
+                  includeArchived: url.searchParams.get("includeArchived") === "true",
+                  limit,
+                });
+            return json(res, 200, { assets: items });
+          }
+          if (parts[2] === "versions") {
+            const asset = assetVault.getAsset(aid);
+            if (!asset) return json(res, 404, { error: "asset not found" });
+            return json(res, 200, { asset, revisions: assetVault.listRevisions(aid) });
+          }
+          if (parts[2] === "content") {
+            const preferApproved = url.searchParams.get("approved") === "true";
+            const revisionId = url.searchParams.get("revisionId") || undefined;
+            const asset = assetVault.getAsset(aid);
+            if (!asset) return json(res, 404, { error: "asset not found" });
+            const revId = revisionId || (preferApproved ? asset.approvedRevisionId : null) || asset.headRevisionId;
+            if (!revId) return json(res, 404, { error: "revision not found" });
+            const rev = assetVault.getRevision(revId);
+            if (!rev) return json(res, 404, { error: "revision not found" });
+            const rangeHeader = req.headers.range;
+            if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+              const [sStr, eStr] = rangeHeader.replace("bytes=", "").split("-");
+              const start = sStr ? Number(sStr) : 0;
+              const end = eStr ? Math.min(rev.sizeBytes - 1, Number(eStr)) : rev.sizeBytes - 1;
+              if (start > end || start >= rev.sizeBytes) {
+                res.writeHead(416, { "content-range": `bytes */${rev.sizeBytes}` });
+                res.end();
+                return true;
+              }
+              const opened = assetVault.openAssetStream(aid, { revisionId: rev.id, range: { start, end } });
+              if (!opened) return json(res, 404, { error: "blob missing" });
+              res.writeHead(206, {
+                "content-type": rev.mimeType,
+                "content-length": String(end - start + 1),
+                "content-range": `bytes ${start}-${end}/${rev.sizeBytes}`,
+                "accept-ranges": "bytes",
+                "etag": `"${rev.sha256}"`,
+                "x-content-type-options": "nosniff",
+              });
+              opened.stream.pipe(res);
+              return true;
+            }
+            const opened = assetVault.openAssetStream(aid, { revisionId: rev.id });
+            if (!opened) return json(res, 404, { error: "blob missing" });
+            res.writeHead(200, {
+              "content-type": rev.mimeType,
+              "content-length": String(rev.sizeBytes),
+              "accept-ranges": "bytes",
+              "etag": `"${rev.sha256}"`,
+              "x-content-type-options": "nosniff",
+            });
+            opened.stream.pipe(res);
+            return true;
+          }
+          const asset = assetVault.getAsset(aid);
+          return json(res, asset ? 200 : 404, asset ? { asset, revisions: assetVault.listRevisions(aid) } : { error: "asset not found" });
+        }
+        case "POST assets": {
+          const [, aid, verb] = parts;
+          if (!aid) {
+            const name = str(body.name);
+            if (!name) return json(res, 400, { error: "name is required" });
+            let data: Buffer;
+            if (typeof body.base64 === "string" && body.base64) {
+              data = Buffer.from(body.base64, "base64");
+            } else if (typeof body.textContent === "string" && body.textContent) {
+              data = Buffer.from(body.textContent, "utf8");
+            } else {
+              return json(res, 400, { error: "base64 or textContent is required" });
+            }
+            const projectId = str(body.projectId) || chat.projectId || "general";
+            const pr = projects.getProject(projectId);
+            const businessId = str(body.businessId) || pr?.businessId || chat.businessId || "personal";
+            const saved = assetVault.saveAsset({
+              ...(str(body.assetId) ? { assetId: str(body.assetId) } : {}),
+              businessId,
+              projectId,
+              scope: (str(body.scope) as AssetScope) || "project",
+              name,
+              folderPath: str(body.folderPath) || "/",
+              mimeType: str(body.mimeType) || undefined,
+              assetClass: (str(body.assetClass) as AssetClass) || "deliverable",
+              backendId: pr?.defaultBackendId || "local-vault",
+              data,
+              tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
+              approve: body.approve === true,
+              createdBy: "owner",
+            });
+            projects.recordEvent(projectId, "asset_saved", `تم حفظ ملف: ${saved.asset.name} (v${saved.revision.versionNum})`, { assetId: saved.asset.id, revisionId: saved.revision.id }, "owner");
+            return json(res, 200, { ok: true, ...saved });
+          }
+          if (verb === "approve") {
+            const updated = assetVault.approveRevision(aid, str(body.revisionId) || undefined);
+            if (!updated) return json(res, 404, { error: "asset or revision not found" });
+            if (updated.projectId) {
+              projects.recordEvent(updated.projectId, "asset_approved", `تم اعتماد الملف: ${updated.name}`, { assetId: updated.id, revisionId: updated.approvedRevisionId }, "owner");
+            }
+            return json(res, 200, { ok: true, asset: updated });
+          }
+          if (verb === "rename" || verb === "move" || verb === "update") {
+            const updated = assetVault.renameOrMove(aid, {
+              ...(str(body.name) ? { name: str(body.name) } : {}),
+              ...(typeof body.folderPath === "string" ? { folderPath: body.folderPath } : {}),
+              ...(Array.isArray(body.tags) ? { tags: body.tags.map(String) } : {}),
+              ...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
+            });
+            return json(res, updated ? 200 : 404, updated ? { ok: true, asset: updated } : { error: "asset not found" });
+          }
+          if (verb === "archive") return json(res, 200, { ok: assetVault.archiveAsset(aid) });
+          if (verb === "trash") return json(res, 200, { ok: assetVault.trashAsset(aid) });
+          if (verb === "restore") {
+            const restored = assetVault.restoreAsset(aid);
+            return json(res, restored ? 200 : 404, restored ? { ok: true, asset: restored } : { error: "asset not found" });
+          }
+          return json(res, 404, { error: "not found" });
+        }
         case "GET businesses":
           return json(res, 200, { businesses: projects.listBusinesses(url.searchParams.get("includeArchived") === "true") });
         case "POST businesses": {
