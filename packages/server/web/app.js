@@ -58,72 +58,207 @@ function connectLiveStream() {
     };
   } catch { /* SSE unavailable */ }
 }
-function buildTimelineSteps(steps) {
-  return h("ol", { class: "exec-steps" }, (steps || []).map((st) => {
-    const running = st.status === "running";
-    const err = st.status === "error";
-    const dur = running
-      ? h("span", { class: "exec-dur live", "data-since": String(st.startedAt || Date.now()), dir: "ltr" }, fmtMs(Date.now() - (st.startedAt || Date.now())))
-      : h("span", { class: "exec-dur", dir: "ltr" }, fmtMs(st.durationMs));
-    const chips = [
-      st.provider && h("span", { class: "chip prov", dir: "ltr" }, st.provider),
-      st.model && h("span", { class: "chip model", dir: "ltr" }, st.model),
-      st.visionMode === "vision" && h("span", { class: "chip vis" }, "👁️ بصري"),
-      st.visionMode === "dom_only" && h("span", { class: "chip dom" }, "DOM فقط"),
-      st.toolsScoped && h("span", { class: "chip" }, st.toolsScoped),
-      st.ttftMs !== undefined && h("span", { class: "chip", dir: "ltr" }, `TTFT ${fmtMs(st.ttftMs)}`),
-      st.fallbackReason && h("span", { class: "chip warn", dir: "ltr" }, `fallback: ${st.fallbackReason}`),
-    ].filter(Boolean);
-    return h("li", { class: `exec-step ${st.status} ${st.kind}` },
-      h("span", { class: "exec-ico", "aria-hidden": "true" }, running ? "●" : err ? "✗" : "✓"),
-      h("div", { class: "exec-body" },
-        h("div", { class: "exec-top" },
-          h("span", { class: `kind-pill ${st.kind}` }, KIND_AR[st.kind] || st.kind),
-          h("span", { class: "exec-title" }, st.title),
-          h("span", { class: "space" }),
-          dur),
-        st.detail && h("div", { class: "exec-detail" }, h("bdi", {}, st.detail)),
-        st.decision && h("div", { class: "exec-decision" }, "↳ ", h("bdi", {}, st.decision)),
-        chips.length > 0 && h("div", { class: "exec-chips" }, chips)));
-  }));
+const RES_COLORS = ["#3aa58c", "#6ea8fe", "#f59e0b", "#a78bfa", "#f472b6", "#38bdf8"];
+function fmtTok(n) {
+  if (!n) return "0";
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+  return String(n);
 }
-function renderLiveCard(run, { waiting = false, onStop } = {}) {
-  const steps = run?.steps || [];
-  const lastModelStep = [...steps].reverse().find((s) => s.model || s.provider);
-  const lastVisionStep = [...steps].reverse().find((s) => s.visionMode);
+function buildStepContent(st) {
+  const running = st.status === "running";
+  const err = st.status === "error";
+  const dur = running
+    ? h("span", { class: "exec-dur live", "data-since": String(st.startedAt || Date.now()), dir: "ltr" }, fmtMs(Date.now() - (st.startedAt || Date.now())))
+    : h("span", { class: "exec-dur", dir: "ltr" }, fmtMs(st.durationMs));
+  const chips = [
+    st.provider && h("span", { class: "chip prov", dir: "ltr" }, st.provider),
+    st.model && h("span", { class: "chip model", dir: "ltr" }, st.model),
+    st.visionMode === "vision" && h("span", { class: "chip vis" }, "👁️ بصري"),
+    st.visionMode === "dom_only" && h("span", { class: "chip dom" }, "DOM فقط"),
+    st.toolsScoped && h("span", { class: "chip" }, st.toolsScoped),
+    st.ttftMs !== undefined && h("span", { class: "chip", dir: "ltr" }, `TTFT ${fmtMs(st.ttftMs)}`),
+    st.fallbackReason && h("span", { class: "chip warn", dir: "ltr" }, `fallback: ${st.fallbackReason}`),
+  ].filter(Boolean);
+  return [
+    h("span", { class: "exec-ico", "aria-hidden": "true" }, running ? "●" : err ? "✗" : "✓"),
+    h("div", { class: "exec-body" },
+      h("div", { class: "exec-top" },
+        h("span", { class: `kind-pill ${st.kind}` }, KIND_AR[st.kind] || st.kind),
+        h("span", { class: "exec-title" }, st.title),
+        h("span", { class: "space" }),
+        dur),
+      st.detail && h("div", { class: "exec-detail" }, h("bdi", {}, st.detail)),
+      st.decision && h("div", { class: "exec-decision" }, "↳ ", h("bdi", {}, st.decision)),
+      chips.length > 0 && h("div", { class: "exec-chips" }, chips)),
+  ];
+}
+function stepSig(st) {
+  return `${st.status}|${st.title}|${st.provider || ""}|${st.model || ""}|${st.decision || ""}|${st.durationMs ?? ""}|${st.ttftMs ?? ""}|${st.fallbackReason || ""}`;
+}
+function buildTimelineSteps(steps) {
+  return h("ol", { class: "exec-steps" }, (steps || []).map((st) =>
+    h("li", { class: `exec-step ${st.status} ${st.kind}`, "data-step-id": st.id, "data-sig": stepSig(st) }, ...buildStepContent(st))));
+}
+function buildResourcesStrip(run) {
+  const res = run?.resources;
+  if (!res || (res.llmCalls === 0 && res.toolCalls === 0 && (!res.models || res.models.length === 0))) return null;
+  const totalTok = (res.tokensIn || 0) + (res.tokensOut || 0);
+  const models = res.models || [];
+  return h("div", { class: "exec-res" },
+    h("div", { class: "res-top" },
+      h("span", { class: "res-lbl" }, "الموارد:"),
+      res.llmCalls > 0 && h("span", { class: "res-stat" }, `🧠 ${res.llmCalls} AI`),
+      res.toolCalls > 0 && h("span", { class: "res-stat" }, `🛠️ ${res.toolCalls} أداة`),
+      res.visionCalls > 0 && h("span", { class: "res-stat vis" }, `👁️ ${res.visionCalls} بصري`),
+      res.domOnlyCalls > 0 && h("span", { class: "res-stat dom" }, `📄 ${res.domOnlyCalls} DOM`),
+      res.fallbacks > 0 && h("span", { class: "res-stat warn" }, `🔁 ${res.fallbacks} بديل`),
+      totalTok > 0 && h("span", { class: "res-stat", dir: "ltr" }, `${fmtTok(totalTok)} tok`),
+      h("span", { class: "res-stat cost", dir: "ltr" }, res.costUsd > 0 ? `$${res.costUsd.toFixed(4)}` : "مجاني")),
+    models.length > 0 && h("div", { class: "res-bar", "aria-hidden": "true" },
+      models.map((m, i) => {
+        const seg = h("span", { class: "res-seg", title: `${m.model}: ${m.sharePct}%` });
+        seg.style.width = `${Math.max(4, m.sharePct)}%`;
+        seg.style.background = RES_COLORS[i % RES_COLORS.length];
+        return seg;
+      })),
+    models.length > 0 && h("div", { class: "res-models" },
+      models.map((m, i) => {
+        const dot = h("span", { class: "res-dot" });
+        dot.style.background = RES_COLORS[i % RES_COLORS.length];
+        const rolesText = Object.entries(m.roles || {}).map(([r, c]) => (c > 1 ? `${r} (${c})` : r)).join("، ");
+        return h("span", { class: "res-pill" },
+          dot,
+          h("b", { dir: "ltr" }, m.model),
+          h("span", { class: "res-pct", dir: "ltr" }, `${m.sharePct}%`),
+          h("span", { class: "res-sub", dir: "ltr" }, `${m.calls}× · ${fmtMs(m.totalMs)}`),
+          rolesText && h("span", { class: "res-role" }, `— ${rolesText}`));
+      })));
+}
+function createLiveCardShell(run, { waiting = false, onStop } = {}) {
   const startedAt = run?.startedAt || Date.now();
-  const phase = waiting ? "مستنيك، وهيكمّل من نفس المكان" : run?.currentPhase || "بيجهّز الخطوة الأولى…";
-  return h("div", { class: `exec-card${waiting ? " waiting" : ""}`, role: "status", "aria-live": "polite" },
+  const jumpBtn = h("button", { type: "button", class: "jump-bottom", hidden: true, onclick: () => {
+    const list = card.querySelector(".exec-steps");
+    if (list) list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
+    jumpBtn.hidden = true;
+  } }, "↓ آخر خطوة");
+  const list = h("ol", { class: "exec-steps" });
+  list.addEventListener("scroll", () => {
+    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 64;
+    jumpBtn.hidden = atBottom;
+  });
+  const card = h("div", { class: `exec-card${waiting ? " waiting" : ""}`, "data-run-id": run?.runId || "pending", role: "status", "aria-live": "polite" },
     h("div", { class: "exec-head" },
       h("span", { class: `live-dot${waiting ? " warn" : ""}` }),
-      h("div", { class: "exec-phase" }, h("bdi", {}, phase)),
+      h("div", { class: "exec-phase" }),
       h("span", { class: "exec-total", "data-since": String(startedAt), dir: "ltr" }, fmtMs(Date.now() - startedAt)),
       onStop && h("button", { type: "button", class: "exec-stop", onclick: onStop }, "إيقاف")),
-    h("div", { class: "exec-meta" },
-      run?.hotPath && h("span", { class: "chip hot" }, "⚡ Hot Path"),
-      run?.level && !run?.hotPath && h("span", { class: "chip" }, run.level),
-      lastModelStep?.provider && h("span", { class: "chip prov", dir: "ltr" }, lastModelStep.provider),
-      lastModelStep?.model && h("span", { class: "chip model", dir: "ltr" }, lastModelStep.model),
-      lastVisionStep?.visionMode === "vision" && h("span", { class: "chip vis" }, "👁️ بصري"),
-      lastVisionStep?.visionMode === "dom_only" && h("span", { class: "chip dom" }, "DOM فقط"),
-      h("span", { class: "chip" }, `${steps.length} خطوة`)),
-    steps.length > 0 && buildTimelineSteps(steps));
+    h("div", { class: "exec-meta" }),
+    h("div", { class: "exec-res-slot" }),
+    h("div", { class: "exec-steps-wrap" }, list, jumpBtn));
+  return card;
+}
+function syncLiveCard(slot, run, { waiting = false, onStop } = {}) {
+  const runKey = run?.runId || "pending";
+  let card = slot.firstElementChild;
+  const isFresh = !card || !card.classList.contains("exec-card") || card.dataset.runId !== runKey;
+  if (isFresh) {
+    card = createLiveCardShell(run, { waiting, onStop });
+    slot.replaceChildren(card);
+  }
+  card.classList.toggle("waiting", waiting);
+  const dot = card.querySelector(".live-dot");
+  if (dot) dot.classList.toggle("warn", waiting);
+
+  const steps = run?.steps || [];
+  const totalSteps = run?.resources?.totalSteps ? Math.max(steps.length, run.resources.totalSteps) : steps.length;
+  const lastModelStep = [...steps].reverse().find((s) => s.model || s.provider);
+  const lastVisionStep = [...steps].reverse().find((s) => s.visionMode);
+  const phase = waiting ? "مستنيك، وهيكمّل من نفس المكان" : run?.currentPhase || "بيجهّز الخطوة الأولى…";
+
+  const phaseEl = card.querySelector(".exec-phase");
+  if (phaseEl && phaseEl.textContent !== phase) phaseEl.replaceChildren(h("bdi", {}, phase));
+
+  const totalEl = card.querySelector(".exec-total");
+  if (totalEl && run?.startedAt) totalEl.dataset.since = String(run.startedAt);
+
+  const metaEl = card.querySelector(".exec-meta");
+  const metaSig = `${run?.hotPath}|${run?.level}|${lastModelStep?.provider}|${lastModelStep?.model}|${lastVisionStep?.visionMode}|${totalSteps}`;
+  if (metaEl && metaEl.dataset.sig !== metaSig) {
+    metaEl.dataset.sig = metaSig;
+    metaEl.replaceChildren(
+      ...[
+        run?.hotPath && h("span", { class: "chip hot" }, "⚡ Hot Path"),
+        run?.level && !run?.hotPath && h("span", { class: "chip" }, run.level),
+        lastModelStep?.provider && h("span", { class: "chip prov", dir: "ltr" }, lastModelStep.provider),
+        lastModelStep?.model && h("span", { class: "chip model", dir: "ltr" }, lastModelStep.model),
+        lastVisionStep?.visionMode === "vision" && h("span", { class: "chip vis" }, "👁️ بصري"),
+        lastVisionStep?.visionMode === "dom_only" && h("span", { class: "chip dom" }, "DOM فقط"),
+        h("span", { class: "chip" }, `${totalSteps} خطوة`),
+      ].filter(Boolean));
+  }
+
+  const resSlot = card.querySelector(".exec-res-slot");
+  const resSig = JSON.stringify(run?.resources || null);
+  if (resSlot && resSlot.dataset.sig !== resSig) {
+    resSlot.dataset.sig = resSig;
+    const strip = buildResourcesStrip(run);
+    resSlot.replaceChildren(...(strip ? [strip] : []));
+  }
+
+  const list = card.querySelector(".exec-steps");
+  const jumpBtn = card.querySelector(".jump-bottom");
+  if (!list) return;
+  const wasAtBottom = isFresh || list.scrollHeight - list.scrollTop - list.clientHeight < 72;
+  const existingMap = new Map([...list.children].map((li) => [li.dataset.stepId, li]));
+  const wantedIds = new Set(steps.map((s) => s.id));
+  for (const [id, li] of existingMap.entries()) {
+    if (!wantedIds.has(id)) li.remove();
+  }
+  let appended = false;
+  for (const st of steps) {
+    const sigNow = stepSig(st);
+    const oldLi = existingMap.get(st.id);
+    if (oldLi) {
+      if (oldLi.dataset.sig !== sigNow) {
+        oldLi.className = `exec-step ${st.status} ${st.kind}`;
+        oldLi.dataset.sig = sigNow;
+        oldLi.replaceChildren(...buildStepContent(st));
+      }
+    } else {
+      const li = h("li", { class: `exec-step ${st.status} ${st.kind} enter`, "data-step-id": st.id, "data-sig": sigNow }, ...buildStepContent(st));
+      list.append(li);
+      appended = true;
+    }
+  }
+  if (steps.length > 0) {
+    if (wasAtBottom) {
+      requestAnimationFrame(() => {
+        list.scrollTo({ top: list.scrollHeight, behavior: isFresh ? "auto" : "smooth" });
+        if (jumpBtn) jumpBtn.hidden = true;
+      });
+    } else if (appended && jumpBtn) {
+      jumpBtn.hidden = false;
+    }
+  }
 }
 function renderTraceSummary(trace) {
   if (!trace || !Array.isArray(trace.steps) || trace.steps.length === 0) return null;
-  const models = [...new Set(trace.steps.map((s) => s.model).filter(Boolean))];
-  const providers = [...new Set(trace.steps.map((s) => s.provider).filter(Boolean))];
+  const models = (trace.resources?.models || []).length
+    ? trace.resources.models.map((m) => `${m.model} (${m.sharePct}%)`)
+    : [...new Set(trace.steps.map((s) => s.model).filter(Boolean))];
   const usedVision = trace.steps.some((s) => s.visionMode === "vision");
   const usedDomOnly = !usedVision && trace.steps.some((s) => s.visionMode === "dom_only");
+  const totalSteps = trace.resources?.totalSteps ? Math.max(trace.steps.length, trace.resources.totalSteps) : trace.steps.length;
   const labelParts = [
     trace.hotPath ? "⚡ Hot Path" : "⚡ تفاصيل التنفيذ",
     fmtMs(trace.totalMs),
-    `${trace.steps.length} خطوة`,
-    models.length ? models.slice(0, 2).join("، ") : providers.slice(0, 2).join("، "),
+    `${totalSteps} خطوة`,
+    models.slice(0, 2).join(" · "),
     usedVision ? "👁️ بصري" : usedDomOnly ? "DOM فقط" : null,
   ].filter(Boolean);
   return h("details", { class: "trace-box" },
     h("summary", {}, h("bdi", {}, labelParts.join(" · "))),
+    buildResourcesStrip(trace),
     buildTimelineSteps(trace.steps));
 }
 function renderLiveSlot() {
@@ -133,10 +268,11 @@ function renderLiveSlot() {
     const key = S?.chat?.key;
     const run = (key && liveRuns[key]) || S?.chat?.live || null;
     if (S?.chat?.busy || (run && run.status === "running")) {
-      slot.replaceChildren(renderLiveCard(run, { waiting: Boolean(S?.chat?.waiting), onStop: act(() => api("chat/stop", {})) }));
       const log = document.getElementById("log");
-      if (log && log.scrollHeight - log.scrollTop - log.clientHeight < 220) log.scrollTop = log.scrollHeight;
-    } else {
+      const logNearBottom = log && log.scrollHeight - log.scrollTop - log.clientHeight < 180;
+      syncLiveCard(slot, run, { waiting: Boolean(S?.chat?.waiting), onStop: act(() => api("chat/stop", {})) });
+      if (logNearBottom) requestAnimationFrame(() => log.scrollTo({ top: log.scrollHeight, behavior: "smooth" }));
+    } else if (slot.firstChild) {
       slot.replaceChildren();
     }
   } else if (view === "tasks" && openTask) {
@@ -144,7 +280,7 @@ function renderLiveSlot() {
     if (!slot) return;
     const run = liveRuns[`chat:task-${openTask}`] || null;
     if (run && run.status === "running") {
-      slot.replaceChildren(renderLiveCard(run, { onStop: act(() => api(`tasks/${openTask}/cancel`, {}), "اتلغت") }));
+      syncLiveCard(slot, run, { onStop: act(() => api(`tasks/${openTask}/cancel`, {}), "اتلغت") });
     }
   }
 }
@@ -396,7 +532,7 @@ function chatView(root) {
     document.getElementById("lines").replaceChildren(
       ...(lines.length ? [h("div", { class: "row" }, h("span", { class: "space" }), h("button", { class: "quiet", onclick: () => confirm("تبدأ محادثة جديدة؟ الميموري والمهام هيفضلوا زي ما هما.") && act(() => api("chat/reset", {}))() }, "محادثة جديدة"))] : [h("p", { class: "empty" }, "اكتب له أي حاجة. هتشوف كل خطوة وموديل وقرار وزمن لحظة بلحظة.")]),
       ...lines,
-      h("div", { id: "chat-live", class: "live-slot" }));
+      document.getElementById("chat-live") || h("div", { id: "chat-live", class: "live-slot" }));
     renderLiveSlot();
     ensureLiveTicker();
     if (bottom) log.scrollTop = log.scrollHeight;
@@ -463,9 +599,13 @@ async function taskView(root) {
         t.messages.map((m) => h("div", { class: `msg ${m.from}` }, rich(m.text))),
         h("div", { id: "task-live", class: "live-slot" },
           t.status === "running"
-            ? renderLiveCard(liveRuns[`chat:task-${id}`] || t.live, { onStop: act(() => api(`tasks/${id}/cancel`, {}), "اتلغت") })
+            ? null
             : t.live ? renderTraceSummary(t.live) : null))),
       t.steps.length ? h("details", {}, h("summary", {}, `سجل الأدوات الخام (${t.steps.length})`), h("ul", { class: "steps" }, t.steps.slice().reverse().map((s) => h("li", { class: s.error ? "e" : undefined }, s.text || s.tool)))) : "");
+    if (t.status === "running") {
+      const tSlot = document.getElementById("task-live");
+      if (tSlot) syncLiveCard(tSlot, liveRuns[`chat:task-${id}`] || t.live, { onStop: act(() => api(`tasks/${id}/cancel`, {}), "اتلغت") });
+    }
     ensureLiveTicker();
   });
 }

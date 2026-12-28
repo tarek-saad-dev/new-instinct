@@ -165,6 +165,9 @@ export function createWebApp(deps: WebDeps) {
         ...(info.actualProvider ? { provider: info.actualProvider } : {}),
         ...(info.actualModel ? { model: info.actualModel } : {}),
         ...(info.fallbackReason ? { fallbackReason: info.fallbackReason } : {}),
+        ...(info.tokensIn !== undefined ? { tokensIn: info.tokensIn } : {}),
+        ...(info.tokensOut !== undefined ? { tokensOut: info.tokensOut } : {}),
+        ...(info.costUsd !== undefined ? { costUsd: info.costUsd } : {}),
         decision,
         phase: info.toolCalls.length > 0 ? "بينفذ القرار…" : "جهّز الرد النهائي",
       });
