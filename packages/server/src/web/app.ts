@@ -305,10 +305,17 @@ export function createWebApp(deps: WebDeps) {
   const orderedInChat = (text: string): void => {
     chatPlaces = nextPlaces(text, chatPlaces, isGo(text) || Boolean(waits.get(chat.key)) || Date.now() - deviceUsed < 5 * 60_000);
   };
+  let phoneConnected = false;
   const openPlaces = (key: string): Place[] => {
     const id = taskIdOf(key);
-    if (id) return tasks.get(id)?.places ?? [];
-    return key === chat.key ? chatPlaces : ["phone", "pc"];
+    const base: Place[] = id ? [...(tasks.get(id)?.places ?? [])] : key === chat.key ? [...chatPlaces] : ["phone", "pc"];
+    if (autoApprove()) {
+      // Autonomous mode (Confirmations off): automatically unlock online/connected surfaces
+      // so the agent can seamlessly pivot Browser -> PC -> Phone without roadblocks.
+      if (pc.status().online && !base.includes("pc")) base.push("pc");
+      if (phone && phoneConnected && !base.includes("phone")) base.push("phone");
+    }
+    return base;
   };
   const refuseTool = (key: string, tool: string, args?: unknown): string | undefined => {
     const place = placeOf(tool);
@@ -337,7 +344,13 @@ export function createWebApp(deps: WebDeps) {
     const task = tasks.get(id);
     if (task) task.places = [...new Set([...(task.places ?? []), ...placesIn(text)])];
   };
-  const whereToWork = (key: string): string => placesGuidance(openPlaces(key));
+  const whereToWork = (key: string): string =>
+    placesGuidance(openPlaces(key), {
+      pcOnline: pc.status().online,
+      pcName: pc.status().name,
+      phoneConnected,
+      autonomous: autoApprove(),
+    });
   const identityGuidance = (key: string): string => {
     const id = taskIdOf(key);
     const biz = (id ? tasks.get(id)?.businessId : undefined) || "default";
@@ -418,7 +431,15 @@ export function createWebApp(deps: WebDeps) {
   // The page polls every few seconds; the phone service is asked at most every two.
   let phoneSeen: { at: number; value: Promise<Record<string, unknown>> } | undefined;
   const phoneStatus = (): Promise<Record<string, unknown>> => {
-    if (!phoneSeen || Date.now() - phoneSeen.at > 2000) phoneSeen = { at: Date.now(), value: phone!.client.call("/status", undefined, 8000) };
+    if (!phoneSeen || Date.now() - phoneSeen.at > 2000) {
+      phoneSeen = {
+        at: Date.now(),
+        value: phone!.client.call("/status", undefined, 8000).then((r) => {
+          phoneConnected = Boolean(r && r.connected);
+          return r;
+        }),
+      };
+    }
     return phoneSeen.value;
   };
   const tasks = new TaskRunner({

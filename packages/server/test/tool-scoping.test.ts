@@ -145,4 +145,45 @@ describe("Dynamic Tool Scoping (withToolScoping)", () => {
     expect(thinDom.visionReason).toBe("dom_insufficient");
     expect(thinDom.messages[0].content.some((c: any) => c.type === "image")).toBe(true);
   });
+
+  it("keeps exact pc and phone UI-control tools, unlocks multi-surface tools for WhatsApp, and escalates to PC on browser obstacles", () => {
+    const FULL_TOOLS = [
+      ...MOCK_35_TOOLS,
+      { name: "pc", description: "PC UI control", parameters: { type: "object", properties: {} } },
+      { name: "pc_apps", description: "PC apps", parameters: { type: "object", properties: {} } },
+      { name: "pc_command", description: "PC command", parameters: { type: "object", properties: {} } },
+      { name: "phone", description: "Phone UI control", parameters: { type: "object", properties: {} } },
+      { name: "task_finish", description: "Finish task", parameters: { type: "object", properties: {} } },
+      { name: "web_search", description: "Search web", parameters: { type: "object", properties: {} } },
+    ];
+
+    // 1. WhatsApp message unlocks browser + exact `pc` + `pc_apps` + exact `phone`, and omits `task_finish` in chat!
+    const wa = selectScopedTools(FULL_TOOLS, [
+      { role: "user", content: "ابعت رساله واتساب ل مريم قولها اصحى صلي الفجر" },
+    ]);
+    const waNames = wa.tools.map((t) => t.name);
+    expect(waNames).toContain("pc");
+    expect(waNames).toContain("pc_apps");
+    expect(waNames).toContain("pc_command");
+    expect(waNames).toContain("phone");
+    expect(waNames).toContain("browser_open");
+    expect(waNames).not.toContain("task_finish");
+
+    // 2. Background task keeps `task_finish`
+    const bg = selectScopedTools(FULL_TOOLS, [
+      { role: "user", content: "[This is background task 123]\nافتح example.com" },
+    ]);
+    expect(bg.tools.map((t) => t.name)).toContain("task_finish");
+
+    // 3. Dynamic cross-surface escalation: browser hit login wall while PC is ONLINE -> unlocks `pc` + `web_search`!
+    const escalated = selectScopedTools(FULL_TOOLS, [
+      { role: "system", content: "## Autonomous Multi-Surface Problem Solving\nthe owner's own computer (TAREK — ONLINE)" },
+      { role: "user", content: "اعمل صورة في google gemini" },
+      { role: "toolResult", toolName: "browser_open", isError: false, content: [{ type: "text", text: "Page: Sign in to Google\nAddress: https://accounts.google.com" }] },
+    ]);
+    const escNames = escalated.tools.map((t) => t.name);
+    expect(escNames).toContain("pc");
+    expect(escNames).toContain("pc_apps");
+    expect(escNames).toContain("web_search");
+  });
 });

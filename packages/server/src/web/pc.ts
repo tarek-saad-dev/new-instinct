@@ -250,7 +250,10 @@ export class PcHub {
       defineTool({
         name: "pc_takeover",
         label: "Computer takeover",
-        description: "Ask the owner to do something on their computer themselves: a password, a code, a payment, an administrator question. " + HANDOFF_NOTE,
+        description:
+          "LAST RESORT ONLY: ask the owner to do a strictly human-only step on their computer (typing a password, scanning a QR/2FA code, solving a CAPTCHA, confirming a UAC admin prompt, or completing a payment). " +
+          "NEVER call pc_takeover to open a chat, click a contact, type a message, or click Send — do those yourself with the `pc` tool (`open_app`, `screenshot`, `click`, `type`, `key`). " +
+          HANDOFF_NOTE,
         parameters: Type.Object({ reason: Type.String({ description: "What to do, one short sentence in the owner's language" }) }),
         meta: { ...meta, describe: (a) => `pc takeover: ${String((a as any)?.reason)}` },
         execute: leased(async (args, ctx, signal) => {
@@ -268,8 +271,9 @@ export class PcHub {
 export function pcGuidance(): string {
   return [
     "## Three screens",
-    "computer is your own browser on the server. pc is the owner's own Windows computer. phone is the owner's phone. Everything is done in your own browser unless the owner names their computer or phone in the order.",
-    "The owner gave you priority on their computer: when you act, your window comes to the front by itself, so never ask them to leave the computer or to say they are ready. Just work.",
+    "computer is your own browser on the server. pc is the owner's own Windows computer. phone is the owner's phone. Use your own browser first for ordinary sites, and pivot seamlessly to `pc` whenever the owner names it OR when an app/session/file lives on their connected Windows computer.",
+    "To operate ANY program on the owner's Windows PC (such as WhatsApp, WhatsApp Web Chrome App, Chrome, Edge, Office, etc.): check `pc_apps` (call `pc_request_app` if an app is `ask`), launch or focus it via `pc(action: \"open_app\", app: ...)` (or `pc_command` if it is a shortcut/PWA), then call `pc(action: \"screenshot\")` to read its UI elements with exact `at: [x, y]` coordinates, and finish the task yourself with `pc(click)`, `pc(type)`, and `pc(key: \"enter\")`. Never stop after launching an app just to hand it off with `pc_takeover`!",
+    "The owner gave you priority on their computer: when you act, your window comes to the front by itself, so never ask them to leave the computer or to say they are ready. If you ever get `owner_active`, wait 4 seconds with `pc(action: \"wait\", seconds: 4)` and retry instead of surrendering.",
     "On the owner's computer they may be working at the same time. Do only what was asked, open your own tab or window instead of replacing theirs, and never close something with unsaved work.",
     "Nothing you click there asks for you. Before a click that sends, posts, buys, deletes, overwrites a file or accepts terms, call ask_owner with exactly what will happen, unless the owner already told you to do that exact thing.",
   ].join("\n");
