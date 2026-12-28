@@ -1,5 +1,5 @@
 const $app = document.getElementById("app");
-const VIEWS = [["projects", "المشاريع"], ["chat", "الشات"], ["tasks", "المهام"], ["browser", "المتصفح"], ["accounts", "الحسابات"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
+const VIEWS = [["projects", "المشاريع"], ["chat", "الشات"], ["library", "المكتبة والتخزين"], ["tasks", "المهام"], ["browser", "المتصفح"], ["accounts", "الحسابات"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
 const STATUS = { queued: "في الطابور", running: "شغال", waiting: "مستنيك", paused: "متوقف مؤقتًا", done: "خلص", partial_success: "خلص جزئيًا", blocked: "متوقف على شرط", failed: "فشل", cancelled: "اتلغى", interrupted: "اتقطع" };
 const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", pc: "محتاجك على جهازك", answer: "مستني ردك", external: "مستني خدمة خارجية" };
 const KIND_AR = { classify: "تصنيف", hot_path: "فوري ⚡", llm: "موديل AI", tool: "أداة", brain: "تفكير", guard: "حماية", error: "خطأ" };
@@ -395,7 +395,7 @@ function paint() {
       ...(held && view !== "phone" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على الموبايل: "), h("bdi", {}, held)), h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"), h("button", { onclick: act(() => phoneCall("release", { success: true }), "بيكمّل") }, "خلصت، كمّل"))] : []),
       ...(pcHeld ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على جهازك: "), h("bdi", {}, pcHeld)), h("button", { class: "main", onclick: act(() => api("pc/release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), h("button", { onclick: act(() => api("pc/release", { success: false })) }, "ماينفعش"))] : []));
   });
-  ({ projects: projectsView, chat: chatView, tasks: tasksView, browser: browserView, accounts: accountsView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
+  ({ projects: projectsView, chat: chatView, library: libraryView, tasks: tasksView, browser: browserView, accounts: accountsView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
 }
 
 /** Photos from a phone are far larger than ChatGPT needs; send them at a size that still reads well. */
@@ -675,6 +675,173 @@ function projectsView(root) {
           }, h("div", { class: "row" }, bName, bIcon, h("button", { class: "main" }, "إضافة"))))),
       ...cards);
   });
+}
+
+function fmtBytes(b) {
+  if (!b || b <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = b, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 2)} ${units[i]}`;
+}
+
+let libState = { loaded: false, assets: [], stats: null, backups: null, query: "", approvedOnly: false, projectId: "" };
+async function loadLibraryData() {
+  const qs = new URLSearchParams();
+  if (libState.query) qs.set("q", libState.query);
+  if (libState.approvedOnly) qs.set("approvedOnly", "true");
+  if (libState.projectId) qs.set("projectId", libState.projectId);
+  const [aRes, sRes, bRes] = await Promise.all([
+    api(`assets?${qs.toString()}`),
+    api("storage/stats"),
+    api("durable/backups"),
+  ]);
+  libState.assets = aRes.assets || [];
+  libState.stats = sRes;
+  libState.backups = bRes;
+  libState.loaded = true;
+}
+
+function libraryView(root) {
+  root.className = "view";
+  if (root.dataset.view !== "library" || !root.firstChild) {
+    root.dataset.view = "library";
+    root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "المكتبة والتخزين والنسخ الاحتياطي"), h("div", { id: "lib-body" }, h("p", { class: "hint" }, "بيحمّل بيانات التخزين والمكتبة…"))));
+    loadLibraryData().then(() => drawLibrary()).catch((e) => toast(e.message));
+  } else if (libState.loaded) {
+    drawLibrary();
+  }
+}
+
+function drawLibrary() {
+  const box = document.getElementById("lib-body");
+  if (!box || view !== "library") return;
+  const st = libState.stats || {};
+  const gd = st.gdrive || { configured: false, accounts: [], queue: { pending: 0, uploading: 0, failed: 0, done: 0 }, cache: {} };
+  const disk = st.disk;
+  const bks = libState.backups?.backups || [];
+  const redirectUri = `${location.origin}/api/gdrive/callback`;
+
+  const cidIn = h("input", { dir: "ltr", placeholder: "Google OAuth Client ID" });
+  const csecIn = h("input", { type: "password", dir: "ltr", placeholder: "Google OAuth Client Secret" });
+  const qIn = h("input", { value: libState.query, placeholder: "ابحث بالاسم أو المشروع أو البرومبت…", oninput: (e) => { libState.query = e.target.value; } });
+  const appChk = h("input", { type: "checkbox", checked: libState.approvedOnly, onchange: async (e) => { libState.approvedOnly = e.target.checked; await loadLibraryData(); drawLibrary(); } });
+  const upFile = h("input", { type: "file", hidden: true, onchange: async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const b64 = String(reader.result || "").split(",")[1] || "";
+        await api("assets", { name: f.name, base64: b64, mimeType: f.type || undefined, projectId: S.chat.projectId, approve: true });
+        toast(`اتحفظ الملف: ${f.name}`);
+        await loadLibraryData(); drawLibrary();
+      } catch (err) { toast(`فشل الرفع: ${err.message}`); }
+    };
+    reader.readAsDataURL(f);
+  } });
+
+  const syncBadge = (s) => s === "synced" ? "🟢 متزامن" : s === "pending_upload" ? "🟡 جاري الرفع" : s === "sync_failed" ? "🔴 فشل الرفع" : "💾 محلي";
+
+  box.replaceChildren(
+    // 1. Storage & Disk Overview
+    h("div", { class: "panel" },
+      h("div", { class: "row" },
+        h("h3", { style: "margin:0" }, "لوحة التخزين (Storage Dashboard)"),
+        h("span", { class: "space" }),
+        h("button", { type: "button", class: "quiet", onclick: async () => { await loadLibraryData(); drawLibrary(); toast("تم التحديث"); } }, "تحديث"),
+        h("button", { type: "button", class: "quiet", onclick: act(async () => { const r = await api("storage/cleanup", { maxAgeHours: 24 }); toast(`اتنظف ${r.removedAssets} ملف مؤقت (${fmtBytes(r.freedBytes)})`); await loadLibraryData(); drawLibrary(); }) }, "تنظيف المؤقت الآمن")),
+      h("div", { class: "row", style: "margin-top:10px;gap:10px;flex-wrap:wrap" },
+        disk && h("span", { class: `chip${disk.pressure !== "ok" ? " warn" : ""}` }, `💿 VPS Disk: ${fmtBytes(disk.freeBytes)} فاضي (${disk.usedPct}% مستخدم)`),
+        h("span", { class: "chip" }, `📦 الملفات: ${st.totalAssets || 0} (${st.totalRevisions || 0} إصدار)`),
+        h("span", { class: "chip" }, `💾 الكاش المحلي: ${fmtBytes(st.physicalBytes || 0)} (توفير Dedup: ${fmtBytes(st.dedupSavedBytes || 0)})`),
+        h("span", { class: "chip" }, `☁️ طابور الرفع: ${gd.queue.pending} معلق · ${gd.queue.failed} فاشل · ${gd.queue.done} مكتمل`))),
+
+    // 2. Google Drive 5TB Connection Panel
+    h("div", { class: "panel" },
+      h("div", { class: "row" },
+        h("h3", { style: "margin:0" }, "☁️ Google Drive (التخزين الأساسي 5TB)"),
+        h("span", { class: "space" }),
+        gd.configured && h("button", {
+          type: "button",
+          class: "main",
+          onclick: async () => {
+            try {
+              const r = await api("gdrive/auth-url", { label: "Primary 5TB" });
+              location.href = r.url;
+            } catch (err) { toast(err.message); }
+          },
+        }, gd.accounts.length ? "+ ربط حساب Drive إضافي" : "ربط حساب Google Drive")),
+      ...(gd.accounts.length
+        ? gd.accounts.map((a) => h("div", { class: "row", style: "margin-top:8px;padding:8px;border:1px solid var(--line,rgba(255,255,255,.08));border-radius:8px" },
+            h("strong", {}, `${a.displayName} (${a.email})`),
+            h("span", { class: `tag ${a.status === "connected" ? "done" : "failed"}` }, a.status === "connected" ? "متصل" : a.status),
+            h("span", { class: "chip", dir: "ltr" }, `${fmtBytes(a.quotaUsedBytes)} / ${fmtBytes(a.quotaTotalBytes)}`),
+            h("span", { class: "space" }),
+            h("button", { type: "button", class: "quiet", onclick: act(async () => { await api("gdrive/sync", {}); await loadLibraryData(); drawLibrary(); }, "تمت المزامنة") }, "مزامنة الآن"),
+            gd.queue.failed > 0 && h("button", { type: "button", class: "quiet", onclick: act(async () => { await api("gdrive/retry-failed", {}); await loadLibraryData(); drawLibrary(); }, "جاري إعادة المحاولة") }, "إعادة الفاشل"),
+            h("button", { type: "button", class: "quiet bad", onclick: act(async () => { await api(`gdrive/accounts/${a.id}/disconnect`, {}); await loadLibraryData(); drawLibrary(); }, "تم الفصل") }, "فصل")))
+        : [h("p", { class: "hint", style: "margin:8px 0" }, "اربط حساب Google Drive (5TB) عشان الملفات والصور والفيديوهات تترفع تلقائيًا في الخلفية داخل مجلد Instinct Workspace.")]),
+      h("details", { style: "margin-top:10px", open: !gd.configured },
+        h("summary", {}, gd.configured ? "تحديث إعدادات Google OAuth" : "إعداد Google Cloud OAuth (مرة واحدة)"),
+        h("p", { class: "hint", style: "margin:6px 0" }, "أضف الـ Redirect URI ده في Google Cloud Console: ", h("code", { dir: "ltr" }, redirectUri)),
+        h("form", {
+          style: "margin-top:6px",
+          onsubmit: act(async (e) => {
+            e.preventDefault();
+            await api("gdrive/config", { clientId: cidIn.value, clientSecret: csecIn.value, redirectUri });
+            cidIn.value = ""; csecIn.value = "";
+            await loadLibraryData(); drawLibrary();
+          }, "اتحفظت إعدادات Google OAuth — دوس «ربط حساب Google Drive»"),
+        }, h("div", { class: "two" }, cidIn, csecIn), h("button", { class: "main", style: "margin-top:8px" }, "حفظ OAuth")))),
+
+    // 3. Encrypted Offsite Backup & Restore Verification Panel
+    h("div", { class: "panel" },
+      h("div", { class: "row" },
+        h("h3", { style: "margin:0" }, "🛡️ النسخ الاحتياطي المشفر (Encrypted Offsite Backup)"),
+        h("span", { class: "space" }),
+        h("button", {
+          type: "button",
+          class: "main",
+          onclick: act(async () => {
+            const r = await api("durable/backup", { verify: true, label: "manual" });
+            toast(r.verification?.ok ? `✅ نسخة مشفرة جاهزة وتم التحقق من استعادتها (${fmtBytes(r.sizeBytes)})` : `⚠️ تحذير في التحقق: ${r.verification?.error || "failed"}`, 8000);
+            await loadLibraryData(); drawLibrary();
+          }),
+        }, "إنشاء نسخة مشفرة + تحقق استعادة")),
+      bks.length
+        ? h("ul", { class: "list", style: "margin-top:8px" }, bks.slice(0, 5).map((b) => h("li", { class: "row", style: "padding:6px 0" },
+            h("code", { dir: "ltr" }, b.filename),
+            h("span", { class: "chip" }, fmtBytes(b.sizeBytes)),
+            h("span", { class: "space" }),
+            h("a", { class: "btn", href: `/api/durable/backups/${encodeURIComponent(b.filename)}`, download: b.filename }, "تنزيل لجهازك"))))
+        : h("p", { class: "hint", style: "margin-top:8px" }, "مفيش نسخ احتياطية محفوظة لسه. دوس «إنشاء نسخة مشفرة + تحقق استعادة».")),
+
+    // 4. Asset Library Explorer
+    h("div", { class: "panel" },
+      h("div", { class: "row" },
+        h("h3", { style: "margin:0" }, `📁 مكتبة الملفات (${libState.assets.length})`),
+        h("span", { class: "space" }),
+        upFile,
+        h("button", { type: "button", class: "main", onclick: () => upFile.click() }, "+ رفع ملف للمشروع")),
+      h("form", {
+        class: "row",
+        style: "margin-top:8px;gap:8px",
+        onsubmit: async (e) => { e.preventDefault(); await loadLibraryData(); drawLibrary(); },
+      }, qIn, h("label", { class: "row", style: "gap:4px;margin:0" }, appChk, "المعتمد فقط"), h("button", { type: "submit" }, "بحث")),
+      libState.assets.length
+        ? h("ul", { class: "list", style: "margin-top:10px" }, libState.assets.map((a) => h("li", { class: "panel", style: "margin:6px 0;padding:10px" },
+            h("div", { class: "row" },
+              h("strong", {}, h("bdi", {}, a.name)),
+              h("span", { class: "chip", dir: "ltr" }, a.folderPath),
+              h("span", { class: "chip" }, `v${a.headRevision?.versionNum || 1}`),
+              a.approvedRevisionId && h("span", { class: "tag done" }, `معتمد v${a.approvedRevision?.versionNum || 1}`),
+              h("span", { class: "chip" }, syncBadge(a.headRevision?.syncStatus)),
+              h("span", { class: "space" }),
+              !a.approvedRevisionId && h("button", { type: "button", class: "quiet", onclick: act(async () => { await api(`assets/${a.id}/approve`, {}); await loadLibraryData(); drawLibrary(); }, "تم اعتماد الإصدار") }, "اعتماد"),
+              h("a", { class: "btn", href: `/api/assets/${a.id}/content${a.approvedRevisionId ? "?approved=true" : ""}`, target: "_blank" }, "فتح / تنزيل")),
+            a.headRevision?.sha256 && h("div", { class: "hint", dir: "ltr", style: "margin-top:4px;font-size:.78rem" }, `SHA-256: ${a.headRevision.sha256.slice(0, 16)}… · ${fmtBytes(a.headRevision.sizeBytes)}`))))
+        : h("p", { class: "hint", style: "margin-top:10px" }, "مفيش ملفات في المكتبة لسه. ارفع ملف أو خلي الوكيل يولّد صورة/مستند.")));
 }
 
 const tag = (t) => h("span", { class: `tag ${t.status}` }, t.status === "waiting" ? WAIT[t.waitingFor] || STATUS.waiting : STATUS[t.status]);

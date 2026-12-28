@@ -37,6 +37,7 @@ import { DurableStore } from "./durable-store.js";
 import { BackupManager } from "./backup-manager.js";
 import { ProjectStore, type ProjectStatus } from "./projects.js";
 import { AssetVault, assetVaultTools, type AssetClass, type AssetScope } from "./asset-vault.js";
+import { GoogleDriveManager } from "./gdrive-storage.js";
 import { ProjectContextEngine } from "./project-context.js";
 import { ResourceLeaseManager } from "./resource-leases.js";
 import { ActionLedger, buildIdempotencyKey, isSideEffectTool } from "./action-ledger.js";
@@ -106,6 +107,7 @@ export function createWebApp(deps: WebDeps) {
   const backups = new BackupManager(durable, state.path(""));
   const projects = new ProjectStore(durable);
   const assetVault = new AssetVault(durable, state.path(""));
+  const gdrive = new GoogleDriveManager(durable, assetVault, state.path(""), { log });
   const resolveConversationScope = (conversationKey: string): { businessId: string; projectId: string } => {
     const tid = taskIdOf(conversationKey);
     if (tid) {
@@ -893,10 +895,87 @@ export function createWebApp(deps: WebDeps) {
       switch (route) {
         case "GET state":
           return json(res, 200, await snapshot());
+        case "GET gdrive": {
+          if (parts[1] === "status" || !parts[1]) {
+            return json(res, 200, gdrive.summary());
+          }
+          if (parts[1] === "queue") {
+            const st = (url.searchParams.get("status") || undefined) as any;
+            return json(res, 200, { items: gdrive.listQueue(st, Number(url.searchParams.get("limit") || 50)) });
+          }
+          if (parts[1] === "callback") {
+            const code = url.searchParams.get("code") || "";
+            const stParam = url.searchParams.get("state") || "";
+            if (!code || !stParam) {
+              res.writeHead(302, { location: "/?gdrive=error" });
+              res.end();
+              return true;
+            }
+            try {
+              await gdrive.completeOAuthCallback(code, stParam);
+              res.writeHead(302, { location: "/?gdrive=connected" });
+              res.end();
+              return true;
+            } catch (err) {
+              res.writeHead(302, { location: `/?gdrive=error&msg=${encodeURIComponent(err instanceof Error ? err.message : String(err))}` });
+              res.end();
+              return true;
+            }
+          }
+          return json(res, 404, { error: "not found" });
+        }
+        case "POST gdrive": {
+          if (parts[1] === "config") {
+            const clientId = str(body.clientId);
+            const clientSecret = str(body.clientSecret);
+            const proto = String(req.headers["x-forwarded-proto"] || "https");
+            const host = String(req.headers["x-forwarded-host"] || req.headers.host || "instinct.drvotech.com");
+            const redirectUri = str(body.redirectUri) || `${proto}://${host}/api/gdrive/callback`;
+            if (!clientId || !clientSecret) return json(res, 400, { error: "clientId and clientSecret are required" });
+            gdrive.saveOAuthConfig({ clientId, clientSecret, redirectUri, ...(str(body.scope) ? { scope: str(body.scope) } : {}) });
+            return json(res, 200, { ok: true, redirectUri, configured: true });
+          }
+          if (parts[1] === "auth-url") {
+            try {
+              const authInfo = gdrive.buildAuthUrl({
+                label: str(body.label) || "Primary 5TB",
+                fullDriveScope: body.fullDriveScope === true,
+              });
+              return json(res, 200, { ok: true, ...authInfo });
+            } catch (err) {
+              return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+            }
+          }
+          if (parts[1] === "sync") {
+            const syncRes = await gdrive.processSyncQueue(Number(body.maxItems || 10));
+            return json(res, 200, { ok: true, ...syncRes, summary: gdrive.summary() });
+          }
+          if (parts[1] === "retry-failed") {
+            const retried = gdrive.retryFailed();
+            return json(res, 200, { ok: true, retried });
+          }
+          if (parts[1] === "evict-cache") {
+            const targetBytes = typeof body.targetMaxBytes === "number" ? body.targetMaxBytes : undefined;
+            return json(res, 200, { ok: true, ...gdrive.evictLocalCache(targetBytes) });
+          }
+          if (parts[1] === "accounts" && parts[2] && parts[3] === "disconnect") {
+            return json(res, 200, { ok: gdrive.disconnectAccount(parts[2]) });
+          }
+          if (parts[1] === "accounts" && parts[2] && parts[3] === "refresh-quota") {
+            const acct = await gdrive.refreshQuota(parts[2]);
+            return json(res, acct ? 200 : 404, acct ? { ok: true, account: acct } : { error: "not found" });
+          }
+          if (parts[1] === "accounts" && parts[2] && parts[3] === "poll-changes") {
+            const ch = await gdrive.pollRemoteChanges(parts[2]);
+            return json(res, 200, { ok: true, ...ch });
+          }
+          return json(res, 404, { error: "not found" });
+        }
         case "GET storage":
           if (parts[1] === "stats" || !parts[1]) {
             return json(res, 200, {
               ...assetVault.telemetry(),
+              gdrive: gdrive.summary(),
               backups: backups.status(),
             });
           }
@@ -941,6 +1020,14 @@ export function createWebApp(deps: WebDeps) {
             if (!revId) return json(res, 404, { error: "revision not found" });
             const rev = assetVault.getRevision(revId);
             if (!rev) return json(res, 404, { error: "revision not found" });
+            // Transparent Cold -> Hot hydration from Google Drive if blob was evicted from local cache
+            if (!assetVault.getBackend(rev.backendId).exists(rev.storageKey) && rev.remoteFileId) {
+              try {
+                await gdrive.hydrateRevision(rev);
+              } catch (err) {
+                return json(res, 502, { error: err instanceof Error ? err.message : "Drive hydration failed" });
+              }
+            }
             const rangeHeader = req.headers.range;
             if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
               const [sStr, eStr] = rangeHeader.replace("bytes=", "").split("-");
@@ -1011,6 +1098,7 @@ export function createWebApp(deps: WebDeps) {
               createdBy: "owner",
             });
             projects.recordEvent(projectId, "asset_saved", `تم حفظ ملف: ${saved.asset.name} (v${saved.revision.versionNum})`, { assetId: saved.asset.id, revisionId: saved.revision.id }, "owner");
+            gdrive.enqueueRevision(saved.revision.id);
             return json(res, 200, { ok: true, ...saved });
           }
           if (verb === "approve") {
@@ -2000,10 +2088,12 @@ export function createWebApp(deps: WebDeps) {
     async start(): Promise<void> {
       tasks.start();
       hub.start();
+      gdrive.startBackgroundWorker();
       // A slow connector must not hold the dashboard back.
       void mcp.startAll();
     },
     async close(): Promise<void> {
+      gdrive.stop();
       live.close();
       profiler.flush();
       tasks.stop();

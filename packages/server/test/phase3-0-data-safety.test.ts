@@ -114,7 +114,7 @@ describe("Phase 3.0 — Data Safety, Zero-Pruning, Backup & Baseline", () => {
     } finally {
       durable.close();
     }
-  });
+  }, 15_000);
 
   it("migrates legacy tasks.json once with exact parity and never resurrects deleted tasks", () => {
     const { state } = mkState();

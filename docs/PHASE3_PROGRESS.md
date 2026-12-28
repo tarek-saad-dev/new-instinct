@@ -8,11 +8,11 @@ This report tracks all Phase 3 milestones, architecture invariants, real benchma
 
 | Phase | Scope | PR | Status | Live Verified |
 |---|---|---|---|---|
-| **3.0** | Data Safety, Zero-Pruning, SQLite WAL Source of Truth, Encrypted Backup + Isolated Restore Verification, Baseline Telemetry | PR #32 (`26de6a5`) | 🟢 Merged (`test` + `windows` passed) | Pending final deploy |
-| **3.1** | Projects + Multi-Chat + Project State Foundation + My Projects Dashboard | PR #33 | 🟢 Implemented & CI `test` passed | Pending merge & deploy |
-| **3.2A** | Local Asset Vault + `BlobStorageBackend` + Storage Policies + Auto-Ingestion + Versioning + 8 Scoped Tools + Telemetry | PR #34 | 🟢 Implemented & 4/4 Acceptance Tests Passed | Pending merge & deploy |
-| **3.3** | Project Context Engine + Memory Inheritance (`Personal → Business → Project → Task`) + Atomic Continue Engine | PR #35 | 🟢 Implemented & 3/3 Tests Passed | Pending merge & deploy |
-| **3.2B** | Google Drive Multi-Account Adapter + Background Sync + Offsite Encrypted Backup | — | 🟡 Ready to plug into `BlobStorageBackend` on Drive account readiness | — |
+| **3.0** | Data Safety, Zero-Pruning, SQLite WAL Source of Truth, Encrypted Backup + Isolated Restore Verification, Baseline Telemetry | PR #32 (`26de6a5`) | 🟢 Merged | ✅ Live (`schemaVersion=2`, `fts5=true`, `integrity=ok`) |
+| **3.1** | Projects + Multi-Chat + Project State Foundation + My Projects Dashboard | PR #33 (`2adca40`) | 🟢 Merged | ✅ Live (`المشاريع` + `.proj-bar` + `57` msgs migrated) |
+| **3.2A** | Local Asset Vault + `BlobStorageBackend` + Storage Policies + Auto-Ingestion + Versioning + 8 Scoped Tools + Telemetry | PR #34 (`ecd9689`) | 🟢 Merged | ✅ Live (`GET /api/storage/stats` 200) |
+| **3.3** | Project Context Engine + Memory Inheritance (`Personal → Business → Project → Task`) + Atomic Continue Engine | PR #35 (`5c5b337`) | 🟢 Merged | ✅ Live (`5c5b337`) |
+| **3.2B** | Google Drive 5TB Multi-Account Adapter + Resumable Uploads + Smart Cache + Two-Way Changes + Library/Storage/Backup UI | `feat/phase3-2b-gdrive-library-backup-ui` | 🟢 Implemented & Testing | Pending PR & Deploy |
 
 ---
 
