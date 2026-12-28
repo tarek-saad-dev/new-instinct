@@ -42,19 +42,38 @@ export interface DurableHealth {
   journalMode: string;
   sizeBytes: number;
   taskCount: number;
+  archivedTaskCount: number;
   checkpointCount: number;
   activeLeaseCount: number;
   migratedFromJson: boolean;
+  fts5Supported: boolean;
+}
+
+export interface TaskPaginationQuery {
+  limit?: number;
+  offset?: number;
+  businessId?: string;
+  status?: string;
+  includeArchived?: boolean;
+}
+
+export interface TaskPaginationResult<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
 }
 
 const DB_FILE = "instinct-durable.db";
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 export class DurableStore {
   readonly dbPath: string;
   readonly db: DatabaseSync;
   private closed = false;
   private migratedFromJson = false;
+  private fts5Checked: boolean | null = null;
 
   constructor(private readonly state: StateDir) {
     state.ensure();
@@ -86,6 +105,7 @@ export class DurableStore {
         created_at TEXT NOT NULL,
         started_at TEXT,
         finished_at TEXT,
+        archived_at TEXT,
         updated_at TEXT NOT NULL,
         payload_json TEXT NOT NULL
       );
@@ -94,6 +114,8 @@ export class DurableStore {
         ON tasks(status, priority, created_at);
       CREATE INDEX IF NOT EXISTS idx_tasks_business
         ON tasks(business_id, status);
+      CREATE INDEX IF NOT EXISTS idx_tasks_created_desc
+        ON tasks(created_at DESC);
 
       CREATE TABLE IF NOT EXISTS task_checkpoints (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,18 +143,76 @@ export class DurableStore {
       );
     `);
 
+    // Non-destructive v1 -> v2 column upgrade for existing production DBs
+    this.ensureColumn("tasks", "archived_at", "TEXT");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_archived_created ON tasks(archived_at, created_at DESC)");
+
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
       .run(String(SCHEMA_VERSION));
   }
 
+  ensureColumn(table: string, column: string, sqlType: string): boolean {
+    const cols = this.db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
+    if (cols.some((c) => c.name === column)) return false;
+    this.db.exec(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${sqlType}`);
+    return true;
+  }
+
+  isFts5Supported(): boolean {
+    if (this.fts5Checked !== null) return this.fts5Checked;
+    try {
+      const probe = new DatabaseSync(":memory:");
+      try {
+        probe.exec("CREATE VIRTUAL TABLE _fts5_probe USING fts5(content);");
+        this.fts5Checked = true;
+      } finally {
+        probe.close();
+      }
+    } catch {
+      this.fts5Checked = false;
+    }
+    return this.fts5Checked;
+  }
+
+  /** Atomic online WAL-safe snapshot to a destination path. */
+  vacuumInto(destPath: string): void {
+    if (this.closed) throw new Error("DurableStore is closed");
+    if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+    this.db.prepare("VACUUM INTO ?").run(destPath);
+  }
+
+  verifyIntegrity(): {
+    ok: boolean;
+    integrityCheck: string;
+    foreignKeyErrors: number;
+    fts5Supported: boolean;
+  } {
+    const ic = this.db.prepare("PRAGMA integrity_check").get() as { integrity_check?: string } | undefined;
+    const integrityCheck = String(ic?.integrity_check ?? "unknown");
+    const fk = this.db.prepare("PRAGMA foreign_key_check").all();
+    const fts5Supported = this.isFts5Supported();
+    return {
+      ok: integrityCheck === "ok" && fk.length === 0,
+      integrityCheck,
+      foreignKeyErrors: fk.length,
+      fts5Supported,
+    };
+  }
+
   /**
-   * Non-destructive, idempotent migration from legacy `tasks.json` into SQLite WAL.
+   * Non-destructive, one-time idempotent migration from legacy `tasks.json` into SQLite WAL.
+   * Once marked migrated in `schema_meta`, legacy JSON will NEVER resurrect deleted/archived tasks.
    * Preserves original file + creates a one-time backup `tasks.json.bak-pre2b`.
    */
   migrateLegacyTasksJson<T extends { id: string; status: string; createdAt: string }>(
     legacyFile = "tasks.json",
   ): number {
+    const alreadyDone = this.db
+      .prepare("SELECT value FROM schema_meta WHERE key = 'tasks_json_migrated_v1'")
+      .get() as { value?: string } | undefined;
+    if (alreadyDone?.value) return 0;
+
     const srcPath = this.state.path(legacyFile);
     if (!fs.existsSync(srcPath)) return 0;
 
@@ -154,8 +234,8 @@ export class DurableStore {
       INSERT OR IGNORE INTO tasks (
         id, business_id, priority, status, waiting_for, progress_pct,
         retry_count, max_retries, worker_id, heartbeat_at,
-        created_at, started_at, finished_at, updated_at, payload_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        created_at, started_at, finished_at, archived_at, updated_at, payload_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     let imported = 0;
@@ -177,6 +257,7 @@ export class DurableStore {
           typeof t.createdAt === "string" ? t.createdAt : now,
           typeof t.startedAt === "string" ? t.startedAt : null,
           typeof t.finishedAt === "string" ? t.finishedAt : null,
+          typeof t.archivedAt === "string" ? t.archivedAt : null,
           now,
           JSON.stringify(t),
         );
@@ -192,7 +273,46 @@ export class DurableStore {
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('migrated_from_json_at', ?)")
       .run(now);
+    this.db
+      .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('tasks_json_migrated_v1', ?)")
+      .run(now);
     return imported;
+  }
+
+  listTasksPaginated<T>(query: TaskPaginationQuery = {}): TaskPaginationResult<T> {
+    if (this.closed) return { items: [], total: 0, limit: 50, offset: 0, hasMore: false };
+    const limit = Math.max(1, Math.min(500, Math.round(query.limit ?? 50)));
+    const offset = Math.max(0, Math.round(query.offset ?? 0));
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (!query.includeArchived) {
+      where.push("archived_at IS NULL");
+    }
+    if (query.businessId) {
+      where.push("business_id = ?");
+      params.push(query.businessId);
+    }
+    if (query.status) {
+      where.push("status = ?");
+      params.push(query.status);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM tasks ${whereSql}`)
+      .get(...params) as { c: number } | undefined;
+    const total = Number(totalRow?.c ?? 0);
+    const rows = this.db
+      .prepare(`SELECT payload_json FROM tasks ${whereSql} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as Array<{ payload_json: string }>;
+    const items: T[] = [];
+    for (const r of rows) {
+      try {
+        items.push(JSON.parse(r.payload_json) as T);
+      } catch {
+        /* ignore corrupt row */
+      }
+    }
+    return { items, total, limit, offset, hasMore: offset + items.length < total };
   }
 
   loadAllTasks<T>(): T[] {
@@ -219,8 +339,8 @@ export class DurableStore {
         INSERT INTO tasks (
           id, business_id, priority, status, waiting_for, progress_pct,
           retry_count, max_retries, worker_id, heartbeat_at,
-          created_at, started_at, finished_at, updated_at, payload_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          created_at, started_at, finished_at, archived_at, updated_at, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           business_id = excluded.business_id,
           priority = excluded.priority,
@@ -233,6 +353,7 @@ export class DurableStore {
           heartbeat_at = excluded.heartbeat_at,
           started_at = excluded.started_at,
           finished_at = excluded.finished_at,
+          archived_at = excluded.archived_at,
           updated_at = excluded.updated_at,
           payload_json = excluded.payload_json
       `)
@@ -250,6 +371,7 @@ export class DurableStore {
         String(task.createdAt ?? now),
         typeof task.startedAt === "string" ? task.startedAt : null,
         typeof task.finishedAt === "string" ? task.finishedAt : null,
+        typeof task.archivedAt === "string" ? task.archivedAt : null,
         now,
         JSON.stringify(task),
       );
@@ -401,6 +523,9 @@ export class DurableStore {
   health(): DurableHealth {
     const modeRow = this.db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined;
     const taskCount = Number((this.db.prepare("SELECT COUNT(*) AS c FROM tasks").get() as { c: number })?.c ?? 0);
+    const archivedTaskCount = Number(
+      (this.db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE archived_at IS NOT NULL").get() as { c: number })?.c ?? 0,
+    );
     const checkpointCount = Number(
       (this.db.prepare("SELECT COUNT(*) AS c FROM task_checkpoints").get() as { c: number })?.c ?? 0,
     );
@@ -427,9 +552,11 @@ export class DurableStore {
       journalMode: String(modeRow?.journal_mode ?? "unknown"),
       sizeBytes,
       taskCount,
+      archivedTaskCount,
       checkpointCount,
       activeLeaseCount,
       migratedFromJson: this.migratedFromJson,
+      fts5Supported: this.isFts5Supported(),
     };
   }
 
