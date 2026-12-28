@@ -38,6 +38,7 @@ import { ActionLedger } from "./action-ledger.js";
 import { buildIdentityAnchor, ScopedMemoryStore } from "./scoped-memory.js";
 import { SubtaskStore } from "./long-task-scheduler.js";
 import { describeToolAction, LiveActivityTracker } from "./live-activity.js";
+import { AccountVault, autonomousAuthGuidance, type MailboxProvider, type SiteAuthMethod } from "./account-vault.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -103,6 +104,7 @@ export function createWebApp(deps: WebDeps) {
   }
   const scopedMemory = new ScopedMemoryStore(durable);
   const subtasks = new SubtaskStore(durable);
+  const vault = new AccountVault(state, durable);
   const loopGuard = new LoopGuard(profiler);
   const live = new LiveActivityTracker();
   const llmLiveHooks: LlmLiveHooks = {
@@ -832,6 +834,64 @@ export function createWebApp(deps: WebDeps) {
             return true;
           }
           return json(res, 200, { active: live.allActive() });
+        case "GET vault":
+          return json(res, 200, {
+            mailboxes: vault.listMailboxes(url.searchParams.get("businessId") || undefined),
+            accounts: vault.listAccounts({
+              ...(url.searchParams.get("domain") ? { domain: url.searchParams.get("domain")! } : {}),
+              ...(url.searchParams.get("businessId") ? { businessId: url.searchParams.get("businessId")! } : {}),
+            }),
+          });
+        case "POST vault": {
+          const [, kind, id, action] = parts;
+          if (kind === "mailbox") {
+            if (!id) {
+              if (str(body.ownerEmail)) {
+                const mb = vault.registerOwnerMailbox({
+                  email: str(body.ownerEmail),
+                  businessId: str(body.businessId) || "default",
+                  notes: str(body.notes) || "Owner Gmail",
+                });
+                return json(res, 200, { ok: true, mailbox: mb });
+              }
+              const created = await vault.createMailbox({
+                businessId: str(body.businessId) || "default",
+                notes: str(body.notes) || undefined,
+                ...(str(body.provider) ? { preferredProvider: str(body.provider) as MailboxProvider } : {}),
+              });
+              return json(res, 200, { ok: true, ...created });
+            }
+            if (action === "inbox") {
+              const messages = await vault.fetchMessages(id);
+              return json(res, 200, { ok: true, messages });
+            }
+            if (action === "delete") {
+              return json(res, 200, { ok: vault.deleteMailbox(id) });
+            }
+          }
+          if (kind === "account") {
+            if (!id) {
+              const acc = vault.saveAccount({
+                domain: str(body.domain),
+                siteName: str(body.siteName) || undefined,
+                businessId: str(body.businessId) || "default",
+                authMethod: (str(body.authMethod) || "email_otp") as SiteAuthMethod,
+                email: str(body.email) || undefined,
+                password: typeof body.password === "string" ? body.password : undefined,
+                notes: str(body.notes) || undefined,
+              });
+              return json(res, 200, { ok: true, account: acc });
+            }
+            if (action === "reveal") {
+              const password = vault.getAccountPassword(id);
+              return json(res, 200, { ok: true, password: password ?? "" });
+            }
+            if (action === "delete") {
+              return json(res, 200, { ok: vault.deleteAccount(id) });
+            }
+          }
+          return json(res, 404, { error: "not found" });
+        }
         case "GET leases":
           return json(res, 200, leases.snapshot());
         case "GET ledger": {
@@ -1334,7 +1394,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, scopedMemory, subtasks, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, scopedMemory, subtasks, vault, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });
