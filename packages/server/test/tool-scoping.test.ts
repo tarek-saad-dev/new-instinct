@@ -186,4 +186,109 @@ describe("Dynamic Tool Scoping (withToolScoping)", () => {
     expect(escNames).toContain("pc_apps");
     expect(escNames).toContain("web_search");
   });
+
+  it("prunes stale prior-turn screenshots so plain-text follow-ups never get locked into vision-only models, and caps current-turn images to 2", () => {
+    const shot = (id: string) => ({
+      role: "toolResult",
+      toolName: "computer",
+      isError: false,
+      content: [
+        { type: "text", text: `{"format":"jpeg","ok":true,"id":"${id}"}` },
+        { type: "image", mimeType: "image/jpeg", data: `IMG_${id}` },
+      ],
+    });
+
+    // Prior turn had a computer screenshot; new user message is plain text -> stale screenshot MUST be stripped!
+    const followUp = pruneRedundantToolImages(
+      [
+        { role: "user", content: "انشر الموقع" },
+        shot("OLD_1"),
+        shot("OLD_2"),
+        { role: "assistant", content: "تم" },
+        { role: "user", content: "ده text مش موقع شغال الناس تستخدمه !!" },
+      ],
+      "ده text مش موقع شغال الناس تستخدمه !!",
+    );
+    expect(followUp.visionReason).toBe("pruned_stale_history");
+    const remainingImgs = followUp.messages.flatMap((m: any) =>
+      Array.isArray(m.content) ? m.content.filter((c: any) => c?.type === "image") : [],
+    );
+    expect(remainingImgs).toHaveLength(0);
+
+    // Same turn with 4 screenshots -> keeps only the latest 2!
+    const sameTurn = pruneRedundantToolImages(
+      [
+        { role: "user", content: "شوف الصفحة" },
+        shot("CUR_1"),
+        shot("CUR_2"),
+        shot("CUR_3"),
+        shot("CUR_4"),
+      ],
+      "شوف الصفحة",
+    );
+    const keptImgs = sameTurn.messages.flatMap((m: any) =>
+      Array.isArray(m.content) ? m.content.filter((c: any) => c?.type === "image").map((c: any) => c.data) : [],
+    );
+    expect(keptImgs).toEqual(["IMG_CUR_3", "IMG_CUR_4"]);
+  });
+
+  it("transparently retries without tool images when vision provider returns 503 all_providers_failed / 429 quota", async () => {
+    const seenHasImage: boolean[] = [];
+    const inner = async (_model: any, context: any) => {
+      const hasImg = context.messages.some(
+        (m: any) => Array.isArray(m.content) && m.content.some((c: any) => c?.type === "image"),
+      );
+      seenHasImage.push(hasImg);
+      if (hasImg) {
+        const errMsg = { stopReason: "error", errorMessage: '503: {"code":"all_providers_failed"}', content: [] };
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "error", reason: "error", error: errMsg };
+          },
+          async result() {
+            return errMsg;
+          },
+        };
+      }
+      const okMsg = { stopReason: "stop", content: [{ type: "text", text: "تم الحل بموديل نصي سريع" }] };
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "text_delta", delta: "تم الحل بموديل نصي سريع" };
+          yield { type: "done", reason: "stop", message: okMsg };
+        },
+        async result() {
+          return okMsg;
+        },
+      };
+    };
+
+    const wrapped = withToolScoping(inner as any);
+    const stream = await wrapped(
+      { id: "role:agent-act" } as any,
+      {
+        messages: [
+          { role: "system", content: "Rules", toolsAdded: MOCK_35_TOOLS },
+          { role: "user", content: "شوف الصورة دي في المتصفح" },
+          {
+            role: "toolResult",
+            toolName: "computer",
+            isError: false,
+            content: [
+              { type: "text", text: '{"format":"jpeg","ok":true}' },
+              { type: "image", mimeType: "image/jpeg", data: "BASE64" },
+            ],
+          },
+        ],
+      } as any,
+    );
+
+    const events: any[] = [];
+    for await (const ev of stream as any) events.push(ev);
+    const finalMsg = await stream.result();
+
+    expect(seenHasImage).toEqual([true, false]);
+    expect(events.some((e) => e.type === "text_delta")).toBe(true);
+    expect((finalMsg as any).stopReason).toBe("stop");
+    expect((finalMsg as any).content[0].text).toContain("تم الحل");
+  });
 });

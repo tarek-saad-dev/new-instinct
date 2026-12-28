@@ -28,7 +28,9 @@ export type VisionReason =
   | "user_visual_intent"
   | "dom_insufficient"
   | "explicit_screenshot"
-  | "skipped_dom_sufficient";
+  | "skipped_dom_sufficient"
+  | "pruned_stale_history"
+  | "degraded_quota_failover";
 
 const CORE_ALWAYS = new Set(["ask_owner"]);
 const TASK_ONLY_TOOLS = new Set(["task_finish"]);
@@ -166,8 +168,34 @@ export function scopeSystemPrompt(promptText: string, domains: readonly ToolScop
 }
 
 /**
- * DOM-First Vision Pruning: strips redundant screenshots from `toolResult` messages
- * when clean structured DOM text is already present and visual pixels are not needed.
+ * Strips ALL image blocks from `toolResult` messages (used for emergency vision->text failover
+ * when vision provider quota is exhausted so fast text+tools models can continue seamlessly).
+ */
+export function stripAllToolImages(messages: readonly any[]): any[] {
+  return messages.map((m) => {
+    if (!m || m.role !== "toolResult" || !Array.isArray(m.content)) return m;
+    if (!m.content.some((c: any) => c?.type === "image")) return m;
+    const kept = m.content.filter((c: any) => c?.type !== "image");
+    return {
+      ...m,
+      content: [
+        ...kept,
+        {
+          type: "text",
+          text: "[Screenshot omitted because vision model quota was temporarily exhausted; continue using DOM text / browser_read / tools.]",
+        },
+      ],
+    };
+  });
+}
+
+/**
+ * DOM-First & Stale-History Vision Pruning:
+ * 1. ALWAYS strips stale `toolResult` screenshots from PRIOR turns (before the latest `user` message),
+ *    so a plain-text follow-up never gets locked into vision-only providers forever.
+ * 2. Within the current turn, keeps at most the latest 2 `toolResult` screenshots (prevents 10x vision token burn).
+ * 3. For `browser_*` tools in the current turn, drops redundant screenshots when clean structured DOM is already present
+ *    and the user's intent does not require visual inspection.
  */
 export function pruneRedundantToolImages(
   messages: readonly any[],
@@ -180,20 +208,67 @@ export function pruneRedundantToolImages(
     return { messages: [...messages], visionReason: "no_image" };
   }
 
-  // Always keep images if the user explicitly wants visual/image inspection or generation
-  if (VISUAL_INTENT_RE.test(intentText)) {
-    return { messages: [...messages], visionReason: "user_visual_intent" };
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user") {
+      lastUserIdx = i;
+      break;
+    }
   }
 
-  let keptReason: VisionReason | null = null;
-  let strippedAny = false;
+  // Find indices of current-turn toolResult messages containing images; cap at latest 2 to save vision quota
+  const currentTurnImgIndices: number[] = [];
+  for (let i = Math.max(0, lastUserIdx + 1); i < messages.length; i++) {
+    const m = messages[i];
+    if (m?.role === "toolResult" && Array.isArray(m.content) && m.content.some((c: any) => c?.type === "image")) {
+      currentTurnImgIndices.push(i);
+    }
+  }
+  const keepCurrentImgSet = new Set(currentTurnImgIndices.slice(-2));
 
-  const next = messages.map((m) => {
+  const userHasDirectImage = messages.some(
+    (m, idx) =>
+      idx >= Math.max(0, lastUserIdx) &&
+      m?.role === "user" &&
+      Array.isArray(m.content) &&
+      m.content.some((c: any) => c?.type === "image"),
+  );
+  const visualIntent = VISUAL_INTENT_RE.test(intentText);
+
+  let keptReason: VisionReason | null = userHasDirectImage ? "user_visual_intent" : null;
+  let strippedDom = false;
+  let strippedStale = false;
+
+  const next = messages.map((m, idx) => {
     if (!m || m.role !== "toolResult" || !Array.isArray(m.content)) return m;
     const hasImg = m.content.some((c: any) => c?.type === "image");
     if (!hasImg) return m;
 
-    // Explicit computer screenshot/zoom tool -> always keep image
+    // 1. Prior-turn tool screenshots are ALWAYS stale — strip them so new text turns can use fast Groq/Cerebras/etc.!
+    if (lastUserIdx >= 0 && idx < lastUserIdx) {
+      strippedStale = true;
+      return {
+        ...m,
+        content: m.content.filter((c: any) => c?.type !== "image"),
+      };
+    }
+
+    // 2. Older screenshots earlier in the same long turn (beyond latest 2) -> strip to protect vision quota!
+    if (!keepCurrentImgSet.has(idx)) {
+      strippedStale = true;
+      return {
+        ...m,
+        content: m.content.filter((c: any) => c?.type !== "image"),
+      };
+    }
+
+    // 3. Explicit user visual intent -> keep current-turn screenshots
+    if (visualIntent) {
+      keptReason = "user_visual_intent";
+      return m;
+    }
+
+    // 4. Explicit computer/phone/pc screenshot tool in current turn -> keep image
     if (m.toolName === "computer" || m.toolName === "computer_batch" || m.toolName === "phone" || m.toolName === "pc") {
       keptReason = "explicit_screenshot";
       return m;
@@ -213,14 +288,15 @@ export function pruneRedundantToolImages(
     }
 
     // Structured DOM is complete & clean: drop redundant screenshot image to keep turn text-only Fast Model!
-    strippedAny = true;
+    strippedDom = true;
     return {
       ...m,
       content: m.content.filter((c: any) => c?.type !== "image"),
     };
   });
 
-  const visionReason: VisionReason = keptReason ?? (strippedAny ? "skipped_dom_sufficient" : "no_image");
+  const visionReason: VisionReason =
+    keptReason ?? (strippedDom ? "skipped_dom_sufficient" : strippedStale ? "pruned_stale_history" : "no_image");
   return { messages: next, visionReason };
 }
 
@@ -410,6 +486,103 @@ export function withToolScoping(inner: StreamFn): StreamFn {
       __toolScope: enrichedDecision,
     } as typeof context;
 
-    return inner(model, nextContext, options);
+    const hasToolImages = finalMessages.some(
+      (m) => m?.role === "toolResult" && Array.isArray(m.content) && m.content.some((c: any) => c?.type === "image"),
+    );
+
+    const primaryStream = await inner(model, nextContext, options);
+    if (!hasToolImages || typeof (primaryStream as any)?.[Symbol.asyncIterator] !== "function") {
+      return primaryStream;
+    }
+
+    // Automatic Vision -> Text/DOM Quota Failover:
+    // If a vision request fails immediately with 503/429/all_providers_failed/quota before streaming any text,
+    // transparently retry ONCE with tool screenshots stripped so fast text+tools models (Groq/Cerebras/etc.) answer!
+    const QUOTA_FAIL_RE = /503|429|all_providers_failed|no_compatible_providers|quota|rate.?limit|resource.?exhausted/i;
+    const retryTextOnly = () => {
+      const degradedContext = {
+        ...context,
+        messages: stripAllToolImages(finalMessages),
+        __toolScope: { ...enrichedDecision, visionReason: "degraded_quota_failover" as VisionReason },
+      } as typeof context;
+      return inner(model, degradedContext, options);
+    };
+
+    let activeStream: any = primaryStream;
+    let resolveFallbackResult!: (v: any) => void;
+    let rejectFallbackResult!: (e: unknown) => void;
+    let usedFallback = false;
+    const fallbackResultPromise = new Promise<any>((res, rej) => {
+      resolveFallbackResult = res;
+      rejectFallbackResult = rej;
+    });
+
+    const wrappedStream: any = {
+      async *[Symbol.asyncIterator]() {
+        let emittedContent = false;
+        let failedQuota = false;
+        const buffered: any[] = [];
+        try {
+          for await (const ev of primaryStream as any) {
+            const t = String(ev?.type ?? "");
+            if (t === "error") {
+              const errMsg = String(ev?.error?.errorMessage ?? ev?.error?.message ?? "");
+              if (!emittedContent && QUOTA_FAIL_RE.test(errMsg)) {
+                failedQuota = true;
+                break;
+              }
+            }
+            if (t === "text_delta" || t === "toolcall_delta" || t === "toolcall_end") {
+              emittedContent = true;
+            }
+            if (emittedContent || t !== "start") {
+              for (const b of buffered.splice(0)) yield b;
+              yield ev;
+            } else {
+              buffered.push(ev);
+            }
+          }
+        } catch (err) {
+          if (!emittedContent && QUOTA_FAIL_RE.test(String((err as Error)?.message ?? err))) {
+            failedQuota = true;
+          } else {
+            rejectFallbackResult(err);
+            throw err;
+          }
+        }
+
+        if (!failedQuota) {
+          for (const b of buffered.splice(0)) yield b;
+          try {
+            resolveFallbackResult(await primaryStream.result());
+          } catch (e) {
+            rejectFallbackResult(e);
+          }
+          return;
+        }
+
+        usedFallback = true;
+        try {
+          activeStream = await retryTextOnly();
+          for await (const ev of activeStream) {
+            yield ev;
+          }
+          resolveFallbackResult(await activeStream.result());
+        } catch (err) {
+          rejectFallbackResult(err);
+          throw err;
+        }
+      },
+      result() {
+        return usedFallback ? fallbackResultPromise : primaryStream.result().then(async (r: any) => {
+          if (usedFallback) return fallbackResultPromise;
+          if (r?.stopReason === "error" && QUOTA_FAIL_RE.test(String(r?.errorMessage ?? ""))) {
+            return fallbackResultPromise.catch(() => r);
+          }
+          return r;
+        });
+      },
+    };
+    return wrappedStream;
   }) as StreamFn;
 }
