@@ -34,6 +34,7 @@ import { HotPathEngine, type HotPathSkill, type HotPathSkillKind, type SkillRisk
 import { classifyTask, type TaskClassification } from "./task-classifier.js";
 import { LoopGuard } from "./loop-guard.js";
 import { DurableStore } from "./durable-store.js";
+import { BackupManager } from "./backup-manager.js";
 import { ResourceLeaseManager } from "./resource-leases.js";
 import { ActionLedger, buildIdempotencyKey, isSideEffectTool } from "./action-ledger.js";
 import { buildIdentityAnchor, ScopedMemoryStore } from "./scoped-memory.js";
@@ -99,6 +100,7 @@ export function createWebApp(deps: WebDeps) {
   const budget = new Budget(state, () => settings.get().dailyBudgetUsd, () => deps.config.owner.timezone);
   const profiler = new LatencyProfiler(state);
   const durable = new DurableStore(state);
+  const backups = new BackupManager(durable, state.path(""));
   const leases = new ResourceLeaseManager(durable);
   const ledger = new ActionLedger(durable);
   const inFlightLedgerKeys = new Map<string, string>();
@@ -754,7 +756,8 @@ export function createWebApp(deps: WebDeps) {
       hasKey: !providerOf(modelSpec) || Boolean(deps.apiKeyFor(providerOf(modelSpec)!.id)),
       modelsVersion: hub.version,
       chat: { lines: chat.lines(), busy: chat.busy, waiting: Boolean(waits.get(chat.key)), key: chat.key, live: live.get(chat.key) ?? null },
-      tasks: tasks.list().map((t) => ({ id: t.id, title: t.title, businessId: t.businessId, priority: t.priority, progressPct: t.progressPct, status: t.status, waitingFor: t.waitingFor, model: t.model, createdAt: t.createdAt, finishedAt: t.finishedAt, createdBy: t.createdBy, last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined })).reverse(),
+      tasks: tasks.list().slice(-100).map((t) => ({ id: t.id, title: t.title, businessId: t.businessId, priority: t.priority, progressPct: t.progressPct, status: t.status, waitingFor: t.waitingFor, model: t.model, createdAt: t.createdAt, finishedAt: t.finishedAt, createdBy: t.createdBy, last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined })).reverse(),
+      tasksTotal: tasks.list().length,
       approvals: approvals.pending().map((a) => ({ token: a.token, summary: a.summary, tool: a.toolName, task: taskIdOf(a.conversationKey), createdAt: a.createdAt, expiresAt: a.expiresAt })),
       desktop: desktop ? { online: mode?.mode !== undefined, mode: mode?.mode, reason: takeover?.reason, task: takeover?.key ? taskIdOf(takeover.key) : undefined, holder: holder ? taskIdOf(holder) ?? "chat" : undefined } : undefined,
       phone: phone
@@ -1071,9 +1074,51 @@ export function createWebApp(deps: WebDeps) {
           });
           return json(res, 200, { ok: true, entry });
         }
-        case "GET durable":
-          if (parts[1] === "health") return json(res, 200, durable.health());
+        case "GET durable": {
+          if (parts[1] === "health") {
+            return json(res, 200, {
+              ...durable.health(),
+              baseline: backups.baselineMetrics(),
+              backups: backups.status(),
+            });
+          }
+          if (parts[1] === "integrity") {
+            return json(res, 200, durable.verifyIntegrity());
+          }
+          if (parts[1] === "backups" && !parts[2]) {
+            return json(res, 200, { ...backups.status(), backups: backups.listBackups() });
+          }
+          if (parts[1] === "backups" && parts[2]) {
+            const fullPath = backups.resolveBackupPath(decodeURIComponent(parts[2]));
+            if (!fullPath) return json(res, 404, { error: "backup not found" });
+            const st = fs.statSync(fullPath);
+            res.writeHead(200, {
+              "content-type": "application/octet-stream",
+              "content-length": String(st.size),
+              "content-disposition": `attachment; filename="${path.basename(fullPath)}"`,
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            });
+            fs.createReadStream(fullPath).pipe(res);
+            return true;
+          }
           return json(res, 404, { error: "not found" });
+        }
+        case "POST durable": {
+          if (parts[1] === "backup") {
+            const result = backups.createBackup({
+              verify: body.verify !== false,
+              ...(str(body.label) ? { label: str(body.label) } : {}),
+            });
+            return json(res, 200, result);
+          }
+          if (parts[1] === "backups" && parts[2] && parts[3] === "verify") {
+            const fullPath = backups.resolveBackupPath(decodeURIComponent(parts[2]));
+            if (!fullPath) return json(res, 404, { error: "backup not found" });
+            return json(res, 200, backups.verifyBackup(fullPath));
+          }
+          return json(res, 404, { error: "not found" });
+        }
         case "GET dashboard":
           if (parts[1] === "overview") {
             const allTasks = tasks.list().map((t) => ({
@@ -1097,6 +1142,32 @@ export function createWebApp(deps: WebDeps) {
           }
           return json(res, 404, { error: "not found" });
         case "GET tasks": {
+          if (!parts[1]) {
+            const limit = Number(url.searchParams.get("limit") || 50);
+            const offset = Number(url.searchParams.get("offset") || 0);
+            const businessId = url.searchParams.get("businessId") || undefined;
+            const status = url.searchParams.get("status") || undefined;
+            const includeArchived = url.searchParams.get("includeArchived") === "true";
+            const page = tasks.listPaginated({ limit, offset, businessId, status, includeArchived });
+            return json(res, 200, {
+              ...page,
+              items: page.items.map((t) => ({
+                id: t.id,
+                title: t.title,
+                businessId: t.businessId,
+                priority: t.priority,
+                progressPct: t.progressPct,
+                status: t.status,
+                waitingFor: t.waitingFor,
+                model: t.model,
+                createdAt: t.createdAt,
+                finishedAt: t.finishedAt,
+                archivedAt: t.archivedAt,
+                createdBy: t.createdBy,
+                last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined,
+              })),
+            });
+          }
           const t = tasks.get(parts[1] ?? "");
           if (!t) return json(res, 404, { error: "not found" });
           if (parts[2] === "subtasks") {
@@ -1178,6 +1249,8 @@ export function createWebApp(deps: WebDeps) {
             : verb === "reply" && str(body.text) ? (addPlaces(id, str(body.text)), await answerWait(taskKey(id), str(body.text), ip)) || Boolean(tasks.resume(id, str(body.text)))
             : verb === "retry" ? Boolean(tasks.resume(id, "The previous attempt stopped. Check what was already done before repeating any step, then continue.", "↻"))
             : verb === "model" ? tasks.setModel(id, str(body.model))
+            : verb === "archive" ? tasks.archive(id)
+            : verb === "restore" ? tasks.restore(id)
             : verb === "delete" ? tasks.remove(id)
             : false;
           if (ok && verb === "model") deps.runtime().setModel();
@@ -1548,6 +1621,7 @@ export function createWebApp(deps: WebDeps) {
       pc.close();
       for (const c of sockets.clients) c.terminate();
       await mcp.close();
+      backups.close();
       durable.close();
     },
     id: randomBytes(4).toString("hex"),

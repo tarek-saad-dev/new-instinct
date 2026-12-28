@@ -74,6 +74,8 @@ export interface Task {
   firstActionAt?: string;
   firstActionMs?: number;
   finishedAt?: string;
+  /** Soft-archive timestamp (Phase 3.0 — replaces destructive MAX_KEPT=200 pruning). */
+  archivedAt?: string;
   /** What to send when the queue reaches it. */
   next?: string;
   messages: TaskMessage[];
@@ -83,7 +85,6 @@ const KEY_PREFIX = "chat:task-";
 export const taskKey = (id: string): string => `${KEY_PREFIX}${id}`;
 export const taskIdOf = (key: string): string | undefined => (key.startsWith(KEY_PREFIX) ? key.slice(KEY_PREFIX.length) : undefined);
 const ACTIVE: ReadonlySet<TaskStatus> = new Set(["queued", "running", "waiting", "paused"]);
-const MAX_KEPT = 200;
 
 export interface TaskRunnerDeps {
   state: StateDir;
@@ -152,27 +153,72 @@ export class TaskRunner {
     }
     if (recovered > 0) {
       deps.log(`durable recovery: marked ${recovered} in-flight task(s) as interrupted with checkpoint state preserved`);
+      for (const t of this.tasks) {
+        if (t.status === "interrupted") this.save(t);
+      }
     }
-    this.save();
   }
   private iso(): string {
     return (this.deps.now?.() ?? new Date()).toISOString();
   }
   private save(touched?: Task): void {
-    if (this.tasks.length > MAX_KEPT) {
-      const drop = new Set(this.tasks.filter((t) => !ACTIVE.has(t.status)).slice(0, this.tasks.length - MAX_KEPT).map((t) => t.id));
-      for (const id of drop) this.deps.durable?.deleteTask(id);
-      this.tasks = this.tasks.filter((t) => !drop.has(t.id));
-    }
+    // Phase 3.0: Zero destructive pruning! SQLite WAL is the primary source of truth.
+    // Legacy tasks.json is only written when running without DurableStore (e.g. unit tests).
     if (this.deps.durable) {
-      if (touched) this.deps.durable.upsertTask(touched);
-      else for (const t of this.tasks) this.deps.durable.upsertTask(t);
+      if (touched) {
+        this.deps.durable.upsertTask(touched);
+      } else {
+        this.deps.durable.db.exec("BEGIN");
+        try {
+          for (const t of this.tasks) this.deps.durable.upsertTask(t);
+          this.deps.durable.db.exec("COMMIT");
+        } catch (err) {
+          this.deps.durable.db.exec("ROLLBACK");
+          throw err;
+        }
+      }
+      return;
     }
-    // Dual-write JSON shadow for effortless rollback compatibility
     this.deps.state.writeJson(FILE, this.tasks);
   }
-  list(): readonly Task[] {
-    return this.tasks;
+  list(opts?: { includeArchived?: boolean }): readonly Task[] {
+    if (opts?.includeArchived) return this.tasks;
+    return this.tasks.filter((t) => !t.archivedAt);
+  }
+  listPaginated(opts?: {
+    limit?: number;
+    offset?: number;
+    businessId?: string;
+    status?: string;
+    includeArchived?: boolean;
+  }): { items: Task[]; total: number; limit: number; offset: number; hasMore: boolean } {
+    if (this.deps.durable) {
+      return this.deps.durable.listTasksPaginated<Task>(opts);
+    }
+    const limit = Math.max(1, Math.min(500, Math.round(opts?.limit ?? 50)));
+    const offset = Math.max(0, Math.round(opts?.offset ?? 0));
+    const filtered = this.tasks
+      .filter((t) => (opts?.includeArchived ? true : !t.archivedAt))
+      .filter((t) => (opts?.businessId ? (t.businessId || "default") === opts.businessId : true))
+      .filter((t) => (opts?.status ? t.status === opts.status : true))
+      .slice()
+      .reverse();
+    const items = filtered.slice(offset, offset + limit);
+    return { items, total: filtered.length, limit, offset, hasMore: offset + items.length < filtered.length };
+  }
+  archive(id: string): boolean {
+    const t = this.get(id);
+    if (!t || ACTIVE.has(t.status)) return false;
+    t.archivedAt = this.iso();
+    this.save(t);
+    return true;
+  }
+  restore(id: string): boolean {
+    const t = this.get(id);
+    if (!t || !t.archivedAt) return false;
+    delete t.archivedAt;
+    this.save(t);
+    return true;
   }
   get(id: string): Task | undefined {
     return this.tasks.find((t) => t.id === id);
