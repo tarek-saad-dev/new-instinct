@@ -66,6 +66,10 @@ const TOOL_LABELS_AR: Record<string, { doing: string; done: string }> = {
   task_finish: { doing: "بيقفل المهمة", done: "قفل المهمة" },
   request_takeover: { doing: "بيطلب تدخلك في المتصفح", done: "سلّم المتصفح لك" },
   ask_owner: { doing: "بيسألك قبل ما يكمل", done: "استلم ردك" },
+  account_lookup: { doing: "بيدور في مكتبة الحسابات", done: "فحص مكتبة الحسابات" },
+  mailbox_create: { doing: "بيعمل إيميل جديد في المكتبة", done: "أنشأ إيميل جديد" },
+  mailbox_wait_otp: { doing: "مستني كود التفعيل (OTP) على الإيميل", done: "استلم كود التفعيل (OTP)" },
+  account_save: { doing: "بيحفظ الحساب في مكتبة الحسابات", done: "حفظ الحساب في المكتبة" },
 };
 
 export function describeToolAction(tool: string, args?: unknown): { doing: string; done: string; detail?: string } {

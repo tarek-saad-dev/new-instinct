@@ -1,5 +1,5 @@
 const $app = document.getElementById("app");
-const VIEWS = [["chat", "الشات"], ["tasks", "المهام"], ["browser", "المتصفح"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
+const VIEWS = [["chat", "الشات"], ["tasks", "المهام"], ["browser", "المتصفح"], ["accounts", "الحسابات"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
 const STATUS = { queued: "في الطابور", running: "شغال", waiting: "مستنيك", paused: "متوقف مؤقتًا", done: "خلص", partial_success: "خلص جزئيًا", blocked: "متوقف على شرط", failed: "فشل", cancelled: "اتلغى", interrupted: "اتقطع" };
 const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", pc: "محتاجك على جهازك", answer: "مستني ردك", external: "مستني خدمة خارجية" };
 const KIND_AR = { classify: "تصنيف", hot_path: "فوري ⚡", llm: "موديل AI", tool: "أداة", brain: "تفكير", guard: "حماية", error: "خطأ" };
@@ -259,7 +259,7 @@ function paint() {
       ...(held && view !== "phone" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على الموبايل: "), h("bdi", {}, held)), h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"), h("button", { onclick: act(() => phoneCall("release", { success: true }), "بيكمّل") }, "خلصت، كمّل"))] : []),
       ...(pcHeld ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على جهازك: "), h("bdi", {}, pcHeld)), h("button", { class: "main", onclick: act(() => api("pc/release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), h("button", { onclick: act(() => api("pc/release", { success: false })) }, "ماينفعش"))] : []));
   });
-  ({ chat: chatView, tasks: tasksView, browser: browserView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
+  ({ chat: chatView, tasks: tasksView, browser: browserView, accounts: accountsView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
 }
 
 /** Photos from a phone are far larger than ChatGPT needs; send them at a size that still reads well. */
@@ -731,6 +731,72 @@ function phoneBar() {
 async function loadApps() {
   const box = document.getElementById("papps");
   try { const r = await phoneCall("apps"); checklist(box, (r.apps || []).map((a) => ({ id: a.package, access: a.access })), (id, on) => phoneCall("allow", { package: id, allowed: on }), "دور على تطبيق", r.all, async (on) => { await phoneCall("allow-all", { allowed: on }); await loadApps(); }); } catch (e) { box.textContent = e.message; }
+}
+
+const AUTH_AR = { google_sso: "Google SSO", email_otp: "Email + OTP", email_password: "Email + Pass" };
+function accountsView(root) {
+  root.className = "view";
+  if (root.dataset.view === "accounts" && root.firstChild) return;
+  root.dataset.view = "accounts";
+  const box = h("div", { id: "vault-box" }, h("p", { class: "hint" }, "بيحمّل مكتبة الحسابات والإيميلات…"));
+  const ownerEmail = h("input", { id: "v-owner-email", type: "email", dir: "ltr", placeholder: "my.gmail@gmail.com", required: true });
+  const draw = ({ mailboxes = [], accounts = [] }) => {
+    box.replaceChildren(
+      h("div", { class: "panel" },
+        h("div", { class: "row" },
+          h("h3", { style: "margin:0" }, `مكتبة الإيميلات (${mailboxes.length})`),
+          h("span", { class: "space" }),
+          h("button", { class: "main", onclick: act(async () => { const r = await api("vault/mailbox", {}); toast(`اتعمل إيميل: ${r.mailbox?.email}`); draw(await api("vault")); }) }, "+ إنشاء إيميل جديد (OTP)")),
+        h("p", { class: "hint" }, "الوكيل بيستخدم الإيميلات دي تلقائيًا في التسجيل واستقبال أكواد الـ OTP بدون انتظارك."),
+        h("form", { class: "row", style: "flex-wrap:nowrap;margin:10px 0", onsubmit: act(async (e) => { e.preventDefault(); await api("vault/mailbox", { ownerEmail: ownerEmail.value }); ownerEmail.value = ""; draw(await api("vault")); }, "اتحفظ الإيميل الأساسي") },
+          ownerEmail, h("button", {}, "ضيف جيميل أساسي")),
+        mailboxes.length
+          ? h("ul", { class: "list" }, mailboxes.map((mb) => {
+              const inboxBox = h("div", { class: "hint", style: "margin-top:6px" });
+              return h("li", { class: "item" },
+                h("div", { class: "row" },
+                  h("span", { class: "t", dir: "ltr" }, mb.email),
+                  h("span", { class: "chip prov", dir: "ltr" }, mb.provider),
+                  mb.businessId && mb.businessId !== "default" && h("span", { class: "chip" }, mb.businessId),
+                  h("span", { class: "space" }),
+                  mb.provider !== "owner" && h("button", { onclick: async (e) => {
+                    const b = e.currentTarget; b.disabled = true; inboxBox.textContent = "بيفحص البريد الوارد…";
+                    try {
+                      const r = await api(`vault/mailbox/${mb.id}/inbox`, {});
+                      const msgs = r.messages || [];
+                      if (!msgs.length) inboxBox.textContent = "مفيش رسائل لسه.";
+                      else inboxBox.replaceChildren(...msgs.map((m) => h("div", { style: "margin-top:6px;padding:6px 8px;background:var(--soft);border-radius:8px" },
+                        h("div", {}, h("strong", {}, m.subject || "(بدون عنوان)"), " — ", h("bdi", { dir: "ltr" }, m.from)),
+                        m.otpCodes?.length > 0 && h("div", { style: "margin-top:4px" }, "كود OTP: ", m.otpCodes.map((c) => h("code", { style: "font-size:15px;font-weight:700;margin-inline:4px" }, c))),
+                        m.verifyLinks?.length > 0 && h("div", { style: "margin-top:4px" }, h("a", { href: m.verifyLinks[0], target: "_blank", rel: "noopener" }, "رابط التفعيل")))));
+                    } catch (err) { inboxBox.textContent = err.message; } finally { b.disabled = false; }
+                  } }, "فحص الـ OTP"),
+                  h("button", { class: "quiet bad", onclick: act(async () => { if (!confirm(`تمسح ${mb.email}؟`)) return; await api(`vault/mailbox/${mb.id}/delete`, {}); draw(await api("vault")); }) }, "امسح")),
+                mb.notes && h("div", { class: "hint" }, mb.notes),
+                inboxBox);
+            }))
+          : h("p", { class: "hint" }, "مفيش إيميلات محفوظة لسه.")),
+      h("div", { class: "panel" },
+        h("h3", {}, `مكتبة حسابات المواقع (${accounts.length})`),
+        h("p", { class: "hint" }, "أي موقع الوكيل بيسجّل فيه (بجوجل أو بإيميل + OTP) بيتحفظ هنا تلقائيًا عشان يستخدمه تاني مباشرة."),
+        accounts.length
+          ? h("ul", { class: "list" }, accounts.map((acc) => {
+              const passSlot = h("span", { class: "chip model", dir: "ltr" });
+              return h("li", { class: "item" },
+                h("div", { class: "row" },
+                  h("span", { class: "t", dir: "ltr" }, acc.domain),
+                  h("span", { class: "chip prov", dir: "ltr" }, AUTH_AR[acc.authMethod] || acc.authMethod),
+                  acc.email && h("span", { class: "chip", dir: "ltr" }, acc.email),
+                  h("span", { class: "space" }),
+                  acc.hasPassword && h("button", { onclick: async () => { const r = await api(`vault/account/${acc.id}/reveal`, {}); passSlot.textContent = r.password || "(فارغ)"; } }, "إظهار الباسورد"),
+                  h("button", { class: "quiet bad", onclick: act(async () => { if (!confirm(`تمسح حساب ${acc.domain}؟`)) return; await api(`vault/account/${acc.id}/delete`, {}); draw(await api("vault")); }) }, "امسح")),
+                passSlot.textContent ? h("div", { style: "margin-top:6px" }, passSlot) : passSlot,
+                h("div", { class: "hint" }, `آخر استخدام: ${when(acc.lastUsedAt)}${acc.notes ? ` · ${acc.notes}` : ""}`));
+            }))
+          : h("p", { class: "hint" }, "مفيش حسابات مواقع محفوظة لسه.")));
+  };
+  root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "الحسابات ومكتبة الإيميلات"), box));
+  api("vault").then(draw).catch((e) => box.replaceChildren(h("p", {}, e.message)));
 }
 
 const MODES = { smart: "اسأل قبل أي تعديل", ask: "اسأل كل مرة", auto: "ماتسألش" };

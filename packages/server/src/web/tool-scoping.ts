@@ -43,7 +43,7 @@ const DOMAIN_PATTERNS: Array<{ domain: ToolScopeDomain; intentRe: RegExp; toolRe
     domain: "browser",
     intentRe:
       /\b(browser|web|site|url|http|https|google|gemini|youtube|facebook|instagram|tiktok|chatgpt|login|click|open|page|screenshot|image|photo|wikipedia|hacker news|download)\b|متصفح|موقع|رابط|افتح|جوجل|جيميناي|صورة|صور|يوتيوب|صفحة|انستجرام|فيسبوك|دخول/i,
-    toolRe: /^(browser_open|browser_read|browser_click|browser_fill|browser_dialog|browser_key|computer|request_takeover)$/,
+    toolRe: /^(browser_open|browser_read|browser_click|browser_fill|browser_dialog|browser_key|computer|request_takeover|account_lookup|mailbox_create|mailbox_wait_otp|account_save)$/,
   },
   {
     domain: "files",
@@ -140,6 +140,7 @@ export function scopeSystemPrompt(promptText: string, domains: readonly ToolScop
     if (/^#{1,2}\s+(Now|Plan|Where to work|Confirmations are off|The dashboard|Approvals|Security|Trust|Policy|Rules|Canonical Identity|Scoped Memory)/i.test(header)) {
       return true;
     }
+    if (/^#{1,2}\s+Autonomous Sign-In/i.test(header)) return has("browser");
 
     // Prune domain-specific sections when their domain is inactive
     if (!has("network") && /^#{1,2}\s+Working with other Instincts/i.test(header)) return false;

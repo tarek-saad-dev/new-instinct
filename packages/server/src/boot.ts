@@ -467,6 +467,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
   if (settings) {
     web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log, streamFn: callModel, apiKeyFor: keyFor });
     registry.registerMany(web.tasks.tools());
+    registry.registerMany(web.vault.tools());
     registry.registerMany(web.pc.tools());
     registry.registerMany(web.chatgpt.tools((p) => resolveInsideWorkspace(state.path("workspace"), p)));
     // Approvals are answered with the dashboard's buttons, never by the model reading a message.
@@ -540,7 +541,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     getApiKey: keyFor,
     // Core cannot import the network package; the server bridges OIP and the network guidance.
     describeData: describeDataPart,
-    promptExtra: (principal, channel, key) => [...promptExtraFor(principal, channel), ...(web && principal.tier === "owner" ? [...[web.brain.section(key)].filter((p): p is string => Boolean(p)), web.identityGuidance(key), web.whereToWork(key), web.modelGuidance(), ...web.autoGuidance()] : [])],
+    promptExtra: (principal, channel, key) => [...promptExtraFor(principal, channel), ...(web && principal.tier === "owner" ? [...[web.brain.section(key)].filter((p): p is string => Boolean(p)), web.identityGuidance(key), web.whereToWork(key), web.authGuidance(), web.modelGuidance(), ...web.autoGuidance()] : [])],
     setupSummary: () =>
       setupSummaryFor({
         inkbox: inkbox ? { handle: inkbox.handle } : undefined,
