@@ -32,6 +32,8 @@ import { LatencyProfiler } from "./profiler.js";
 import { HotPathEngine, type HotPathSkill, type HotPathSkillKind, type SkillRisk, type SkillStatus } from "./hot-path.js";
 import { classifyTask, type TaskClassification } from "./task-classifier.js";
 import { LoopGuard } from "./loop-guard.js";
+import { DurableStore } from "./durable-store.js";
+import { ResourceLeaseManager } from "./resource-leases.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -88,6 +90,8 @@ export function createWebApp(deps: WebDeps) {
   const auth = new WebAuth(state, { ...(env.INSTINCT_SETUP_CODE ? { setupCode: env.INSTINCT_SETUP_CODE.trim() } : {}), open: env.INSTINCT_NO_LOGIN === "1", secureCookie: secure });
   const budget = new Budget(state, () => settings.get().dailyBudgetUsd, () => deps.config.owner.timezone);
   const profiler = new LatencyProfiler(state);
+  const durable = new DurableStore(state);
+  const leases = new ResourceLeaseManager(durable);
   const loopGuard = new LoopGuard(profiler);
   const taskLevels = new Map<string, TaskClassification>();
   const classifyAndTrack = (key: string, order: string): TaskClassification => {
@@ -245,15 +249,27 @@ export function createWebApp(deps: WebDeps) {
   const providerOf = (spec: string) => PROVIDERS.find((p) => spec.startsWith(`${p.id}/`));
   const chatgpt = new ChatGpt(env.INSTINCT_CHATGPT_URL?.trim() || undefined, fetch, () => settings.overlay(env)[HUB_KEY]);
   const waitMs = (Number(env.INSTINCT_OWNER_WAIT_MIN) || 180) * 60_000;
-  let takeover: Held | undefined = state.readJson<Held | null>("takeover.json", null) ?? undefined;
+  let takeover: Held | undefined = leases.reconcileLegacyHeld(
+    "browser",
+    state.readJson<Held | null>("takeover.json", null) ?? undefined,
+  );
+  if (!takeover && state.exists("takeover.json")) state.writeJson("takeover.json", null);
   const setTakeover = (t: typeof takeover): void => {
     takeover = t;
     state.writeJson("takeover.json", t ?? null);
+    if (t) leases.acquire({ resource: "browser", ownerKey: t.key || "human:browser", ownerKind: "human", reason: t.reason });
+    else leases.release("browser");
   };
-  let phoneHeld: Held | undefined = state.readJson<Held | null>("phone-takeover.json", null) ?? undefined;
+  let phoneHeld: Held | undefined = leases.reconcileLegacyHeld(
+    "phone",
+    state.readJson<Held | null>("phone-takeover.json", null) ?? undefined,
+  );
+  if (!phoneHeld && state.exists("phone-takeover.json")) state.writeJson("phone-takeover.json", null);
   const setPhoneHeld = (t: typeof phoneHeld): void => {
     phoneHeld = t;
     state.writeJson("phone-takeover.json", t ?? null);
+    if (t) leases.acquire({ resource: "phone", ownerKey: t.key || "human:phone", ownerKind: "human", reason: t.reason });
+    else leases.release("phone");
   };
   // The page polls every few seconds; the phone service is asked at most every two.
   let phoneSeen: { at: number; value: Promise<Record<string, unknown>> } | undefined;
@@ -262,7 +278,7 @@ export function createWebApp(deps: WebDeps) {
     return phoneSeen.value;
   };
   const tasks = new TaskRunner({
-    state, approvals, runtime: deps.runtime, log,
+    state, durable, approvals, runtime: deps.runtime, log,
     heldFor: (key) => (takeover?.key === key ? "takeover" : phoneHeld?.key === key ? "phone" : pc.held?.key === key ? "pc" : undefined),
     onIdle: idle,
     onTurn: async (task, order, first) => {
@@ -290,6 +306,7 @@ export function createWebApp(deps: WebDeps) {
   });
   const hotPath = new HotPathEngine(state, profiler, fetch, settings.overlay(env), {
     listTasks: () => tasks.list(),
+    canUseBrowser: () => !leases.isHeldByHuman("browser"),
     ...(desktop
       ? {
           openBrowserUrl: async (url: string) => {
@@ -605,8 +622,12 @@ export function createWebApp(deps: WebDeps) {
             await answerWait(waits.devices()[0]!, str(body.text), ip);
           } else {
             const orderText = str(body.text);
-            const held = takeover || phoneHeld || pc.held;
-            if (!chat.busy && !held && body.bypassHotPath !== true) {
+            // Reconcile any expired passive look leases so stale files never block Hot Path or chat
+            leases.reconcileExpired();
+            if (takeover && !leases.isHeldByHuman("browser")) setTakeover(undefined);
+            if (phoneHeld && !leases.isHeldByHuman("phone")) setPhoneHeld(undefined);
+            const activeTakeoverForTask = Boolean((phoneHeld?.key && leases.isHeldByHuman("phone")) || (takeover?.key && leases.isHeldByHuman("browser")) || pc.held?.key);
+            if (!chat.busy && !activeTakeoverForTask && body.bypassHotPath !== true) {
               const hp = await hotPath.tryExecute(orderText, str(body.businessId) || "default");
               if (hp.matched && hp.reply) {
                 chat.add("owner", orderText);
@@ -615,6 +636,7 @@ export function createWebApp(deps: WebDeps) {
                 return json(res, 200, { ok: true, hotPath: true, skillId: hp.skillId, autoMatched: hp.autoMatched, ms: hp.totalMs });
               }
             }
+            const held = takeover || phoneHeld || pc.held;
             // The model may otherwise answer from an earlier refusal without trying again.
             chat.send(orderText + (held ? "\n\n[Dashboard: this message puts the phone, browser and computer at your disposal again. If the order needs one, use its tool now; do not ask the owner to let go of it.]" : ""), orderText);
           }
@@ -687,29 +709,49 @@ export function createWebApp(deps: WebDeps) {
           hotPath.register(skill);
           return json(res, 200, { ok: true, skill });
         }
+        case "GET leases":
+          return json(res, 200, leases.snapshot());
+        case "GET durable":
+          if (parts[1] === "health") return json(res, 200, durable.health());
+          return json(res, 404, { error: "not found" });
         case "GET tasks": {
           const t = tasks.get(parts[1] ?? "");
           if (!t) return json(res, 404, { error: "not found" });
           const steps = deps.audit.read({ kinds: ["tool_call", "error"] }).filter((e) => e.conversationKey === taskKey(t.id)).slice(-80)
             .map((e) => ({ at: e.at, tool: e.detail.tool ?? "error", text: String(e.detail.summary ?? e.detail.message ?? "").slice(0, 300), error: e.kind === "error" || e.detail.isError === true }));
-          return json(res, 200, { ...t, steps, repeatedActions: loopGuard.repeatedCount(taskKey(t.id)) });
+          return json(res, 200, { ...t, steps, checkpoints: tasks.checkpoints(t.id), repeatedActions: loopGuard.repeatedCount(taskKey(t.id)) });
         }
         case "POST tasks": {
           const [, id, verb] = parts;
           if (!id) {
             const prompt = str(body.prompt);
             const modelOverride = str(body.model);
+            const businessId = str(body.businessId) || "default";
+            const priority = typeof body.priority === "number" ? body.priority : undefined;
             if (prompt && !modelOverride && body.bypassHotPath !== true) {
-              const hp = await hotPath.tryExecute(prompt, str(body.businessId) || "default");
+              const hp = await hotPath.tryExecute(prompt, businessId);
               if (hp.matched && hp.reply) {
                 const doneTask = tasks.createCompleted({ title: str(body.title), prompt, reply: hp.reply });
                 return json(res, 200, { id: doneTask.id, hotPath: true, skillId: hp.skillId, autoMatched: hp.autoMatched, ms: hp.totalMs });
               }
             }
-            return json(res, 200, { id: tasks.create({ title: str(body.title), prompt, ...(modelOverride ? { model: modelOverride } : {}) }).id });
+            return json(res, 200, {
+              id: tasks.create({
+                title: str(body.title),
+                prompt,
+                businessId,
+                ...(priority !== undefined ? { priority } : {}),
+                ...(modelOverride ? { model: modelOverride } : {}),
+              }).id,
+            });
+          }
+          if (verb === "resume-checkpoint") {
+            const r = tasks.resumeFromCheckpoint(id, str(body.note) || undefined);
+            return json(res, r.ok ? 200 : 409, r);
           }
           const ok =
             verb === "cancel" ? tasks.cancel(id)
+            : verb === "pause" ? tasks.pauseByOwner(id)
             : verb === "reply" && str(body.text) ? (addPlaces(id, str(body.text)), await answerWait(taskKey(id), str(body.text), ip)) || Boolean(tasks.resume(id, str(body.text)))
             : verb === "retry" ? Boolean(tasks.resume(id, "The previous attempt stopped. Check what was already done before repeating any step, then continue.", "↻"))
             : verb === "model" ? tasks.setModel(id, str(body.model))
@@ -1048,7 +1090,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, durable, leases, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });
@@ -1082,6 +1124,7 @@ export function createWebApp(deps: WebDeps) {
       pc.close();
       for (const c of sockets.clients) c.terminate();
       await mcp.close();
+      durable.close();
     },
     id: randomBytes(4).toString("hex"),
   };

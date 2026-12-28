@@ -6,23 +6,33 @@
  */
 import { randomBytes } from "node:crypto";
 import type { Plan, Verdict } from "./brain.js";
+import type { DurableStore, TaskCheckpointRecord } from "./durable-store.js";
 import { placesIn, type Place } from "./places.js";
 import { Type } from "typebox";
 import { defineTool, textResult, type AgentRuntime, type Approval, type ApprovalStore, type InboundMessage, type RegisteredTool, type StateDir } from "@open-instinct/core";
 
 const FILE = "tasks.json";
-export type TaskStatus = "queued" | "running" | "waiting" | "done" | "failed" | "cancelled" | "interrupted";
+export type TaskStatus = "queued" | "running" | "waiting" | "paused" | "done" | "failed" | "cancelled" | "interrupted";
 export interface TaskMessage {
   at: string;
   from: "owner" | "agent";
   text: string;
 }
+export interface TaskCheckpointSummary {
+  seq: number;
+  stepLabel: string;
+  progressPct: number;
+  at: string;
+}
 export interface Task {
   id: string;
   title: string;
+  businessId?: string;
+  /** Priority P0 (0) .. P4 (4). Default 2. */
+  priority?: number;
   status: TaskStatus;
-  /** Why it is waiting: an approval, the browser, the phone, or an answer. */
-  waitingFor?: "approval" | "takeover" | "phone" | "pc" | "answer";
+  /** Why it is waiting: an approval, the browser, the phone, the pc, an answer, or an external job. */
+  waitingFor?: "approval" | "takeover" | "phone" | "pc" | "answer" | "external";
   createdBy: "owner" | "agent";
   /** How it is meant to be done, and what changed on the way. */
   plan?: Plan;
@@ -31,6 +41,14 @@ export interface Task {
   places?: Place[];
   /** The model that does it; unset: the one in use. */
   model?: string;
+  /** Durable execution & crash recovery metadata (Phase 2B.1). */
+  progressPct?: number;
+  checkpoint?: TaskCheckpointSummary;
+  retryCount?: number;
+  maxRetries?: number;
+  workerId?: string;
+  heartbeatAt?: string;
+  recoveryNote?: string;
   createdAt: string;
   startedAt?: string;
   /** Exact timestamp & latency (ms) when the task executed its first real tool action. */
@@ -45,11 +63,15 @@ export interface Task {
 const KEY_PREFIX = "chat:task-";
 export const taskKey = (id: string): string => `${KEY_PREFIX}${id}`;
 export const taskIdOf = (key: string): string | undefined => (key.startsWith(KEY_PREFIX) ? key.slice(KEY_PREFIX.length) : undefined);
-const ACTIVE: ReadonlySet<TaskStatus> = new Set(["queued", "running", "waiting"]);
+const ACTIVE: ReadonlySet<TaskStatus> = new Set(["queued", "running", "waiting", "paused"]);
 const MAX_KEPT = 200;
 
 export interface TaskRunnerDeps {
   state: StateDir;
+  /** Optional SQLite WAL durable store (Phase 2B.1). Falls back to JSON when omitted. */
+  durable?: DurableStore;
+  workerId?: string;
+  heartbeatIntervalMs?: number;
   approvals: Pick<ApprovalStore, "pending" | "resolve">;
   runtime: () => Pick<AgentRuntime, "handleInbound" | "afterApproval" | "abort">;
   /** Whether the owner holds the browser, the phone or their computer for this conversation. */
@@ -75,22 +97,49 @@ export class TaskRunner {
   private tasks: Task[];
   private running: string | undefined;
   private started = false;
+  private readonly workerId: string;
   private readonly outcomes = new Map<string, "done" | "failed" | "waiting">();
   private readonly summaries = new Map<string, string>();
 
   constructor(private readonly deps: TaskRunnerDeps) {
-    this.tasks = deps.state.readJson<Task[]>(FILE, []);
-    for (const t of this.tasks) if (t.status === "running") t.status = "interrupted";
+    this.workerId = deps.workerId ?? `worker-${process.pid}-${randomBytes(3).toString("hex")}`;
+    if (deps.durable) {
+      deps.durable.migrateLegacyTasksJson<Task>(FILE);
+      this.tasks = deps.durable.loadAllTasks<Task>();
+    } else {
+      this.tasks = deps.state.readJson<Task[]>(FILE, []);
+    }
+    let recovered = 0;
+    for (const t of this.tasks) {
+      if (t.status === "running") {
+        t.status = "interrupted";
+        delete t.workerId;
+        const cp = deps.durable?.latestCheckpoint(t.id) ?? t.checkpoint;
+        t.recoveryNote = cp
+          ? `Process restarted while running at checkpoint #${cp.seq} (${cp.stepLabel}, ${cp.progressPct}%). Safe to resume from checkpoint without repeating prior external actions.`
+          : "Process restarted while running before first checkpoint. Verify state before resuming.";
+        recovered += 1;
+      }
+    }
+    if (recovered > 0) {
+      deps.log(`durable recovery: marked ${recovered} in-flight task(s) as interrupted with checkpoint state preserved`);
+    }
     this.save();
   }
   private iso(): string {
     return (this.deps.now?.() ?? new Date()).toISOString();
   }
-  private save(): void {
+  private save(touched?: Task): void {
     if (this.tasks.length > MAX_KEPT) {
       const drop = new Set(this.tasks.filter((t) => !ACTIVE.has(t.status)).slice(0, this.tasks.length - MAX_KEPT).map((t) => t.id));
+      for (const id of drop) this.deps.durable?.deleteTask(id);
       this.tasks = this.tasks.filter((t) => !drop.has(t.id));
     }
+    if (this.deps.durable) {
+      if (touched) this.deps.durable.upsertTask(touched);
+      else for (const t of this.tasks) this.deps.durable.upsertTask(t);
+    }
+    // Dual-write JSON shadow for effortless rollback compatibility
     this.deps.state.writeJson(FILE, this.tasks);
   }
   list(): readonly Task[] {
@@ -99,7 +148,19 @@ export class TaskRunner {
   get(id: string): Task | undefined {
     return this.tasks.find((t) => t.id === id);
   }
-  create(input: { title?: string; prompt: string; model?: string; places?: Place[]; createdBy?: Task["createdBy"] }): Task {
+  checkpoints(id: string): TaskCheckpointRecord[] {
+    return this.deps.durable?.listCheckpoints(id) ?? [];
+  }
+  create(input: {
+    title?: string;
+    prompt: string;
+    model?: string;
+    places?: Place[];
+    createdBy?: Task["createdBy"];
+    businessId?: string;
+    priority?: number;
+    maxRetries?: number;
+  }): Task {
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("prompt is required");
     if (this.tasks.filter((t) => t.status === "queued").length >= 50) throw new Error("the queue is full");
@@ -107,8 +168,13 @@ export class TaskRunner {
     const task: Task = {
       id: randomBytes(5).toString("hex"),
       title: (input.title?.trim() || prompt.split("\n")[0] || "").slice(0, 120),
+      businessId: input.businessId?.trim() || "default",
+      priority: typeof input.priority === "number" ? Math.max(0, Math.min(4, Math.round(input.priority))) : 2,
       status: "queued",
       createdBy: input.createdBy ?? "owner",
+      progressPct: 0,
+      retryCount: 0,
+      maxRetries: typeof input.maxRetries === "number" ? Math.max(0, Math.min(10, Math.round(input.maxRetries))) : 3,
       createdAt: this.iso(),
       ...(input.model ? { model: input.model } : {}),
       places: input.places ?? placesIn(`${input.title ?? ""} ${prompt}`),
@@ -116,7 +182,7 @@ export class TaskRunner {
       messages: [{ at: this.iso(), from: "owner", text: prompt }],
     };
     this.tasks.push(task);
-    this.save();
+    this.save(task);
     this.kick();
     return task;
   }
@@ -127,7 +193,10 @@ export class TaskRunner {
     const task: Task = {
       id: randomBytes(5).toString("hex"),
       title: (input.title?.trim() || prompt.split("\n")[0] || "").slice(0, 120),
+      businessId: "default",
+      priority: 1,
       status: "done",
+      progressPct: 100,
       createdBy: input.createdBy ?? "owner",
       createdAt: nowIso,
       startedAt: nowIso,
@@ -141,9 +210,88 @@ export class TaskRunner {
       ],
     };
     this.tasks.push(task);
-    this.save();
+    this.save(task);
     this.deps.onSettled?.(task);
     return task;
+  }
+  /** Persists an append-only durable checkpoint for crash recovery and accurate progress reporting. */
+  recordCheckpoint(
+    id: string,
+    stepLabel: string,
+    progressPct?: number,
+    state: Record<string, unknown> = {},
+  ): TaskCheckpointRecord | undefined {
+    const task = this.get(id);
+    if (!task) return undefined;
+    const nowIso = this.iso();
+    const nextPct =
+      progressPct !== undefined
+        ? Math.max(0, Math.min(100, Math.round(progressPct)))
+        : Math.min(95, (task.progressPct ?? 0) + 10);
+    const cp = this.deps.durable
+      ? this.deps.durable.addCheckpoint(id, stepLabel, nextPct, state, nowIso)
+      : {
+          id: 0,
+          taskId: id,
+          seq: (task.checkpoint?.seq ?? 0) + 1,
+          stepLabel: stepLabel.slice(0, 240),
+          progressPct: nextPct,
+          state,
+          createdAt: nowIso,
+        };
+    task.progressPct = cp.progressPct;
+    task.heartbeatAt = nowIso;
+    task.checkpoint = { seq: cp.seq, stepLabel: cp.stepLabel, progressPct: cp.progressPct, at: cp.createdAt };
+    this.save(task);
+    return cp;
+  }
+  /** Explicitly pauses a queued or running task while preserving its durable checkpoint state. */
+  pauseByOwner(id: string): boolean {
+    const task = this.get(id);
+    if (!task || (task.status !== "queued" && task.status !== "running" && task.status !== "waiting")) return false;
+    const wasRunning = task.status === "running";
+    task.status = "paused";
+    delete task.workerId;
+    this.recordCheckpoint(id, "Paused by owner", task.progressPct ?? 0, { paused: true });
+    if (wasRunning) {
+      this.deps.runtime().abort(taskKey(id));
+      if (this.running === id) this.running = undefined;
+      this.kick();
+    }
+    return true;
+  }
+  /** Safely resumes an interrupted, paused, or failed task from its last verified checkpoint. */
+  resumeFromCheckpoint(id: string, note?: string): { ok: boolean; task?: Task; reason?: string } {
+    const task = this.get(id);
+    if (!task) return { ok: false, reason: "not_found" };
+    if (task.status !== "interrupted" && task.status !== "paused" && task.status !== "failed") {
+      return { ok: false, reason: `cannot_resume_status_${task.status}` };
+    }
+    const maxRetries = task.maxRetries ?? 3;
+    const retries = task.retryCount ?? 0;
+    if (task.status === "failed" && retries >= maxRetries) {
+      return { ok: false, reason: `retry_limit_exceeded_${retries}_of_${maxRetries}` };
+    }
+    if (task.status === "failed" || task.status === "interrupted") {
+      task.retryCount = retries + 1;
+    }
+    const cps = this.checkpoints(id);
+    const completedSummary = cps.length
+      ? cps
+          .slice(-8)
+          .map((c) => `#${c.seq} (${c.progressPct}%): ${c.stepLabel}`)
+          .join("\n")
+      : task.checkpoint
+        ? `#${task.checkpoint.seq} (${task.checkpoint.progressPct}%): ${task.checkpoint.stepLabel}`
+        : "(no prior checkpoints recorded)";
+    const resumePrompt =
+      `[Checkpoint Recovery — attempt ${task.retryCount ?? 0}/${maxRetries}]\n` +
+      `Previously completed steps (DO NOT repeat already-succeeded external actions):\n${completedSummary}\n` +
+      `${note ? `Owner note: ${note}\n` : ""}` +
+      `Verify current state and continue strictly from the next unfinished step.`;
+    delete task.recoveryNote;
+    this.resume(id, resumePrompt, note || "↻ Resume from checkpoint");
+    return { ok: true, task };
   }
   /** Records exact internal Time-to-First-Action when a task completes its first real tool call. */
   noteFirstAction(id: string): void {
@@ -216,9 +364,11 @@ export class TaskRunner {
     delete task.next;
     delete task.waitingFor;
     task.status = "running";
+    task.workerId = this.workerId;
+    task.heartbeatAt = this.iso();
     task.startedAt ??= this.iso();
     delete task.finishedAt;
-    this.save();
+    this.save(task);
     await this.guarded(task, async () => {
       await this.deps.onTurn?.(task, text, first);
       const simple = first && this.deps.isSimple?.(task) === true;
@@ -259,6 +409,14 @@ export class TaskRunner {
     };
     go();
     this.clocks.set(task.id, { go, pause: () => { clearTimeout(timer); left = Math.max(1000, left - (Date.now() - since)); } });
+    const hbInterval = this.deps.heartbeatIntervalMs ?? 15_000;
+    const hbTimer = setInterval(() => {
+      if (task.status === "running") {
+        task.heartbeatAt = this.iso();
+        this.save(task);
+      }
+    }, hbInterval);
+    hbTimer.unref?.();
     let result: { text: string; failed: boolean };
     let judged: Verdict | undefined;
     try {
@@ -278,23 +436,26 @@ export class TaskRunner {
       result = { text: (err as Error).message, failed: true };
     } finally {
       clearTimeout(timer!);
+      clearInterval(hbTimer);
       this.clocks.delete(task.id);
     }
     if (timedOut) result = { text: "The task ran past its time limit and was stopped.", failed: true };
     this.deps.onIdle?.(key);
-    if ((task.status as TaskStatus) === "cancelled") return;
+    if ((task.status as TaskStatus) === "cancelled" || (task.status as TaskStatus) === "paused") return;
+    delete task.workerId;
     const finalReply = result.text || this.summaries.get(task.id) || "";
     if (finalReply) task.messages.push({ at: this.iso(), from: "agent", text: finalReply });
     // The owner answered while this turn was still writing: the resumed turn decides.
-    if (this.collect.has(task.id)) return this.save();
+    if (this.collect.has(task.id)) return this.save(task);
     const declared = this.outcomes.get(task.id);
     if (result.failed) task.status = "failed";
     else if (this.deps.heldFor(key)) Object.assign(task, { status: "waiting", waitingFor: this.deps.heldFor(key) });
     else if (this.deps.approvals.pending().some((a) => a.conversationKey === key)) Object.assign(task, { status: "waiting", waitingFor: "approval" });
     else if (judged?.kind === "ask" || declared === "waiting") Object.assign(task, { status: "waiting", waitingFor: "answer" });
     else task.status = declared ?? (judged?.kind === "accept" && judged.failed ? "failed" : "done");
+    if (task.status === "done") task.progressPct = 100;
     if (!ACTIVE.has(task.status)) task.finishedAt = this.iso();
-    this.save();
+    this.save(task);
     this.deps.onSettled?.(task);
   }
   /** The owner wrote to a task, or finished a browser step: put it back in the queue. */
@@ -390,6 +551,7 @@ export class TaskRunner {
     const task = this.get(id);
     if (!task || ACTIVE.has(task.status)) return false;
     this.tasks = this.tasks.filter((t) => t.id !== id);
+    this.deps.durable?.deleteTask(id);
     this.save();
     return true;
   }
