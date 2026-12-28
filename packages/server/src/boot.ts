@@ -487,7 +487,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     a2aStore,
     ...(a2a ? { loadA2ATask: (taskId: string) => a2a.getTask(taskId) } : {}),
     skillsPrompt,
-    streamFn: web ? withToolScoping(web.profiler.wrapStreamFn(web.budget.wrap(callModel))) : opts.streamFn ?? (streamSimple as StreamFn),
+    streamFn: web ? withToolScoping(web.profiler.wrapStreamFn(web.budget.wrap(callModel), web.llmLiveHooks)) : opts.streamFn ?? (streamSimple as StreamFn),
     ...(web
       ? {
           onOwnerMessage: web.onOwnerMessage,
@@ -522,6 +522,16 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
               resultSummary: summaryText,
             });
             const guardHint = web!.loopGuard.inspectAfterTool(key, tool, args, isError, content);
+            web!.live.finishTool(key, tool, args, isError, summaryText);
+            if (guardHint) {
+              web!.live.addStep(key, {
+                kind: "guard",
+                status: "error",
+                title: "حماية ضد التكرار (LoopGuard)",
+                detail: guardHint.slice(0, 140),
+                durationMs: 0,
+              });
+            }
             const brainHint = await web!.brain.after(...a);
             return [guardHint, brainHint].filter(Boolean).join("\n\n") || undefined;
           },

@@ -1,8 +1,153 @@
 const $app = document.getElementById("app");
 const VIEWS = [["chat", "الشات"], ["tasks", "المهام"], ["browser", "المتصفح"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
-const STATUS = { queued: "في الطابور", running: "شغال", waiting: "مستنيك", done: "خلص", failed: "فشل", cancelled: "اتلغى", interrupted: "اتقطع" };
-const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", pc: "محتاجك على جهازك", answer: "مستني ردك" };
-let S = null, view = "chat", openTask = null, rfb = null, timer = null, drafts = { chat: "" };
+const STATUS = { queued: "في الطابور", running: "شغال", waiting: "مستنيك", paused: "متوقف مؤقتًا", done: "خلص", partial_success: "خلص جزئيًا", blocked: "متوقف على شرط", failed: "فشل", cancelled: "اتلغى", interrupted: "اتقطع" };
+const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", pc: "محتاجك على جهازك", answer: "مستني ردك", external: "مستني خدمة خارجية" };
+const KIND_AR = { classify: "تصنيف", hot_path: "فوري ⚡", llm: "موديل AI", tool: "أداة", brain: "تفكير", guard: "حماية", error: "خطأ" };
+let S = null, view = "chat", openTask = null, rfb = null, timer = null, liveEs = null, liveTick = null, liveRuns = {}, drafts = { chat: "" };
+
+function fmtMs(ms) {
+  if (ms === undefined || ms === null || Number.isNaN(ms)) return "…";
+  const n = Math.max(0, Math.round(ms));
+  if (n < 1000) return `${n}ms`;
+  return `${(n / 1000).toFixed(n < 10_000 ? 2 : 1)}s`;
+}
+function ensureLiveTicker() {
+  const hasRunning = Object.values(liveRuns).some((r) => r && r.status === "running") || Boolean(S?.chat?.busy);
+  if (hasRunning && !liveTick) {
+    liveTick = setInterval(() => {
+      const now = Date.now();
+      for (const el of document.querySelectorAll("[data-since]")) {
+        const since = Number(el.dataset.since);
+        if (Number.isFinite(since) && since > 0) el.textContent = fmtMs(now - since);
+      }
+    }, 100);
+  } else if (!hasRunning && liveTick) {
+    clearInterval(liveTick);
+    liveTick = null;
+  }
+}
+function connectLiveStream() {
+  if (liveEs) return;
+  try {
+    liveEs = new EventSource("/api/live/stream");
+    liveEs.addEventListener("snapshot", (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data && typeof data === "object") {
+          liveRuns = data;
+          renderLiveSlot();
+          ensureLiveTicker();
+        }
+      } catch { /* ignore */ }
+    });
+    liveEs.addEventListener("activity", (ev) => {
+      try {
+        const { key, run } = JSON.parse(ev.data);
+        if (!key) return;
+        if (run) liveRuns[key] = run;
+        else delete liveRuns[key];
+        renderLiveSlot();
+        ensureLiveTicker();
+        if (run && run.status !== "running") refresh();
+      } catch { /* ignore */ }
+    });
+    liveEs.onerror = () => {
+      liveEs?.close();
+      liveEs = null;
+      setTimeout(() => S && connectLiveStream(), 3000);
+    };
+  } catch { /* SSE unavailable */ }
+}
+function buildTimelineSteps(steps) {
+  return h("ol", { class: "exec-steps" }, (steps || []).map((st) => {
+    const running = st.status === "running";
+    const err = st.status === "error";
+    const dur = running
+      ? h("span", { class: "exec-dur live", "data-since": String(st.startedAt || Date.now()), dir: "ltr" }, fmtMs(Date.now() - (st.startedAt || Date.now())))
+      : h("span", { class: "exec-dur", dir: "ltr" }, fmtMs(st.durationMs));
+    const chips = [
+      st.provider && h("span", { class: "chip prov", dir: "ltr" }, st.provider),
+      st.model && h("span", { class: "chip model", dir: "ltr" }, st.model),
+      st.visionMode === "vision" && h("span", { class: "chip vis" }, "👁️ بصري"),
+      st.visionMode === "dom_only" && h("span", { class: "chip dom" }, "DOM فقط"),
+      st.toolsScoped && h("span", { class: "chip" }, st.toolsScoped),
+      st.ttftMs !== undefined && h("span", { class: "chip", dir: "ltr" }, `TTFT ${fmtMs(st.ttftMs)}`),
+      st.fallbackReason && h("span", { class: "chip warn", dir: "ltr" }, `fallback: ${st.fallbackReason}`),
+    ].filter(Boolean);
+    return h("li", { class: `exec-step ${st.status} ${st.kind}` },
+      h("span", { class: "exec-ico", "aria-hidden": "true" }, running ? "●" : err ? "✗" : "✓"),
+      h("div", { class: "exec-body" },
+        h("div", { class: "exec-top" },
+          h("span", { class: `kind-pill ${st.kind}` }, KIND_AR[st.kind] || st.kind),
+          h("span", { class: "exec-title" }, st.title),
+          h("span", { class: "space" }),
+          dur),
+        st.detail && h("div", { class: "exec-detail" }, h("bdi", {}, st.detail)),
+        st.decision && h("div", { class: "exec-decision" }, "↳ ", h("bdi", {}, st.decision)),
+        chips.length > 0 && h("div", { class: "exec-chips" }, chips)));
+  }));
+}
+function renderLiveCard(run, { waiting = false, onStop } = {}) {
+  const steps = run?.steps || [];
+  const lastModelStep = [...steps].reverse().find((s) => s.model || s.provider);
+  const lastVisionStep = [...steps].reverse().find((s) => s.visionMode);
+  const startedAt = run?.startedAt || Date.now();
+  const phase = waiting ? "مستنيك، وهيكمّل من نفس المكان" : run?.currentPhase || "بيجهّز الخطوة الأولى…";
+  return h("div", { class: `exec-card${waiting ? " waiting" : ""}`, role: "status", "aria-live": "polite" },
+    h("div", { class: "exec-head" },
+      h("span", { class: `live-dot${waiting ? " warn" : ""}` }),
+      h("div", { class: "exec-phase" }, h("bdi", {}, phase)),
+      h("span", { class: "exec-total", "data-since": String(startedAt), dir: "ltr" }, fmtMs(Date.now() - startedAt)),
+      onStop && h("button", { type: "button", class: "exec-stop", onclick: onStop }, "إيقاف")),
+    h("div", { class: "exec-meta" },
+      run?.hotPath && h("span", { class: "chip hot" }, "⚡ Hot Path"),
+      run?.level && !run?.hotPath && h("span", { class: "chip" }, run.level),
+      lastModelStep?.provider && h("span", { class: "chip prov", dir: "ltr" }, lastModelStep.provider),
+      lastModelStep?.model && h("span", { class: "chip model", dir: "ltr" }, lastModelStep.model),
+      lastVisionStep?.visionMode === "vision" && h("span", { class: "chip vis" }, "👁️ بصري"),
+      lastVisionStep?.visionMode === "dom_only" && h("span", { class: "chip dom" }, "DOM فقط"),
+      h("span", { class: "chip" }, `${steps.length} خطوة`)),
+    steps.length > 0 && buildTimelineSteps(steps));
+}
+function renderTraceSummary(trace) {
+  if (!trace || !Array.isArray(trace.steps) || trace.steps.length === 0) return null;
+  const models = [...new Set(trace.steps.map((s) => s.model).filter(Boolean))];
+  const providers = [...new Set(trace.steps.map((s) => s.provider).filter(Boolean))];
+  const usedVision = trace.steps.some((s) => s.visionMode === "vision");
+  const usedDomOnly = !usedVision && trace.steps.some((s) => s.visionMode === "dom_only");
+  const labelParts = [
+    trace.hotPath ? "⚡ Hot Path" : "⚡ تفاصيل التنفيذ",
+    fmtMs(trace.totalMs),
+    `${trace.steps.length} خطوة`,
+    models.length ? models.slice(0, 2).join("، ") : providers.slice(0, 2).join("، "),
+    usedVision ? "👁️ بصري" : usedDomOnly ? "DOM فقط" : null,
+  ].filter(Boolean);
+  return h("details", { class: "trace-box" },
+    h("summary", {}, h("bdi", {}, labelParts.join(" · "))),
+    buildTimelineSteps(trace.steps));
+}
+function renderLiveSlot() {
+  if (view === "chat") {
+    const slot = document.getElementById("chat-live");
+    if (!slot) return;
+    const key = S?.chat?.key;
+    const run = (key && liveRuns[key]) || S?.chat?.live || null;
+    if (S?.chat?.busy || (run && run.status === "running")) {
+      slot.replaceChildren(renderLiveCard(run, { waiting: Boolean(S?.chat?.waiting), onStop: act(() => api("chat/stop", {})) }));
+      const log = document.getElementById("log");
+      if (log && log.scrollHeight - log.scrollTop - log.clientHeight < 220) log.scrollTop = log.scrollHeight;
+    } else {
+      slot.replaceChildren();
+    }
+  } else if (view === "tasks" && openTask) {
+    const slot = document.getElementById("task-live");
+    if (!slot) return;
+    const run = liveRuns[`chat:task-${openTask}`] || null;
+    if (run && run.status === "running") {
+      slot.replaceChildren(renderLiveCard(run, { onStop: act(() => api(`tasks/${openTask}/cancel`, {}), "اتلغت") }));
+    }
+  }
+}
 
 /** Element builder. Text always goes through textContent, so nothing from the agent is parsed as HTML. */
 function h(tag, props = {}, ...kids) {
@@ -243,14 +388,21 @@ function chatView(root) {
     const lines = S.chat.lines.map((l) => {
       const n = l.from === "notice" && /^(done|failed|waiting)\|([0-9a-f]+)\|([\s\S]*)$/.exec(l.text);
       if (n) return h("div", { class: "msg notice" }, { done: "خلصت مهمة ", failed: "فشلت مهمة ", waiting: "مهمة مستنياك " }[n[1]], h("a", { href: "#", onclick: (e) => { e.preventDefault(); go("tasks", n[2]); } }, n[3]));
-      return h("div", { class: `msg ${l.from}` }, l.with && h("div", { class: "hint", style: "margin:0 0 4px" }, l.from === "owner" ? "إلى ChatGPT" : "ChatGPT"), rich(l.text));
+      return h("div", { class: `msg ${l.from}` },
+        l.with && h("div", { class: "hint", style: "margin:0 0 4px" }, l.from === "owner" ? "إلى ChatGPT" : "ChatGPT"),
+        rich(l.text),
+        l.from === "agent" && l.trace && renderTraceSummary(l.trace));
     });
     document.getElementById("lines").replaceChildren(
-      ...(lines.length ? [h("div", { class: "row" }, h("span", { class: "space" }), h("button", { class: "quiet", onclick: () => confirm("تبدأ محادثة جديدة؟ الميموري والمهام هيفضلوا زي ما هما.") && act(() => api("chat/reset", {}))() }, "محادثة جديدة"))] : [h("p", { class: "empty" }, "اكتب له أي حاجة. الشغل الطويل بينزل في لوحة المهام لوحده وإنت تكمل كلامك.")]),
+      ...(lines.length ? [h("div", { class: "row" }, h("span", { class: "space" }), h("button", { class: "quiet", onclick: () => confirm("تبدأ محادثة جديدة؟ الميموري والمهام هيفضلوا زي ما هما.") && act(() => api("chat/reset", {}))() }, "محادثة جديدة"))] : [h("p", { class: "empty" }, "اكتب له أي حاجة. هتشوف كل خطوة وموديل وقرار وزمن لحظة بلحظة.")]),
       ...lines,
-      S.chat.busy ? h("div", { class: "msg notice", role: "status" }, S.chat.waiting ? "مستنيك، وهيكمّل من نفس المكان. " : "بيكتب… ", h("button", { class: "quiet", onclick: act(() => api("chat/stop", {})) }, "وقفه")) : "");
+      h("div", { id: "chat-live", class: "live-slot" }));
+    renderLiveSlot();
+    ensureLiveTicker();
     if (bottom) log.scrollTop = log.scrollHeight;
   });
+  renderLiveSlot();
+  ensureLiveTicker();
 }
 
 const tag = (t) => h("span", { class: `tag ${t.status}` }, t.status === "waiting" ? WAIT[t.waitingFor] || STATUS.waiting : STATUS[t.status]);
@@ -266,10 +418,18 @@ function tasksView(root) {
       h("div", { id: "board" })));
   }
   when_changed("board", [S.tasks, S.schedules], () => {
-    const group = (title, list) => (list.length ? [h("h3", {}, title), h("ul", { class: "list" }, list.map((t) => h("li", {}, h("button", { class: "item", onclick: () => go("tasks", t.id) }, h("div", { class: "row" }, h("span", { class: "t" }, t.title), h("span", { class: "space" }), t.model && h("span", { class: "hint", style: "margin:0" }, h("bdi", {}, modelName(t.model))), tag(t)), t.last && h("div", { class: "d" }, t.last)))))] : []);
+    const group = (title, list) => (list.length ? [h("h3", {}, title), h("ul", { class: "list" }, list.map((t) => h("li", {}, h("button", { class: "item", onclick: () => go("tasks", t.id) },
+      h("div", { class: "row" },
+        h("span", { class: "t" }, t.title),
+        t.businessId && t.businessId !== "default" && h("span", { class: "chip" }, t.businessId),
+        h("span", { class: "space" }),
+        typeof t.progressPct === "number" && t.progressPct > 0 && t.progressPct < 100 && h("span", { class: "chip", dir: "ltr" }, `${t.progressPct}%`),
+        t.model && h("span", { class: "hint", style: "margin:0" }, h("bdi", {}, modelName(t.model))),
+        tag(t)),
+      t.last && h("div", { class: "d" }, t.last)))))] : []);
     const by = (...s) => S.tasks.filter((t) => s.includes(t.status));
     document.getElementById("board").replaceChildren(
-      ...group("مستنياك", by("waiting", "interrupted")), ...group("شغالة دلوقتي", by("running")), ...group("لسه", by("queued").reverse()), ...group("خلصت", by("done", "failed", "cancelled")),
+      ...group("مستنياك", by("waiting", "interrupted", "paused", "blocked")), ...group("شغالة دلوقتي", by("running")), ...group("لسه", by("queued").reverse()), ...group("خلصت", by("done", "partial_success", "failed", "cancelled")),
       ...(S.schedules.length ? [h("h3", {}, "مواعيد متكررة"), h("ul", { class: "list" }, S.schedules.map((s) => h("li", { class: "item" }, h("div", { class: "row" }, h("span", { class: "t" }, s.name), h("span", { class: "space" }), h("span", { class: "hint" }, s.nextRunAt ? when(s.nextRunAt) : ""), h("button", { class: "quiet bad", onclick: act(() => api(`schedules/${s.id}/delete`, {}), "اتمسح") }, "امسح")))))] : []),
       ...(S.tasks.length || S.schedules.length ? [] : [h("p", { class: "empty" }, "مفيش مهام لسه. اكتب أول مهمة فوق، أو اطلبها من الشات.")]));
   });
@@ -299,8 +459,14 @@ async function taskView(root) {
       h("div", { class: "row", style: "margin-bottom:12px" }, h("label", { for: "onemodel", style: "margin:0" }, "الموديل"), t.status === "running" ? h("bdi", {}, t.model ? modelName(t.model) : "الموديل الحالي") : modelPick("onemodel", t.model || "", act((v) => api(`tasks/${id}/model`, { model: v }), "اتغيّر"))),
       t.plan && h("details", { class: "panel", open: live }, h("summary", {}, "الخطة"), h("p", {}, t.plan.goal), h("ol", {}, t.plan.steps.map((p) => h("li", {}, p.do, p.otherwise && h("div", { class: "hint", style: "margin:2px 0 6px" }, `لو ماينفعش: ${p.otherwise}`)))),
         t.plan.assumptions.length > 0 && h("p", { class: "hint" }, `قررها لوحده: ${t.plan.assumptions.join("، ")}`), (t.notes || []).map((n) => h("p", { class: "hint" }, `عدّل طريقه: ${n}`))),
-      h("div", { class: "log", style: "padding:0" }, h("div", { class: "inner" }, t.messages.map((m) => h("div", { class: `msg ${m.from}` }, rich(m.text))), t.status === "running" && h("div", { class: "msg notice", role: "status" }, "شغال عليها…"))),
-      t.steps.length ? h("details", {}, h("summary", {}, `الخطوات (${t.steps.length})`), h("ul", { class: "steps" }, t.steps.slice().reverse().map((s) => h("li", { class: s.error ? "e" : undefined }, s.text || s.tool)))) : "");
+      h("div", { class: "log", style: "padding:0" }, h("div", { class: "inner" },
+        t.messages.map((m) => h("div", { class: `msg ${m.from}` }, rich(m.text))),
+        h("div", { id: "task-live", class: "live-slot" },
+          t.status === "running"
+            ? renderLiveCard(liveRuns[`chat:task-${id}`] || t.live, { onStop: act(() => api(`tasks/${id}/cancel`, {}), "اتلغت") })
+            : t.live ? renderTraceSummary(t.live) : null))),
+      t.steps.length ? h("details", {}, h("summary", {}, `سجل الأدوات الخام (${t.steps.length})`), h("ul", { class: "steps" }, t.steps.slice().reverse().map((s) => h("li", { class: s.error ? "e" : undefined }, s.text || s.tool)))) : "");
+    ensureLiveTicker();
   });
 }
 
@@ -631,6 +797,7 @@ async function start() {
   noLogin = me.open === true;
   if (!me.signedIn) return gate(me.setup);
   frame();
+  connectLiveStream();
   refresh();
 }
 start().catch(() => { $app.replaceChildren(h("p", { class: "boot" }, "السيرفر مش بيرد. حدّث الصفحة بعد لحظات.")); });

@@ -1,6 +1,7 @@
 /** The dashboard's main conversation: what the page shows, kept across restarts. */
 import { randomBytes } from "node:crypto";
 import type { Verdict } from "./brain.js";
+import type { LiveRun } from "./live-activity.js";
 import type { AgentRuntime, StateDir } from "@open-instinct/core";
 
 const FILE = "web-chat.json";
@@ -11,6 +12,8 @@ export interface ChatLine {
   text: string;
   /** Set on both sides of an exchange with another model than the agent. */
   with?: "chatgpt";
+  /** Real-time execution timeline recorded for this reply (steps, models, decisions, timing). */
+  trace?: LiveRun;
 }
 interface Saved {
   key: string;
@@ -23,7 +26,16 @@ export class WebChat {
   private inflight = 0;
   /** When the owner last wrote here. */
   orderedAt = 0;
-  constructor(private readonly state: StateDir, private readonly runtime: () => Pick<AgentRuntime, "handleInbound" | "abort">, private readonly onIdle?: (key: string) => void, private readonly watch?: { begin: (key: string, order: string, before: string) => void; review: (key: string, said: string) => Promise<Verdict> }) {
+  constructor(
+    private readonly state: StateDir,
+    private readonly runtime: () => Pick<AgentRuntime, "handleInbound" | "abort">,
+    private readonly onIdle?: (key: string) => void,
+    private readonly watch?: {
+      begin: (key: string, order: string, before: string) => void;
+      review: (key: string, said: string) => Promise<Verdict>;
+      finish?: (key: string, status: "done" | "failed" | "stopped") => LiveRun | undefined;
+    },
+  ) {
     this.saved = state.readJson<Saved>(FILE, { key: "chat:main", seq: 0, lines: [] });
   }
   get key(): string {
@@ -35,9 +47,9 @@ export class WebChat {
   lines(): readonly ChatLine[] {
     return this.saved.lines.slice(-200);
   }
-  add(from: ChatLine["from"], text: string, other?: ChatLine["with"]): void {
+  add(from: ChatLine["from"], text: string, other?: ChatLine["with"], trace?: LiveRun): void {
     if (!text.trim()) return;
-    this.saved.lines.push({ id: ++this.saved.seq, at: new Date().toISOString(), from, text, ...(other ? { with: other } : {}) });
+    this.saved.lines.push({ id: ++this.saved.seq, at: new Date().toISOString(), from, text, ...(other ? { with: other } : {}), ...(trace ? { trace } : {}) });
     this.saved.lines = this.saved.lines.slice(-500);
     this.state.writeJson(FILE, this.saved);
   }
@@ -90,7 +102,10 @@ export class WebChat {
         if (v.kind !== "go" || !current()) break;
         r = await say(v.text, "task");
       }
-      if (key === this.key) this.add("agent", r.reply ?? "");
+      if (key === this.key) {
+        const trace = this.watch?.finish?.(key, r.failed ? "failed" : "done");
+        this.add("agent", r.reply ?? "", undefined, trace);
+      }
     });
   }
   async track(work: () => Promise<void>): Promise<void> {
@@ -107,6 +122,7 @@ export class WebChat {
   stop(): boolean {
     this.stops++;
     this.other?.abort();
+    this.watch?.finish?.(this.key, "stopped");
     return this.runtime().abort(this.key);
   }
   reset(): void {
