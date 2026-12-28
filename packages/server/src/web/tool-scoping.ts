@@ -30,7 +30,8 @@ export type VisionReason =
   | "explicit_screenshot"
   | "skipped_dom_sufficient";
 
-const CORE_ALWAYS = new Set(["ask_owner", "task_finish"]);
+const CORE_ALWAYS = new Set(["ask_owner"]);
+const TASK_ONLY_TOOLS = new Set(["task_finish"]);
 
 const NO_BROWSER_RE =
   /\b(without browser|no browser|do not open browser)\b|بدون فتح المتصفح|بدون متصفح|من غير متصفح/i;
@@ -38,12 +39,15 @@ const NO_BROWSER_RE =
 const VISUAL_INTENT_RE =
   /\b(image|photo|picture|draw|generate.*image|design|screenshot|color|colour|logo|chart|graph|visual|look at|what does.*look like|gemini|canvas|video|thumbnail|ui|layout)\b|صورة|صور|ارسم|تصميم|لون|شعار|لوجو|سكرين|جيميناي|فيديو|شكل الصفحة/i;
 
+const CROSS_SURFACE_FALLBACK_RE =
+  /sign in|log in|login|qr code|not signed in|not logged in|captcha|blocked|owner could not|app_not_allowed|pc_offline|not found|404|403|مش متصل|تسجيل الدخول|دخول/i;
+
 const DOMAIN_PATTERNS: Array<{ domain: ToolScopeDomain; intentRe: RegExp; toolRe: RegExp }> = [
   {
     domain: "browser",
     intentRe:
-      /\b(browser|web|site|url|http|https|google|gemini|youtube|facebook|instagram|tiktok|chatgpt|login|click|open|page|screenshot|image|photo|wikipedia|hacker news|download)\b|متصفح|موقع|رابط|افتح|جوجل|جيميناي|صورة|صور|يوتيوب|صفحة|انستجرام|فيسبوك|دخول/i,
-    toolRe: /^(browser_open|browser_read|browser_click|browser_fill|browser_dialog|browser_key|computer|request_takeover|account_lookup|mailbox_create|mailbox_wait_otp|account_save)$/,
+      /\b(browser|web|site|url|http|https|google|gemini|youtube|facebook|instagram|tiktok|chatgpt|whatsapp|telegram|messenger|discord|slack|login|click|open|page|screenshot|image|photo|wikipedia|hacker news|download|message|send)\b|متصفح|موقع|رابط|افتح|جوجل|جيميناي|صورة|صور|يوتيوب|صفحة|انستجرام|فيسبوك|دخول|واتساب|واتس|تليجرام|ماسنجر|رساله|رسالة|ابعت/i,
+    toolRe: /^(browser_open|browser_read|browser_click|browser_fill|browser_dialog|browser_key|computer|computer_batch|request_takeover|account_lookup|mailbox_create|mailbox_wait_otp|account_save)$/,
   },
   {
     domain: "files",
@@ -59,13 +63,14 @@ const DOMAIN_PATTERNS: Array<{ domain: ToolScopeDomain; intentRe: RegExp; toolRe
   },
   {
     domain: "phone",
-    intentRe: /\b(phone|android|mobile|whatsapp|sms|call)\b|موبايل|تليفون|هاتف|واتساب|اتصال|رسالة/i,
-    toolRe: /^(phone_|whatsapp_|send_message|call_)/,
+    intentRe: /\b(phone|android|mobile|whatsapp|sms|call)\b|موبايل|موبيل|تليفون|تلفون|هاتف|واتساب|واتس|اتصال|رسالة|رساله/i,
+    toolRe: /^(?:phone$|phone_|whatsapp_|send_message|call_)/,
   },
   {
     domain: "pc",
-    intentRe: /\b(windows|my pc|my computer|desktop app)\b|كمبيوتر|جهازي|ويندوز/i,
-    toolRe: /^(pc_)/,
+    intentRe:
+      /\b(windows|my pc|my computer|desktop app|desktop|laptop|program|installed|whatsapp|telegram|messenger|discord|slack|excel|word|outlook|vscode|chrome app)\b|كمبيوتر|كومبيوتر|جهازي|الجهاز|ويندوز|لابتوب|اللاب|برنامج|تطبيق|متثبت|واتساب|واتس|تليجرام|ماسنجر|رساله|رسالة|ابعت/i,
+    toolRe: /^(?:pc$|pc_)/,
   },
   {
     domain: "apps",
@@ -137,10 +142,11 @@ export function scopeSystemPrompt(promptText: string, domains: readonly ToolScop
     const header = section.trimStart().split(/\r?\n/, 1)[0] || "";
 
     // ALWAYS keep critical safety, timing, plan, location, identity, scoped memory, and approval headings
-    if (/^#{1,2}\s+(Now|Plan|Where to work|Confirmations are off|The dashboard|Approvals|Security|Trust|Policy|Rules|Canonical Identity|Scoped Memory)/i.test(header)) {
+    if (/^#{1,2}\s+(Now|Plan|Where to work|Autonomous Multi-Surface|Confirmations are off|The dashboard|Approvals|Security|Trust|Policy|Rules|Canonical Identity|Scoped Memory)/i.test(header)) {
       return true;
     }
     if (/^#{1,2}\s+Autonomous Sign-In/i.test(header)) return has("browser");
+    if (/^#{1,2}\s+Three screens/i.test(header)) return has("pc") || has("phone") || has("browser");
 
     // Prune domain-specific sections when their domain is inactive
     if (!has("network") && /^#{1,2}\s+Working with other Instincts/i.test(header)) return false;
@@ -228,10 +234,14 @@ export function selectScopedTools<T extends { name: string }>(
 ): { tools: T[]; decision: ToolScopeDecision } {
   const userTexts: string[] = [];
   const usedInHistory = new Set<string>();
+  let systemText = "";
+  let hitObstacleInHistory = false;
 
   for (const m of messages) {
     if (!m) continue;
-    if (m.role === "user") {
+    if (m.role === "system") {
+      systemText += "\n" + extractText(m.content);
+    } else if (m.role === "user") {
       userTexts.push(extractText(m.content));
     } else if (m.role === "assistant" && Array.isArray(m.content)) {
       for (const c of m.content) {
@@ -239,13 +249,17 @@ export function selectScopedTools<T extends { name: string }>(
           usedInHistory.add(c.name);
         }
       }
-    } else if (m.role === "toolResult" && typeof m.toolName === "string") {
-      usedInHistory.add(m.toolName);
+    } else if (m.role === "toolResult") {
+      if (typeof m.toolName === "string") usedInHistory.add(m.toolName);
+      const t = extractText(m.content);
+      if (m.isError || CROSS_SURFACE_FALLBACK_RE.test(t)) hitObstacleInHistory = true;
     }
   }
 
   const recentIntent = userTexts.slice(-3).join("\n");
+  const isBackgroundTask = /\[This is background task/i.test(recentIntent);
   const cleanIntent = recentIntent.replace(/\[This is background task[\s\S]*?\]/g, "");
+  const pcIsOpenInPrompt = /Autonomous Multi-Surface Problem Solving|the owner's own computer \([^)]*ONLINE\)/i.test(systemText) && !/Closed tools:[^\n]*\bpc\b/i.test(systemText);
 
   if (tools.length <= 8 || BROAD_RE.test(cleanIntent)) {
     return {
@@ -262,7 +276,12 @@ export function selectScopedTools<T extends { name: string }>(
 
   if (NO_BROWSER_RE.test(cleanIntent)) {
     const textTools = tools.filter(
-      (t) => CORE_ALWAYS.has(t.name) || usedInHistory.has(t.name) || t.name === "memory_read" || t.name === "memory_write",
+      (t) =>
+        CORE_ALWAYS.has(t.name) ||
+        (isBackgroundTask && TASK_ONLY_TOOLS.has(t.name)) ||
+        usedInHistory.has(t.name) ||
+        t.name === "memory_read" ||
+        t.name === "memory_write",
     );
     const finalTools = textTools.length > 0 ? textTools : tools.slice(0, 4);
     return {
@@ -279,9 +298,17 @@ export function selectScopedTools<T extends { name: string }>(
 
   const matched = DOMAIN_PATTERNS.filter((d) => d.intentRe.test(cleanIntent));
   const activeDomains: ToolScopeDomain[] = matched.length ? matched.map((m) => m.domain) : ["browser"];
+  // Dynamic cross-surface escalation: if a browser/other step hit a login wall, error, or dead end
+  // AND the owner's PC is online & open, automatically unlock `pc` + `search` so the agent can
+  // think across surfaces and solve the task autonomously!
+  if (hitObstacleInHistory && pcIsOpenInPrompt) {
+    if (!activeDomains.includes("pc")) activeDomains.push("pc");
+    if (!activeDomains.includes("search")) activeDomains.push("search");
+  }
 
   const kept = tools.filter((t) => {
     if (CORE_ALWAYS.has(t.name) || usedInHistory.has(t.name)) return true;
+    if (isBackgroundTask && TASK_ONLY_TOOLS.has(t.name)) return true;
     for (const d of DOMAIN_PATTERNS) {
       if (activeDomains.includes(d.domain) && d.toolRe.test(t.name)) return true;
     }

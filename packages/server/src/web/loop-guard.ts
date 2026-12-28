@@ -63,11 +63,13 @@ interface ConvLoopState {
   computerBlockedReason?: string;
   waitBlockedReason?: string;
   browserBlockedSig?: string;
+  takeoverFailedCount: number;
+  takeoverBlockedReason?: string;
   hardStopReason?: string;
   blockedStreak: number;
 }
 
-const NEVER_BLOCK_TOOLS = new Set(["task_finish", "ask_owner", "request_takeover"]);
+const NEVER_BLOCK_TOOLS = new Set(["task_finish", "ask_owner"]);
 const PIXEL_TOOLS = new Set(["computer", "computer_batch"]);
 const DOM_TOOLS = new Set(["browser_open", "browser_read", "browser_click", "browser_fill", "browser_dialog", "browser_key"]);
 
@@ -197,6 +199,7 @@ export class LoopGuard {
         turnStartedAt: this.now(),
         ...b,
         turnWarnedSoft: false,
+        takeoverFailedCount: 0,
         blockedStreak: 0,
       };
       this.state.set(key, conv);
@@ -229,6 +232,7 @@ export class LoopGuard {
       turnStartedAt: this.now(),
       ...b,
       turnWarnedSoft: false,
+      takeoverFailedCount: 0,
       blockedStreak: 0,
     });
     if (this.state.size > 100) this.state.delete(this.state.keys().next().value!);
@@ -246,6 +250,8 @@ export class LoopGuard {
     conv.computerBlockedReason = undefined;
     conv.waitBlockedReason = undefined;
     conv.browserBlockedSig = undefined;
+    conv.takeoverBlockedReason = undefined;
+    conv.takeoverFailedCount = 0;
     conv.blockedStreak = 0;
     conv.lastImageHash = undefined;
     conv.lastPageHash = undefined;
@@ -278,7 +284,12 @@ export class LoopGuard {
       return this.registerBlock(key, conv, tool, reason);
     }
 
-    // 2. Hard block on repeated `computer(wait)` polling with no progress
+    // 2. Hard block on repeated pc_takeover / request_takeover spam after owner declined/failed
+    if ((tool === "pc_takeover" || tool === "request_takeover") && conv.takeoverBlockedReason) {
+      return this.registerBlock(key, conv, tool, conv.takeoverBlockedReason);
+    }
+
+    // 3. Hard block on repeated `computer(wait)` polling with no progress
     if (tool === "computer" && a.action === "wait" && conv.waitBlockedReason) {
       return this.registerBlock(key, conv, tool, conv.waitBlockedReason);
     }
@@ -380,6 +391,23 @@ export class LoopGuard {
       conv.visualStagnationStreak = 0;
       conv.waitStreak = 0;
       conv.sameSpotClickStreak = 0;
+    }
+
+    // 0. Takeover anti-spam: stop dumping routine UI work onto the owner after a takeover failed/was declined
+    if (tool === "pc_takeover" || tool === "request_takeover") {
+      const rejected = isError || /could not do this step|owner_active/i.test(text);
+      if (rejected) {
+        conv.takeoverFailedCount += 1;
+        conv.repeatedCount += 1;
+        const hint =
+          tool === "pc_takeover"
+            ? `[LoopGuard] pc_takeover failed or was declined by the owner. Do NOT call pc_takeover again! Use the \`pc\` tool (\`open_app\`, \`screenshot\`, \`click\`, \`type\`, \`key\`) to complete the UI steps yourself, or check another surface (server browser / apps).`
+            : `[LoopGuard] request_takeover failed or was declined by the owner. Do NOT call request_takeover again; complete the steps autonomously or pivot to another surface/tool.`;
+        if (conv.takeoverFailedCount >= 1) {
+          conv.takeoverBlockedReason = `[LoopGuard HARD STOP] ${tool} already failed or was declined in this turn. Complete the task yourself using \`pc\` (\`open_app\` / \`screenshot\` / \`click\` / \`type\` / \`key\`) or \`browser_*\` tools instead of asking the owner to do it.`;
+        }
+        warnings.push(hint);
+      }
     }
 
     // 1. Duplicate browser_open to the exact same URL we were already on

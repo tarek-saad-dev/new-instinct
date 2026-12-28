@@ -169,4 +169,22 @@ describe("LoopGuard (Repetition, Visual-Stagnation & Runaway Circuit Breaker)", 
     clock += 25_000;
     expect(guard.checkBeforeTool(keyTime, "computer", { action: "left_click" })).toContain("safety time limit");
   });
+
+  it("blocks repeated pc_takeover spam after failure/rejection and steers agent to use `pc` tool", () => {
+    const guard = new LoopGuard();
+    const key = "chat:pc-takeover-spam";
+    guard.beginTurn(key, { level: "L1", kind: "chat" });
+
+    const warn = guard.inspectAfterTool(
+      key,
+      "pc_takeover",
+      { reason: "اضغط على مريم وابعت الرسالة" },
+      false,
+      [{ type: "text", text: "The owner could not do this step. Do not ask for the same step again." }],
+    );
+    expect(warn).toContain("Do NOT call pc_takeover again");
+    expect(guard.checkBeforeTool(key, "pc_takeover", { reason: "تاني" })).toContain("HARD STOP");
+    // Using `pc` UI automation itself remains completely open!
+    expect(guard.checkBeforeTool(key, "pc", { action: "screenshot" })).toBeUndefined();
+  });
 });
