@@ -232,32 +232,20 @@ describe("Dynamic Tool Scoping (withToolScoping)", () => {
     expect(keptImgs).toEqual(["IMG_CUR_3", "IMG_CUR_4"]);
   });
 
-  it("transparently retries without tool images when vision provider returns 503 all_providers_failed / 429 quota", async () => {
-    const seenHasImage: boolean[] = [];
-    const inner = async (_model: any, context: any) => {
+  it("NEVER silently degrades VISION_REQUIRED requests on 503/429 (propagates error for WAITING_VISION), while keeping user-uploaded & earlier-referenced images intact", async () => {
+    const seenCalls: Array<{ hasImg: boolean; policy: string }> = [];
+    const inner = async (_model: any, context: any, options: any) => {
       const hasImg = context.messages.some(
         (m: any) => Array.isArray(m.content) && m.content.some((c: any) => c?.type === "image"),
       );
-      seenHasImage.push(hasImg);
-      if (hasImg) {
-        const errMsg = { stopReason: "error", errorMessage: '503: {"code":"all_providers_failed"}', content: [] };
-        return {
-          async *[Symbol.asyncIterator]() {
-            yield { type: "error", reason: "error", error: errMsg };
-          },
-          async result() {
-            return errMsg;
-          },
-        };
-      }
-      const okMsg = { stopReason: "stop", content: [{ type: "text", text: "تم الحل بموديل نصي سريع" }] };
+      seenCalls.push({ hasImg, policy: options?.headers?.["X-DRVO-Vision-Policy"] || "" });
+      const errMsg = { stopReason: "error", errorMessage: '503: {"code":"vision_quota_exhausted","waitingState":"WAITING_VISION"}', content: [] };
       return {
         async *[Symbol.asyncIterator]() {
-          yield { type: "text_delta", delta: "تم الحل بموديل نصي سريع" };
-          yield { type: "done", reason: "stop", message: okMsg };
+          yield { type: "error", reason: "error", error: errMsg };
         },
         async result() {
-          return okMsg;
+          return errMsg;
         },
       };
     };
@@ -286,9 +274,9 @@ describe("Dynamic Tool Scoping (withToolScoping)", () => {
     for await (const ev of stream as any) events.push(ev);
     const finalMsg = await stream.result();
 
-    expect(seenHasImage).toEqual([true, false]);
-    expect(events.some((e) => e.type === "text_delta")).toBe(true);
-    expect((finalMsg as any).stopReason).toBe("stop");
-    expect((finalMsg as any).content[0].text).toContain("تم الحل");
+    // Must NOT silently strip image and retry as text-only!
+    expect(seenCalls).toEqual([{ hasImg: true, policy: "required" }]);
+    expect((finalMsg as any).stopReason).toBe("error");
+    expect((finalMsg as any).errorMessage).toContain("WAITING_VISION");
   });
 });

@@ -55,6 +55,7 @@ import { customKey, resolveAnyModel } from "./web/models.js";
 import type { HubModel } from "./web/provider-hub.js";
 import { withTextModels } from "./web/text-agent.js";
 import { withToolScoping } from "./web/tool-scoping.js";
+import { siteVerifierTools } from "./web/site-verifier.js";
 import { createWebApp, ownerPolicyForWeb, webGuidance, type WebApp } from "./web/app.js";
 import { taskIdOf } from "./web/tasks.js";
 import { pcGuidance } from "./web/pc.js";
@@ -468,6 +469,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log, streamFn: callModel, apiKeyFor: keyFor });
     registry.registerMany(web.tasks.tools());
     registry.registerMany(web.vault.tools());
+    registry.registerMany(siteVerifierTools({ ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) }));
     registry.registerMany(web.pc.tools());
     registry.registerMany(web.chatgpt.tools((p) => resolveInsideWorkspace(state.path("workspace"), p)));
     // Approvals are answered with the dashboard's buttons, never by the model reading a message.
@@ -501,12 +503,6 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
             const [key, tool, args, isError, content] = a;
             const tid = taskIdOf(key);
             const biz = (tid ? web!.tasks.get(tid)?.businessId : undefined) || "default";
-            if (tid) {
-              web!.tasks.noteFirstAction(tid);
-              if (!isError && tool !== "task_finish") {
-                web!.tasks.recordCheckpoint(tid, tool, undefined, { tool, ok: true });
-              }
-            }
             const summaryText = Array.isArray(content)
               ? (content as Array<Record<string, any>>)
                   .filter((c) => c?.type === "text" && typeof c.text === "string")
@@ -514,14 +510,35 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
                   .join(" ")
                   .slice(0, 200)
               : "";
-            web!.ledger.recordCompletedTool({
-              ...(tid ? { taskId: tid } : {}),
-              businessId: biz,
-              toolName: tool,
-              args,
-              isError,
-              resultSummary: summaryText,
-            });
+            const inFlightKey = web!.inFlightLedgerKeys.get(`${key}::${tool}`);
+            if (inFlightKey) {
+              web!.inFlightLedgerKeys.delete(`${key}::${tool}`);
+              web!.ledger.completeAction(inFlightKey, {
+                ok: !isError,
+                resultSummary: summaryText,
+                ...(isError ? { errorText: summaryText || "tool_error" } : {}),
+              });
+            } else {
+              web!.ledger.recordCompletedTool({
+                ...(tid ? { taskId: tid } : {}),
+                businessId: biz,
+                toolName: tool,
+                args,
+                isError,
+                resultSummary: summaryText,
+              });
+            }
+            if (tid) {
+              web!.tasks.noteFirstAction(tid);
+              if (!isError && tool !== "task_finish") {
+                web!.tasks.recordCheckpoint(tid, tool, undefined, {
+                  tool,
+                  ok: true,
+                  ...(inFlightKey ? { idempotencyKey: inFlightKey } : {}),
+                  resultPreview: summaryText.slice(0, 120),
+                });
+              }
+            }
             const guardHint = web!.loopGuard.inspectAfterTool(key, tool, args, isError, content);
             web!.live.finishTool(key, tool, args, isError, summaryText);
             if (guardHint) {
