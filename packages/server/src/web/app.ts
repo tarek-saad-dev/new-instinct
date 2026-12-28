@@ -36,6 +36,7 @@ import { DurableStore } from "./durable-store.js";
 import { ResourceLeaseManager } from "./resource-leases.js";
 import { ActionLedger } from "./action-ledger.js";
 import { buildIdentityAnchor, ScopedMemoryStore } from "./scoped-memory.js";
+import { SubtaskStore } from "./long-task-scheduler.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -100,6 +101,7 @@ export function createWebApp(deps: WebDeps) {
     log(`action ledger: marked ${recoveredUncertain} interrupted side-effecting action(s) as uncertain pending reconciliation`);
   }
   const scopedMemory = new ScopedMemoryStore(durable);
+  const subtasks = new SubtaskStore(durable);
   const loopGuard = new LoopGuard(profiler);
   const taskLevels = new Map<string, TaskClassification>();
   const classifyAndTrack = (key: string, order: string): TaskClassification => {
@@ -787,12 +789,37 @@ export function createWebApp(deps: WebDeps) {
         case "GET durable":
           if (parts[1] === "health") return json(res, 200, durable.health());
           return json(res, 404, { error: "not found" });
+        case "GET dashboard":
+          if (parts[1] === "overview") {
+            const allTasks = tasks.list().map((t) => ({
+              id: t.id,
+              title: t.title,
+              businessId: t.businessId || "default",
+              priority: t.priority ?? 2,
+              status: t.status,
+              waitingFor: t.waitingFor,
+              progressPct: t.progressPct ?? (t.status === "done" ? 100 : 0),
+              checkpoint: t.checkpoint,
+              externalJobId: t.externalJobId,
+              createdAt: t.createdAt,
+              finishedAt: t.finishedAt,
+            }));
+            return json(res, 200, {
+              durable: durable.health(),
+              leases: leases.snapshot().active,
+              tasks: allTasks.reverse(),
+            });
+          }
+          return json(res, 404, { error: "not found" });
         case "GET tasks": {
           const t = tasks.get(parts[1] ?? "");
           if (!t) return json(res, 404, { error: "not found" });
+          if (parts[2] === "subtasks") {
+            return json(res, 200, { taskId: t.id, summary: subtasks.computeProgress(t.id), subtasks: subtasks.list(t.id) });
+          }
           const steps = deps.audit.read({ kinds: ["tool_call", "error"] }).filter((e) => e.conversationKey === taskKey(t.id)).slice(-80)
             .map((e) => ({ at: e.at, tool: e.detail.tool ?? "error", text: String(e.detail.summary ?? e.detail.message ?? "").slice(0, 300), error: e.kind === "error" || e.detail.isError === true }));
-          return json(res, 200, { ...t, steps, checkpoints: tasks.checkpoints(t.id), repeatedActions: loopGuard.repeatedCount(taskKey(t.id)) });
+          return json(res, 200, { ...t, steps, checkpoints: tasks.checkpoints(t.id), subtasksSummary: subtasks.computeProgress(t.id), repeatedActions: loopGuard.repeatedCount(taskKey(t.id)) });
         }
         case "POST tasks": {
           const [, id, verb] = parts;
@@ -801,6 +828,8 @@ export function createWebApp(deps: WebDeps) {
             const modelOverride = str(body.model);
             const businessId = str(body.businessId) || "default";
             const priority = typeof body.priority === "number" ? body.priority : undefined;
+            const budgetMs = typeof body.budgetMs === "number" ? body.budgetMs : undefined;
+            const budgetUsd = typeof body.budgetUsd === "number" ? body.budgetUsd : undefined;
             if (prompt && !modelOverride && body.bypassHotPath !== true) {
               const hp = await hotPath.tryExecute(prompt, businessId);
               if (hp.matched && hp.reply) {
@@ -814,9 +843,45 @@ export function createWebApp(deps: WebDeps) {
                 prompt,
                 businessId,
                 ...(priority !== undefined ? { priority } : {}),
+                ...(budgetMs !== undefined ? { budgetMs } : {}),
+                ...(budgetUsd !== undefined ? { budgetUsd } : {}),
                 ...(modelOverride ? { model: modelOverride } : {}),
               }).id,
             });
+          }
+          if (verb === "subtasks") {
+            const t = tasks.get(id);
+            if (!t) return json(res, 404, { error: "not found" });
+            if (Array.isArray(body.titles)) {
+              const created = subtasks.createBatch(id, t.businessId || "default", body.titles.map(String));
+              return json(res, 200, { ok: true, created, summary: subtasks.computeProgress(id) });
+            }
+            const subId = str(body.subtaskId);
+            const status = str(body.status) as any;
+            if (!subId || !status) return json(res, 400, { error: "titles[] or subtaskId+status required" });
+            const updated = subtasks.updateStatus(subId, {
+              status,
+              ...(str(body.externalJobId) ? { externalJobId: str(body.externalJobId) } : {}),
+              ...(str(body.resultSummary) ? { resultSummary: str(body.resultSummary) } : {}),
+              ...(str(body.errorText) ? { errorText: str(body.errorText) } : {}),
+            });
+            const summary = subtasks.computeProgress(id);
+            if (summary.aggregateStatus === "done" || summary.aggregateStatus === "partial_success" || summary.aggregateStatus === "blocked" || summary.aggregateStatus === "failed") {
+              tasks.setAggregateOutcome(id, summary.aggregateStatus, summary.progressPct);
+            } else {
+              tasks.recordCheckpoint(id, `Subtask progress ${summary.done}/${summary.total}`, summary.progressPct);
+            }
+            return json(res, updated ? 200 : 404, updated ? { ok: true, subtask: updated, summary } : { error: "subtask not found" });
+          }
+          if (verb === "suspend-external") {
+            const jobId = str(body.externalJobId);
+            if (!jobId) return json(res, 400, { error: "externalJobId is required" });
+            const ok = tasks.suspendForExternalJob(id, jobId, str(body.note) || undefined);
+            return json(res, ok ? 200 : 409, { ok });
+          }
+          if (verb === "complete-external") {
+            const ok = tasks.completeExternalJob(id, { ok: body.ok !== false, summary: str(body.summary) || "completed" });
+            return json(res, ok ? 200 : 409, { ok });
           }
           if (verb === "resume-checkpoint") {
             const r = tasks.resumeFromCheckpoint(id, str(body.note) || undefined);
@@ -1163,7 +1228,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, scopedMemory, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, scopedMemory, subtasks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });

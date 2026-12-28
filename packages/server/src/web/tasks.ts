@@ -7,12 +7,13 @@
 import { randomBytes } from "node:crypto";
 import type { Plan, Verdict } from "./brain.js";
 import type { DurableStore, TaskCheckpointRecord } from "./durable-store.js";
+import { checkTaskBudget, pickNextQueuedTask, type AdmissionMetrics } from "./long-task-scheduler.js";
 import { placesIn, type Place } from "./places.js";
 import { Type } from "typebox";
 import { defineTool, textResult, type AgentRuntime, type Approval, type ApprovalStore, type InboundMessage, type RegisteredTool, type StateDir } from "@open-instinct/core";
 
 const FILE = "tasks.json";
-export type TaskStatus = "queued" | "running" | "waiting" | "paused" | "done" | "failed" | "cancelled" | "interrupted";
+export type TaskStatus = "queued" | "running" | "waiting" | "paused" | "done" | "partial_success" | "blocked" | "failed" | "cancelled" | "interrupted";
 export interface TaskMessage {
   at: string;
   from: "owner" | "agent";
@@ -49,6 +50,11 @@ export interface Task {
   workerId?: string;
   heartbeatAt?: string;
   recoveryNote?: string;
+  /** External async job tracking & per-task budgets (Phase 2B.3). */
+  externalJobId?: string;
+  budgetMs?: number;
+  budgetUsd?: number;
+  spentUsd?: number;
   createdAt: string;
   startedAt?: string;
   /** Exact timestamp & latency (ms) when the task executed its first real tool action. */
@@ -72,6 +78,8 @@ export interface TaskRunnerDeps {
   durable?: DurableStore;
   workerId?: string;
   heartbeatIntervalMs?: number;
+  agingIntervalMs?: number;
+  admissionMetrics?: () => AdmissionMetrics | undefined;
   approvals: Pick<ApprovalStore, "pending" | "resolve">;
   runtime: () => Pick<AgentRuntime, "handleInbound" | "afterApproval" | "abort">;
   /** Whether the owner holds the browser, the phone or their computer for this conversation. */
@@ -96,6 +104,7 @@ export interface TaskRunnerDeps {
 export class TaskRunner {
   private tasks: Task[];
   private running: string | undefined;
+  private lastBusinessId: string | undefined;
   private started = false;
   private readonly workerId: string;
   private readonly outcomes = new Map<string, "done" | "failed" | "waiting">();
@@ -160,6 +169,8 @@ export class TaskRunner {
     businessId?: string;
     priority?: number;
     maxRetries?: number;
+    budgetMs?: number;
+    budgetUsd?: number;
   }): Task {
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("prompt is required");
@@ -175,6 +186,8 @@ export class TaskRunner {
       progressPct: 0,
       retryCount: 0,
       maxRetries: typeof input.maxRetries === "number" ? Math.max(0, Math.min(10, Math.round(input.maxRetries))) : 3,
+      ...(typeof input.budgetMs === "number" && input.budgetMs > 0 ? { budgetMs: input.budgetMs } : {}),
+      ...(typeof input.budgetUsd === "number" && input.budgetUsd > 0 ? { budgetUsd: input.budgetUsd } : {}),
       createdAt: this.iso(),
       ...(input.model ? { model: input.model } : {}),
       places: input.places ?? placesIn(`${input.title ?? ""} ${prompt}`),
@@ -322,11 +335,75 @@ export class TaskRunner {
   stop(): void {
     this.started = false;
   }
+  /** Suspends a running/queued task while waiting for an external async job (frees worker slot immediately!). */
+  suspendForExternalJob(id: string, externalJobId: string, note?: string): boolean {
+    const task = this.get(id);
+    if (!task || (task.status !== "running" && task.status !== "queued")) return false;
+    const wasRunning = task.status === "running";
+    task.status = "waiting";
+    task.waitingFor = "external";
+    task.externalJobId = externalJobId;
+    delete task.workerId;
+    this.recordCheckpoint(id, note || `Waiting for external job ${externalJobId}`, task.progressPct ?? 0, {
+      externalJobId,
+      suspended: true,
+    });
+    if (wasRunning) {
+      this.clocks.get(id)?.pause();
+      if (this.running === id) this.running = undefined;
+      this.kick();
+    }
+    return true;
+  }
+  /** Resumes a suspended task once its external async job finishes cleanly. */
+  completeExternalJob(id: string, outcome: { ok: boolean; summary: string }): boolean {
+    const task = this.get(id);
+    if (!task || task.status !== "waiting" || task.waitingFor !== "external") return false;
+    const jobId = task.externalJobId || "external";
+    delete task.externalJobId;
+    this.recordCheckpoint(id, `External job ${jobId} ${outcome.ok ? "succeeded" : "failed"}`, Math.min(95, (task.progressPct ?? 0) + 15), {
+      externalJobId: jobId,
+      ok: outcome.ok,
+    });
+    this.resume(
+      id,
+      `[External Job Completed: ${jobId}]\nStatus: ${outcome.ok ? "SUCCESS" : "FAILED"}\nResult: ${outcome.summary}\nContinue from this verified result without restarting.`,
+      `External job ${jobId}: ${outcome.ok ? "✓" : "✗"}`,
+    );
+    return true;
+  }
+  /** Explicitly updates a task's status (e.g. partial_success or blocked) with progress. */
+  setAggregateOutcome(id: string, status: "done" | "partial_success" | "blocked" | "failed", progressPct: number, note?: string): boolean {
+    const task = this.get(id);
+    if (!task) return false;
+    task.status = status;
+    task.progressPct = Math.max(0, Math.min(100, Math.round(progressPct)));
+    if (note) task.recoveryNote = note;
+    if (!ACTIVE.has(status)) task.finishedAt = this.iso();
+    this.save(task);
+    return true;
+  }
   private kick(): void {
     if (!this.started || this.running) return;
-    const task = this.tasks.find((t) => t.status === "queued");
+    const picked = pickNextQueuedTask(this.tasks, {
+      now: (this.deps.now?.() ?? new Date()).getTime(),
+      ...(this.deps.agingIntervalMs ? { agingIntervalMs: this.deps.agingIntervalMs } : {}),
+      ...(this.lastBusinessId ? { lastBusinessId: this.lastBusinessId } : {}),
+      ...(this.deps.admissionMetrics ? { admission: this.deps.admissionMetrics() } : {}),
+    });
+    const task = picked.task;
     if (!task) return;
+    const budgetCheck = checkTaskBudget(task, (this.deps.now?.() ?? new Date()).getTime());
+    if (!budgetCheck.ok) {
+      task.status = "blocked";
+      task.recoveryNote = budgetCheck.reason;
+      task.finishedAt = this.iso();
+      this.save(task);
+      this.kick();
+      return;
+    }
     this.running = task.id;
+    this.lastBusinessId = task.businessId || "default";
     void this.run(task)
       .catch((err: Error) => this.deps.log(`task ${task.id}: ${err.message}`))
       .finally(() => {
