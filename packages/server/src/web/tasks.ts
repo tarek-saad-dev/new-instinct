@@ -38,6 +38,10 @@ export interface Task {
   id: string;
   title: string;
   businessId?: string;
+  /** Project scope ID (Phase 3.1). Defaults to "general". */
+  projectId?: string;
+  /** Originating conversation ID (Phase 3.1). */
+  conversationId?: string;
   /** Priority P0 (0) .. P4 (4). Default 2. */
   priority?: number;
   status: TaskStatus;
@@ -189,6 +193,7 @@ export class TaskRunner {
     limit?: number;
     offset?: number;
     businessId?: string;
+    projectId?: string;
     status?: string;
     includeArchived?: boolean;
   }): { items: Task[]; total: number; limit: number; offset: number; hasMore: boolean } {
@@ -200,6 +205,7 @@ export class TaskRunner {
     const filtered = this.tasks
       .filter((t) => (opts?.includeArchived ? true : !t.archivedAt))
       .filter((t) => (opts?.businessId ? (t.businessId || "default") === opts.businessId : true))
+      .filter((t) => (opts?.projectId ? (t.projectId || "general") === opts.projectId : true))
       .filter((t) => (opts?.status ? t.status === opts.status : true))
       .slice()
       .reverse();
@@ -233,6 +239,8 @@ export class TaskRunner {
     places?: Place[];
     createdBy?: Task["createdBy"];
     businessId?: string;
+    projectId?: string;
+    conversationId?: string;
     priority?: number;
     maxRetries?: number;
     budgetMs?: number;
@@ -246,6 +254,8 @@ export class TaskRunner {
       id: randomBytes(5).toString("hex"),
       title: (input.title?.trim() || prompt.split("\n")[0] || "").slice(0, 120),
       businessId: input.businessId?.trim() || "default",
+      projectId: input.projectId?.trim() || "general",
+      ...(input.conversationId?.trim() ? { conversationId: input.conversationId.trim() } : {}),
       priority: typeof input.priority === "number" ? Math.max(0, Math.min(4, Math.round(input.priority))) : 2,
       status: "queued",
       createdBy: input.createdBy ?? "owner",
@@ -266,13 +276,24 @@ export class TaskRunner {
     return task;
   }
   /** Records a task that completed instantaneously on System 0 Hot Path (0 LLM calls). */
-  createCompleted(input: { title?: string; prompt: string; reply: string; places?: Place[]; createdBy?: Task["createdBy"] }): Task {
+  createCompleted(input: {
+    title?: string;
+    prompt: string;
+    reply: string;
+    places?: Place[];
+    createdBy?: Task["createdBy"];
+    businessId?: string;
+    projectId?: string;
+    conversationId?: string;
+  }): Task {
     const prompt = input.prompt.trim();
     const nowIso = this.iso();
     const task: Task = {
       id: randomBytes(5).toString("hex"),
       title: (input.title?.trim() || prompt.split("\n")[0] || "").slice(0, 120),
-      businessId: "default",
+      businessId: input.businessId?.trim() || "default",
+      projectId: input.projectId?.trim() || "general",
+      ...(input.conversationId?.trim() ? { conversationId: input.conversationId.trim() } : {}),
       priority: 1,
       status: "done",
       progressPct: 100,

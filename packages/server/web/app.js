@@ -1,5 +1,5 @@
 const $app = document.getElementById("app");
-const VIEWS = [["chat", "الشات"], ["tasks", "المهام"], ["browser", "المتصفح"], ["accounts", "الحسابات"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
+const VIEWS = [["projects", "المشاريع"], ["chat", "الشات"], ["tasks", "المهام"], ["browser", "المتصفح"], ["accounts", "الحسابات"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
 const STATUS = { queued: "في الطابور", running: "شغال", waiting: "مستنيك", paused: "متوقف مؤقتًا", done: "خلص", partial_success: "خلص جزئيًا", blocked: "متوقف على شرط", failed: "فشل", cancelled: "اتلغى", interrupted: "اتقطع" };
 const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", pc: "محتاجك على جهازك", answer: "مستني ردك", external: "مستني خدمة خارجية" };
 const KIND_AR = { classify: "تصنيف", hot_path: "فوري ⚡", llm: "موديل AI", tool: "أداة", brain: "تفكير", guard: "حماية", error: "خطأ" };
@@ -395,7 +395,7 @@ function paint() {
       ...(held && view !== "phone" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على الموبايل: "), h("bdi", {}, held)), h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"), h("button", { onclick: act(() => phoneCall("release", { success: true }), "بيكمّل") }, "خلصت، كمّل"))] : []),
       ...(pcHeld ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على جهازك: "), h("bdi", {}, pcHeld)), h("button", { class: "main", onclick: act(() => api("pc/release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), h("button", { onclick: act(() => api("pc/release", { success: false })) }, "ماينفعش"))] : []));
   });
-  ({ chat: chatView, tasks: tasksView, browser: browserView, accounts: accountsView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
+  ({ projects: projectsView, chat: chatView, tasks: tasksView, browser: browserView, accounts: accountsView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
 }
 
 /** Photos from a phone are far larger than ChatGPT needs; send them at a size that still reads well. */
@@ -514,10 +514,45 @@ function chatView(root) {
     fillReply(to); loadModels().then(() => { if (to.isConnected) { fillReply(to); shown(); } }).catch(() => {});
     shown();
     box.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer:fine)").matches) send(e); });
-    root.replaceChildren(h("div", { class: "log", id: "log" }, h("div", { class: "inner", id: "lines" })), h("div", { class: "composer" }, h("form", { onsubmit: send }, h("div", { class: "row tools" }, to, clip, drop, pick), box, h("button", { class: "main" }, "ابعت"))));
+    root.replaceChildren(
+      h("div", { class: "proj-bar", id: "proj-bar" }),
+      h("div", { class: "log", id: "log" }, h("div", { class: "inner", id: "lines" })),
+      h("div", { class: "composer" }, h("form", { onsubmit: send }, h("div", { class: "row tools" }, to, clip, drop, pick), box, h("button", { class: "main" }, "ابعت"))),
+    );
     box.focus({ preventScroll: true });
   }
-  when_changed("lines", [S.chat.lines.at(-1)?.id, S.chat.lines.length, S.chat.busy, S.chat.waiting], () => {
+  when_changed("projbar", [S.projects, S.conversations, S.chat.projectId, S.chat.conversationId, S.chat.busyConversations], () => {
+    const bar = document.getElementById("proj-bar");
+    if (!bar) return;
+    const pSel = h("select", {
+      class: "proj-sel",
+      "aria-label": "المشروع الحالي",
+      onchange: act(async (e) => { await api(`projects/${e.target.value}/select`, {}); }),
+    }, ...(S.projects || []).map((pr) => h("option", { value: pr.id, selected: pr.id === S.chat.projectId }, `${pr.icon || "📁"} ${pr.name}`)));
+    const cSel = h("select", {
+      class: "proj-sel",
+      "aria-label": "المحادثة الحالية",
+      onchange: act(async (e) => { await api(`conversations/${e.target.value}/select`, {}); }),
+    }, ...(S.conversations || []).map((c) => {
+      const isB = (S.chat.busyConversations || []).includes(c.id);
+      return h("option", { value: c.id, selected: c.id === S.chat.conversationId }, `${isB ? "● " : ""}${c.title} (${c.messageCount || 0})`);
+    }));
+    const newChatBtn = h("button", {
+      type: "button",
+      class: "quiet",
+      onclick: act(async () => { await api(`projects/${S.chat.projectId}/conversations`, { title: "محادثة جديدة" }); }, "اتفتحت محادثة جديدة"),
+    }, "+ محادثة");
+    const busyOthers = (S.chat.busyConversations || []).filter((id) => id !== S.chat.conversationId).length;
+    bar.replaceChildren(
+      pSel,
+      cSel,
+      newChatBtn,
+      busyOthers ? h("span", { class: "chip", title: "محادثات تانية شغالة في الخلفية" }, `⚡ ${busyOthers} شغالة في الخلفية`) : "",
+      h("span", { class: "space" }),
+      h("button", { type: "button", class: "quiet", onclick: () => go("projects") }, "كل المشاريع"),
+    );
+  });
+  when_changed("lines", [S.chat.conversationId, S.chat.lines.at(-1)?.id, S.chat.lines.length, S.chat.busy, S.chat.waiting], () => {
     const log = document.getElementById("log");
     const bottom = log.scrollHeight - log.scrollTop - log.clientHeight < 120 || !log.dataset.seen;
     log.dataset.seen = "1";
@@ -539,6 +574,107 @@ function chatView(root) {
   });
   renderLiveSlot();
   ensureLiveTicker();
+}
+
+const PROJ_STATUS = { active: "شغّال", waiting: "مستني مراجعتك", paused: "متوقف", completed: "مكتمل", archived: "مؤرشف" };
+let selectedProjectDetail = null;
+function projectsView(root) {
+  root.className = "view";
+  if (root.dataset.view !== "projects" || !root.firstChild) {
+    root.dataset.view = "projects";
+    root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "المشاريع"), h("div", { id: "proj-grid" })));
+  }
+  when_changed("projects-board", [S.businesses, S.projects, S.chat.projectId, selectedProjectDetail], () => {
+    const box = document.getElementById("proj-grid");
+    if (!box) return;
+    const bizMap = Object.fromEntries((S.businesses || []).map((b) => [b.id, b]));
+    const pName = h("input", { placeholder: "اسم المشروع (مثلًا: CUT Marketing)", required: true });
+    const pBiz = h("select", {}, ...(S.businesses || []).map((b) => h("option", { value: b.id }, `${b.icon || "🏢"} ${b.name}`)));
+    const pGoal = h("input", { placeholder: "الهدف الرئيسي للمشروع (اختياري)" });
+    const bName = h("input", { placeholder: "اسم الشركة (مثلًا: CUT أو DRVO)", required: true });
+    const bIcon = h("input", { placeholder: "أيقونة (مثلًا 💈)", style: "max-width:90px" });
+    const cards = (S.projects || []).map((pr) => {
+      const biz = bizMap[pr.businessId];
+      const activeCard = pr.id === S.chat.projectId;
+      return h("div", { class: `panel proj-card${activeCard ? " active" : ""}` },
+        h("div", { class: "row" },
+          h("strong", {}, `${pr.icon || "📁"} `, h("bdi", {}, pr.name)),
+          biz && h("span", { class: "chip" }, `${biz.icon || "🏢"} ${biz.name}`),
+          h("span", { class: `tag ${pr.waitingCount ? "waiting" : pr.runningCount ? "running" : "done"}` }, PROJ_STATUS[pr.status] || pr.status),
+          pr.unreadCount > 0 && h("span", { class: "count warn", title: "أحداث جديدة" }, String(pr.unreadCount)),
+          h("span", { class: "space" }),
+          h("button", {
+            type: "button",
+            class: "main",
+            onclick: act(async () => { await api(`projects/${pr.id}/select`, {}); go("chat"); }),
+          }, "افتح الشات"),
+          h("button", {
+            type: "button",
+            class: "quiet",
+            onclick: async () => { selectedProjectDetail = selectedProjectDetail === pr.id ? null : pr.id; sig["projects-board"] = ""; paint(); },
+          }, selectedProjectDetail === pr.id ? "إغلاق" : "التفاصيل")),
+        pr.goal && h("p", { class: "hint", style: "margin:6px 0 4px" }, `الهدف: ${pr.goal}`),
+        h("div", { class: "row", style: "margin-top:6px;gap:8px" },
+          h("span", { class: "chip" }, `المرحلة: ${pr.stage || "active"}`),
+          h("span", { class: "chip" }, `💬 ${pr.conversationCount || 0} محادثة`),
+          pr.runningCount > 0 && h("span", { class: "chip" }, `🔵 ${pr.runningCount} شغالة`),
+          pr.waitingCount > 0 && h("span", { class: "chip warn" }, `🟡 ${pr.waitingCount} مستنياك`),
+          pr.doneCount > 0 && h("span", { class: "chip" }, `✅ ${pr.doneCount} مكتملة`)),
+        selectedProjectDetail === pr.id && (() => {
+          const gIn = h("input", { value: pr.goal || "", placeholder: "الهدف الرئيسي" });
+          const stIn = h("input", { value: pr.stage || "", placeholder: "المرحلة الحالية" });
+          const decIn = h("input", { placeholder: "أضف قرار معتمد جديد…" });
+          const nextIn = h("input", { value: (pr.nextActions || []).join(" | "), placeholder: "الخطوات التالية (افصل بـ |)" });
+          return h("div", { class: "proj-detail" },
+            h("form", {
+              onsubmit: act(async (e) => {
+                e.preventDefault();
+                await api(`projects/${pr.id}/state`, {
+                  goal: gIn.value,
+                  stage: stIn.value,
+                  nextActions: nextIn.value.split("|").map((s) => s.trim()).filter(Boolean),
+                  ...(decIn.value.trim() ? { addDecision: { text: decIn.value.trim() } } : {}),
+                });
+                decIn.value = "";
+              }, "اتحفظت حالة المشروع"),
+            },
+              h("div", { class: "two" }, h("div", {}, h("label", {}, "الهدف"), gIn), h("div", {}, h("label", {}, "المرحلة"), stIn)),
+              h("label", {}, "الخطوات التالية"), nextIn,
+              h("label", {}, "إضافة قرار معتمد"), decIn,
+              h("div", { class: "row", style: "margin-top:8px" },
+                h("button", { class: "main" }, "حفظ الحالة"),
+                h("button", { type: "button", class: "quiet", onclick: act(() => api(`projects/${pr.id}/read`, {}), "تم تعليم الأحداث كمقروءة") }, "تعليم كمقروء"))),
+            pr.approvedDecisions?.length
+              ? h("div", { style: "margin-top:8px" }, h("strong", {}, "القرارات المعتمدة:"), h("ul", { class: "steps" }, pr.approvedDecisions.map((d) => h("li", {}, d.text))))
+              : "");
+        })());
+    });
+    box.replaceChildren(
+      h("div", { class: "row", style: "margin-bottom:12px" },
+        h("details", { class: "panel", style: "flex:1;margin:0" },
+          h("summary", {}, "+ مشروع جديد"),
+          h("form", {
+            style: "margin-top:8px",
+            onsubmit: act(async (e) => {
+              e.preventDefault();
+              if (!pName.value.trim()) return;
+              await api("projects", { name: pName.value, businessId: pBiz.value, goal: pGoal.value });
+              pName.value = ""; pGoal.value = "";
+            }, "تم إنشاء المشروع"),
+          }, h("div", { class: "two" }, pName, pBiz), pGoal, h("button", { class: "main", style: "margin-top:8px" }, "إنشاء المشروع"))),
+        h("details", { class: "panel", style: "flex:1;margin:0" },
+          h("summary", {}, "+ شركة / مساحة عمل جديدة"),
+          h("form", {
+            style: "margin-top:8px",
+            onsubmit: act(async (e) => {
+              e.preventDefault();
+              if (!bName.value.trim()) return;
+              await api("businesses", { name: bName.value, icon: bIcon.value || "🏢" });
+              bName.value = ""; bIcon.value = "";
+            }, "تم إضافة الشركة"),
+          }, h("div", { class: "row" }, bName, bIcon, h("button", { class: "main" }, "إضافة"))))),
+      ...cards);
+  });
 }
 
 const tag = (t) => h("span", { class: `tag ${t.status}` }, t.status === "waiting" ? WAIT[t.waitingFor] || STATUS.waiting : STATUS[t.status]);
