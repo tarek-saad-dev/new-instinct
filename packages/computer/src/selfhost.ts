@@ -71,6 +71,10 @@ export class SelfHostedDesktop {
             return errorResult("not a valid address");
           }
           if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return errorResult("only http and https addresses can be opened");
+          // Reject truncated single-word hostnames (e.g. "https" -> "https://https") before hitting Chromium
+          if (!parsed.hostname || (!/\./.test(parsed.hostname) && parsed.hostname !== "localhost" && !parsed.hostname.startsWith("["))) {
+            return errorResult(`not a valid address ("${url}"): include the full domain, e.g. https://gemini.google.com/app`);
+          }
           // Native CDP navigation inside the isolated desktop browser: zero dropped characters, zero blind 3.5s sleep.
           const nav = await this.client.action({ action: "page_open", url: parsed.href, new_tab: Boolean(new_tab) });
           return this.withPage(nav);

@@ -499,7 +499,12 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
           afterTool: async (...a: Parameters<typeof web.brain.after>) => {
             const [key, tool, args, isError, content] = a;
             const tid = taskIdOf(key);
-            if (tid) web!.tasks.noteFirstAction(tid);
+            if (tid) {
+              web!.tasks.noteFirstAction(tid);
+              if (!isError && tool !== "task_finish") {
+                web!.tasks.recordCheckpoint(tid, tool, undefined, { tool, ok: true });
+              }
+            }
             const guardHint = web!.loopGuard.inspectAfterTool(key, tool, args, isError, content);
             const brainHint = await web!.brain.after(...a);
             return [guardHint, brainHint].filter(Boolean).join("\n\n") || undefined;

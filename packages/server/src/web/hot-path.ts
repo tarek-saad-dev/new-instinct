@@ -145,6 +145,8 @@ function matchBuiltinReflex(order: string): HotPathSkill | null {
 export interface HotPathExecutors {
   listTasks?: () => ReadonlyArray<{ id: string; title: string; status: string; createdAt: string }>;
   openBrowserUrl?: (url: string) => Promise<{ ok?: boolean; text?: string; error?: string; final_url?: string }>;
+  /** Independent resource guard: returns false if a human actively holds the browser lease. */
+  canUseBrowser?: () => boolean;
 }
 
 const FILE = "hot-path-skills.json";
@@ -287,6 +289,10 @@ export class HotPathEngine {
           ? tasks.slice(-10).reverse().map((t) => `[${t.status}] ${t.title} (${t.id})`).join("\n")
           : "(no tasks on the board)";
       } else if (candidate.kind === "browser_open") {
+        if (this.executors.canUseBrowser && !this.executors.canUseBrowser()) {
+          this.profiler?.record({ stage: "stateValidation", ms: performance.now() - tVal, label: candidate.id, ok: false });
+          return { matched: false, skillId: candidate.id, blockedReason: "browser_held_by_human", totalMs: Math.round(performance.now() - t0) };
+        }
         const parsedUrl = this.validateHttpUrl(candidate.url);
         if (!parsedUrl || !this.executors.openBrowserUrl) {
           this.profiler?.record({ stage: "stateValidation", ms: performance.now() - tVal, label: candidate.id, ok: false });
