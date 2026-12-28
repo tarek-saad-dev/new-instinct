@@ -23,9 +23,13 @@ export type ToolScopeDomain =
   | "search"
   | "broad";
 
+export type VisionRequirement = "VISION_NONE" | "VISION_OPTIONAL" | "VISION_REQUIRED";
+
 export type VisionReason =
   | "no_image"
   | "user_visual_intent"
+  | "user_uploaded_image"
+  | "earlier_image_reference"
   | "dom_insufficient"
   | "explicit_screenshot"
   | "skipped_dom_sufficient"
@@ -41,6 +45,9 @@ const NO_BROWSER_RE =
 const VISUAL_INTENT_RE =
   /\b(image|photo|picture|draw|generate.*image|design|screenshot|color|colour|logo|chart|graph|visual|look at|what does.*look like|gemini|canvas|video|thumbnail|ui|layout)\b|صورة|صور|ارسم|تصميم|لون|شعار|لوجو|سكرين|جيميناي|فيديو|شكل الصفحة/i;
 
+const EARLIER_IMAGE_REF_RE =
+  /\b(earlier image|previous image|previous screenshot|last screenshot|that image|that screenshot|first image|second image|compare.*(image|photo|screenshot|screen)|in the image|from the screenshot|above image)\b|الصورة السابقة|الصورة اللي فاتت|الصورة الأولى|الصورة التانية|قارن.*صور|الصورتين|السكرين اللي فات|في الصورة|الصورة دي|اللقطة السابقة/i;
+
 const CROSS_SURFACE_FALLBACK_RE =
   /sign in|log in|login|qr code|not signed in|not logged in|captcha|blocked|owner could not|app_not_allowed|pc_offline|not found|404|403|مش متصل|تسجيل الدخول|دخول/i;
 
@@ -49,13 +56,13 @@ const DOMAIN_PATTERNS: Array<{ domain: ToolScopeDomain; intentRe: RegExp; toolRe
     domain: "browser",
     intentRe:
       /\b(browser|web|site|url|http|https|google|gemini|youtube|facebook|instagram|tiktok|chatgpt|whatsapp|telegram|messenger|discord|slack|login|click|open|page|screenshot|image|photo|wikipedia|hacker news|download|message|send)\b|متصفح|موقع|رابط|افتح|جوجل|جيميناي|صورة|صور|يوتيوب|صفحة|انستجرام|فيسبوك|دخول|واتساب|واتس|تليجرام|ماسنجر|رساله|رسالة|ابعت/i,
-    toolRe: /^(browser_open|browser_read|browser_click|browser_fill|browser_dialog|browser_key|computer|computer_batch|request_takeover|account_lookup|mailbox_create|mailbox_wait_otp|account_save)$/,
+    toolRe: /^(browser_open|browser_read|browser_click|browser_fill|browser_dialog|browser_key|computer|computer_batch|request_takeover|account_lookup|mailbox_create|mailbox_wait_otp|account_save|verify_deployed_site)$/,
   },
   {
     domain: "files",
     intentRe:
-      /\b(file|folder|code|script|repo|git|bash|terminal|shell|workspace|csv|json|txt|pdf|build|test|edit|write|read)\b|ملف|كود|برمج|سكربت|مجلد|مشروع|شغل|تعديل/i,
-    toolRe: /^(read|write|edit|bash|find|grep|ls|send_file)$/,
+      /\b(file|folder|code|script|repo|git|bash|terminal|shell|workspace|csv|json|txt|pdf|build|test|edit|write|read|deploy|publish|host)\b|ملف|كود|برمج|سكربت|مجلد|مشروع|شغل|تعديل|انشر|نشر|استضافة/i,
+    toolRe: /^(read|write|edit|bash|find|grep|ls|send_file|verify_deployed_site)$/,
   },
   {
     domain: "schedule",
@@ -114,7 +121,9 @@ export interface ToolScopeDecision {
   keptNames: string[];
   systemPromptBeforeChars?: number;
   systemPromptAfterChars?: number;
+  visionRequirement: VisionRequirement;
   visionReason: VisionReason;
+  archivedImageRefs?: string[];
 }
 
 /**
@@ -190,22 +199,39 @@ export function stripAllToolImages(messages: readonly any[]): any[] {
 }
 
 /**
- * DOM-First & Stale-History Vision Pruning:
- * 1. ALWAYS strips stale `toolResult` screenshots from PRIOR turns (before the latest `user` message),
- *    so a plain-text follow-up never gets locked into vision-only providers forever.
- * 2. Within the current turn, keeps at most the latest 2 `toolResult` screenshots (prevents 10x vision token burn).
- * 3. For `browser_*` tools in the current turn, drops redundant screenshots when clean structured DOM is already present
- *    and the user's intent does not require visual inspection.
+ * 3-Tier Vision Requirement Classification & Context Retention Policy (Phase 2B.5):
+ *  - VISION_REQUIRED:
+ *      * Current-turn user-uploaded image (NEVER stripped!)
+ *      * User explicitly references/compares/reviews an earlier image (preserves prior images!)
+ *      * Visual intent with current-turn screenshots, or computer/pc/phone/DOM-insufficient screenshot
+ *      -> NEVER silently degrades to text-only! If vision quota is exhausted -> WAITING_VISION.
+ *  - VISION_OPTIONAL:
+ *      * browser_* returned both clean structured DOM and a screenshot with non-visual intent.
+ *      -> Strips redundant pixels from active context while preserving archived image references.
+ *      -> May safely degrade to text/DOM when DOM context is sufficient.
+ *  - VISION_NONE:
+ *      * Plain-text turn with no reference to earlier images.
+ *      -> Strips stale prior tool screenshots while preserving compact reference markers.
  */
 export function pruneRedundantToolImages(
   messages: readonly any[],
   intentText: string,
-): { messages: any[]; visionReason: VisionReason } {
+): {
+  messages: any[];
+  visionRequirement: VisionRequirement;
+  visionReason: VisionReason;
+  archivedImageRefs: string[];
+} {
   const hasAnyImage = messages.some(
     (m) => Array.isArray(m?.content) && m.content.some((c: any) => c?.type === "image"),
   );
   if (!hasAnyImage) {
-    return { messages: [...messages], visionReason: "no_image" };
+    return {
+      messages: [...messages],
+      visionRequirement: "VISION_NONE",
+      visionReason: "no_image",
+      archivedImageRefs: [],
+    };
   }
 
   let lastUserIdx = -1;
@@ -216,61 +242,98 @@ export function pruneRedundantToolImages(
     }
   }
 
-  // Find indices of current-turn toolResult messages containing images; cap at latest 2 to save vision quota
+  const latestUserText = lastUserIdx >= 0 ? extractText(messages[lastUserIdx]?.content) : intentText;
+  const asksAboutEarlierImage = EARLIER_IMAGE_REF_RE.test(latestUserText);
+  const visualIntent = VISUAL_INTENT_RE.test(latestUserText) || VISUAL_INTENT_RE.test(intentText);
+
+  const userHasCurrentImage =
+    lastUserIdx >= 0 &&
+    Array.isArray(messages[lastUserIdx]?.content) &&
+    messages[lastUserIdx].content.some((c: any) => c?.type === "image");
+
+  // Track indices of current-turn toolResult images (cap at latest 2) and prior-turn images (cap at latest 2 if referenced)
   const currentTurnImgIndices: number[] = [];
-  for (let i = Math.max(0, lastUserIdx + 1); i < messages.length; i++) {
+  const priorImgIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
-    if (m?.role === "toolResult" && Array.isArray(m.content) && m.content.some((c: any) => c?.type === "image")) {
-      currentTurnImgIndices.push(i);
-    }
+    if (!m || !Array.isArray(m.content) || !m.content.some((c: any) => c?.type === "image")) continue;
+    if (lastUserIdx >= 0 && i < lastUserIdx) priorImgIndices.push(i);
+    else if (m.role === "toolResult") currentTurnImgIndices.push(i);
   }
   const keepCurrentImgSet = new Set(currentTurnImgIndices.slice(-2));
+  const keepPriorImgSet = new Set(asksAboutEarlierImage ? priorImgIndices.slice(-2) : []);
 
-  const userHasDirectImage = messages.some(
-    (m, idx) =>
-      idx >= Math.max(0, lastUserIdx) &&
-      m?.role === "user" &&
-      Array.isArray(m.content) &&
-      m.content.some((c: any) => c?.type === "image"),
-  );
-  const visualIntent = VISUAL_INTENT_RE.test(intentText);
-
-  let keptReason: VisionReason | null = userHasDirectImage ? "user_visual_intent" : null;
+  let keptReason: VisionReason | null = userHasCurrentImage ? "user_uploaded_image" : null;
+  let requirement: VisionRequirement = userHasCurrentImage ? "VISION_REQUIRED" : "VISION_NONE";
   let strippedDom = false;
   let strippedStale = false;
+  const archivedImageRefs: string[] = [];
+
+  const archiveContentImages = (content: any[], idx: number, toolName?: string): any[] => {
+    const refId = `img_turn_${idx}_${toolName || "user"}`;
+    archivedImageRefs.push(refId);
+    const nonImages = content.filter((c: any) => c?.type !== "image");
+    // Preserve compact text reference if no text block remains (without mutating user-uploaded images)
+    if (nonImages.length === 0) {
+      return [{ type: "text", text: `[Archived image ref: ${refId}]` }];
+    }
+    return nonImages;
+  };
 
   const next = messages.map((m, idx) => {
-    if (!m || m.role !== "toolResult" || !Array.isArray(m.content)) return m;
+    if (!m || !Array.isArray(m.content)) return m;
     const hasImg = m.content.some((c: any) => c?.type === "image");
     if (!hasImg) return m;
 
-    // 1. Prior-turn tool screenshots are ALWAYS stale — strip them so new text turns can use fast Groq/Cerebras/etc.!
-    if (lastUserIdx >= 0 && idx < lastUserIdx) {
+    // 0. User-uploaded images:
+    // - Current turn user image: ALWAYS kept (VISION_REQUIRED)!
+    // - Prior turn user image: kept if user asks about/compares an earlier image; otherwise archived with ref!
+    if (m.role === "user") {
+      if (idx === lastUserIdx) {
+        keptReason = "user_uploaded_image";
+        requirement = "VISION_REQUIRED";
+        return m;
+      }
+      if (keepPriorImgSet.has(idx)) {
+        keptReason = "earlier_image_reference";
+        requirement = "VISION_REQUIRED";
+        return m;
+      }
       strippedStale = true;
-      return {
-        ...m,
-        content: m.content.filter((c: any) => c?.type !== "image"),
-      };
+      return { ...m, content: archiveContentImages(m.content, idx, "user") };
     }
 
-    // 2. Older screenshots earlier in the same long turn (beyond latest 2) -> strip to protect vision quota!
+    if (m.role !== "toolResult") return m;
+
+    // 1. Prior-turn tool screenshots:
+    // Keep if user explicitly asks to compare/review an earlier screenshot; otherwise prune with ref marker!
+    if (lastUserIdx >= 0 && idx < lastUserIdx) {
+      if (keepPriorImgSet.has(idx)) {
+        keptReason = "earlier_image_reference";
+        requirement = "VISION_REQUIRED";
+        return m;
+      }
+      strippedStale = true;
+      return { ...m, content: archiveContentImages(m.content, idx, m.toolName) };
+    }
+
+    // 2. Older screenshots earlier in the same long turn (beyond latest 2) -> archive with ref
     if (!keepCurrentImgSet.has(idx)) {
       strippedStale = true;
-      return {
-        ...m,
-        content: m.content.filter((c: any) => c?.type !== "image"),
-      };
+      return { ...m, content: archiveContentImages(m.content, idx, m.toolName) };
     }
 
-    // 3. Explicit user visual intent -> keep current-turn screenshots
+    // 3. Explicit user visual intent -> VISION_REQUIRED
     if (visualIntent) {
       keptReason = "user_visual_intent";
+      requirement = "VISION_REQUIRED";
       return m;
     }
 
-    // 4. Explicit computer/phone/pc screenshot tool in current turn -> keep image
+    // 4. Explicit computer/phone/pc screenshot tool in current turn -> VISION_REQUIRED
     if (m.toolName === "computer" || m.toolName === "computer_batch" || m.toolName === "phone" || m.toolName === "pc") {
       keptReason = "explicit_screenshot";
+      requirement = "VISION_REQUIRED";
       return m;
     }
 
@@ -284,20 +347,19 @@ export function pruneRedundantToolImages(
 
     if (!hasCleanDom) {
       keptReason = "dom_insufficient";
+      requirement = "VISION_REQUIRED";
       return m;
     }
 
-    // Structured DOM is complete & clean: drop redundant screenshot image to keep turn text-only Fast Model!
+    // Structured DOM is complete & clean: VISION_OPTIONAL -> drop redundant pixels from active context!
     strippedDom = true;
-    return {
-      ...m,
-      content: m.content.filter((c: any) => c?.type !== "image"),
-    };
+    if (requirement === "VISION_NONE") requirement = "VISION_OPTIONAL";
+    return { ...m, content: archiveContentImages(m.content, idx, m.toolName) };
   });
 
   const visionReason: VisionReason =
     keptReason ?? (strippedDom ? "skipped_dom_sufficient" : strippedStale ? "pruned_stale_history" : "no_image");
-  return { messages: next, visionReason };
+  return { messages: next, visionRequirement: requirement, visionReason, archivedImageRefs };
 }
 
 /**
@@ -345,6 +407,7 @@ export function selectScopedTools<T extends { name: string }>(
         originalCount: tools.length,
         scopedCount: tools.length,
         keptNames: tools.map((t) => t.name),
+        visionRequirement: "VISION_NONE",
         visionReason: "no_image",
       },
     };
@@ -367,6 +430,7 @@ export function selectScopedTools<T extends { name: string }>(
         originalCount: tools.length,
         scopedCount: finalTools.length,
         keptNames: finalTools.map((t) => t.name),
+        visionRequirement: "VISION_NONE",
         visionReason: "no_image",
       },
     };
@@ -400,6 +464,7 @@ export function selectScopedTools<T extends { name: string }>(
       originalCount: tools.length,
       scopedCount: finalTools.length,
       keptNames: finalTools.map((t) => t.name),
+      visionRequirement: "VISION_NONE",
       visionReason: "no_image",
     },
   };
@@ -471,13 +536,16 @@ export function withToolScoping(inner: StreamFn): StreamFn {
       return nextMsg;
     });
 
-    // 2) DOM-First Vision Pruning
-    const { messages: finalMessages, visionReason } = pruneRedundantToolImages(promptScopedMessages, intentText);
+    // 2) 3-Tier Vision Classification & Pruning (VISION_NONE | VISION_OPTIONAL | VISION_REQUIRED)
+    const { messages: finalMessages, visionRequirement, visionReason, archivedImageRefs } =
+      pruneRedundantToolImages(promptScopedMessages, intentText);
 
     const enrichedDecision: ToolScopeDecision = {
       ...decision,
       ...(sysBefore > 0 ? { systemPromptBeforeChars: sysBefore, systemPromptAfterChars: sysAfter } : {}),
+      visionRequirement,
       visionReason,
+      ...(archivedImageRefs.length > 0 ? { archivedImageRefs } : {}),
     };
 
     const nextContext = {
@@ -486,26 +554,61 @@ export function withToolScoping(inner: StreamFn): StreamFn {
       __toolScope: enrichedDecision,
     } as typeof context;
 
+    // Unified Retry Management: pass Vision Policy & Retry Budget header to DRVO Gateway
+    // to prevent nested retry multiplication between Instinct and Gateway!
+    const policyHeader =
+      visionRequirement === "VISION_REQUIRED"
+        ? "required"
+        : visionRequirement === "VISION_OPTIONAL"
+          ? "optional"
+          : "none";
+    const scopedOptions = {
+      ...(options ?? {}),
+      headers: {
+        ...((options as any)?.headers ?? {}),
+        "X-DRVO-Vision-Policy": policyHeader,
+        "X-DRVO-Max-Attempts": "3",
+      },
+    };
+
     const hasToolImages = finalMessages.some(
       (m) => m?.role === "toolResult" && Array.isArray(m.content) && m.content.some((c: any) => c?.type === "image"),
     );
 
-    const primaryStream = await inner(model, nextContext, options);
-    if (!hasToolImages || typeof (primaryStream as any)?.[Symbol.asyncIterator] !== "function") {
+    const primaryStream = await inner(model, nextContext, scopedOptions);
+
+    // STRICT VISION_REQUIRED POLICY:
+    // NEVER silently strip images or degrade to text-only when vision is required!
+    // Only VISION_OPTIONAL (with sufficient text/DOM context) may perform a single bounded text failover.
+    const canDegradeToText =
+      hasToolImages &&
+      visionRequirement === "VISION_OPTIONAL" &&
+      typeof (primaryStream as any)?.[Symbol.asyncIterator] === "function";
+
+    if (!canDegradeToText) {
       return primaryStream;
     }
 
-    // Automatic Vision -> Text/DOM Quota Failover:
-    // If a vision request fails immediately with 503/429/all_providers_failed/quota before streaming any text,
-    // transparently retry ONCE with tool screenshots stripped so fast text+tools models (Groq/Cerebras/etc.) answer!
+    // Bounded 1-shot Vision -> Text/DOM Failover ONLY for VISION_OPTIONAL
     const QUOTA_FAIL_RE = /503|429|all_providers_failed|no_compatible_providers|quota|rate.?limit|resource.?exhausted/i;
     const retryTextOnly = () => {
       const degradedContext = {
         ...context,
         messages: stripAllToolImages(finalMessages),
-        __toolScope: { ...enrichedDecision, visionReason: "degraded_quota_failover" as VisionReason },
+        __toolScope: {
+          ...enrichedDecision,
+          visionRequirement: "VISION_NONE" as VisionRequirement,
+          visionReason: "degraded_quota_failover" as VisionReason,
+        },
       } as typeof context;
-      return inner(model, degradedContext, options);
+      return inner(model, degradedContext, {
+        ...scopedOptions,
+        headers: {
+          ...scopedOptions.headers,
+          "X-DRVO-Vision-Policy": "none",
+          "X-DRVO-Max-Attempts": "2",
+        },
+      });
     };
 
     let activeStream: any = primaryStream;

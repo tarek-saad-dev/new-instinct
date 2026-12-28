@@ -25,6 +25,15 @@ export interface TaskCheckpointSummary {
   progressPct: number;
   at: string;
 }
+export type DurableWaitState = "WAITING_QUOTA" | "WAITING_PROVIDER" | "WAITING_VISION";
+export type TaskWaitingFor =
+  | "approval"
+  | "takeover"
+  | "phone"
+  | "pc"
+  | "answer"
+  | "external"
+  | DurableWaitState;
 export interface Task {
   id: string;
   title: string;
@@ -32,8 +41,12 @@ export interface Task {
   /** Priority P0 (0) .. P4 (4). Default 2. */
   priority?: number;
   status: TaskStatus;
-  /** Why it is waiting: an approval, the browser, the phone, the pc, an answer, or an external job. */
-  waitingFor?: "approval" | "takeover" | "phone" | "pc" | "answer" | "external";
+  /** Why it is waiting: owner input, device, external job, or durable resource/quota wait. */
+  waitingFor?: TaskWaitingFor;
+  /** ISO timestamp after which a WAITING_QUOTA / WAITING_PROVIDER / WAITING_VISION task may safely auto-resume. */
+  resumeAfterAt?: string;
+  /** Human-readable reason for current durable wait state. */
+  waitingReason?: string;
   createdBy: "owner" | "agent";
   /** How it is meant to be done, and what changed on the way. */
   plan?: Plan;
@@ -80,6 +93,10 @@ export interface TaskRunnerDeps {
   heartbeatIntervalMs?: number;
   agingIntervalMs?: number;
   admissionMetrics?: () => AdmissionMetrics | undefined;
+  /** Bounded parallel execution cap (default 1 for sequential compatibility; configurable up to 3). */
+  maxConcurrent?: number;
+  /** Optional hook returning completed & uncertain Action Ledger summaries for structured checkpoint recovery. */
+  ledgerSummaryFor?: (taskId: string) => { completed: string[]; uncertain: string[] };
   approvals: Pick<ApprovalStore, "pending" | "resolve">;
   runtime: () => Pick<AgentRuntime, "handleInbound" | "afterApproval" | "abort">;
   /** Whether the owner holds the browser, the phone or their computer for this conversation. */
@@ -103,7 +120,9 @@ export interface TaskRunnerDeps {
 
 export class TaskRunner {
   private tasks: Task[];
-  private running: string | undefined;
+  private readonly runningIds = new Set<string>();
+  private readonly maxConcurrent: number;
+  private readonly resumeTimers = new Map<string, NodeJS.Timeout>();
   private lastBusinessId: string | undefined;
   private started = false;
   private readonly workerId: string;
@@ -112,6 +131,7 @@ export class TaskRunner {
 
   constructor(private readonly deps: TaskRunnerDeps) {
     this.workerId = deps.workerId ?? `worker-${process.pid}-${randomBytes(3).toString("hex")}`;
+    this.maxConcurrent = Math.max(1, Math.min(4, Math.round(deps.maxConcurrent ?? 1)));
     if (deps.durable) {
       deps.durable.migrateLegacyTasksJson<Task>(FILE);
       this.tasks = deps.durable.loadAllTasks<Task>();
@@ -268,16 +288,19 @@ export class TaskRunner {
     this.recordCheckpoint(id, "Paused by owner", task.progressPct ?? 0, { paused: true });
     if (wasRunning) {
       this.deps.runtime().abort(taskKey(id));
-      if (this.running === id) this.running = undefined;
+      this.runningIds.delete(id);
       this.kick();
     }
     return true;
   }
-  /** Safely resumes an interrupted, paused, or failed task from its last verified checkpoint. */
+  /** Safely resumes an interrupted, paused, waiting-resource, or failed task from its last verified checkpoint. */
   resumeFromCheckpoint(id: string, note?: string): { ok: boolean; task?: Task; reason?: string } {
     const task = this.get(id);
     if (!task) return { ok: false, reason: "not_found" };
-    if (task.status !== "interrupted" && task.status !== "paused" && task.status !== "failed") {
+    const isDurableWait =
+      task.status === "waiting" &&
+      (task.waitingFor === "WAITING_QUOTA" || task.waitingFor === "WAITING_PROVIDER" || task.waitingFor === "WAITING_VISION");
+    if (task.status !== "interrupted" && task.status !== "paused" && task.status !== "failed" && !isDurableWait) {
       return { ok: false, reason: `cannot_resume_status_${task.status}` };
     }
     const maxRetries = task.maxRetries ?? 3;
@@ -288,6 +311,11 @@ export class TaskRunner {
     if (task.status === "failed" || task.status === "interrupted") {
       task.retryCount = retries + 1;
     }
+    const pendingTimer = this.resumeTimers.get(id);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.resumeTimers.delete(id);
+    }
     const cps = this.checkpoints(id);
     const completedSummary = cps.length
       ? cps
@@ -297,12 +325,22 @@ export class TaskRunner {
       : task.checkpoint
         ? `#${task.checkpoint.seq} (${task.checkpoint.progressPct}%): ${task.checkpoint.stepLabel}`
         : "(no prior checkpoints recorded)";
+    const ledgerInfo = this.deps.ledgerSummaryFor?.(id);
+    const ledgerSection =
+      ledgerInfo && (ledgerInfo.completed.length > 0 || ledgerInfo.uncertain.length > 0)
+        ? `\nVerified completed actions (DO NOT repeat):\n${ledgerInfo.completed.join("\n") || "(none)"}\n` +
+          (ledgerInfo.uncertain.length > 0
+            ? `UNCERTAIN external actions (reconcile external state BEFORE retrying):\n${ledgerInfo.uncertain.join("\n")}\n`
+            : "")
+        : "";
     const resumePrompt =
       `[Checkpoint Recovery — attempt ${task.retryCount ?? 0}/${maxRetries}]\n` +
-      `Previously completed steps (DO NOT repeat already-succeeded external actions):\n${completedSummary}\n` +
-      `${note ? `Owner note: ${note}\n` : ""}` +
+      `Previously completed steps (DO NOT repeat already-succeeded external actions):\n${completedSummary}${ledgerSection}\n` +
+      `${note ? `Note: ${note}\n` : ""}` +
       `Verify current state and continue strictly from the next unfinished step.`;
     delete task.recoveryNote;
+    delete task.resumeAfterAt;
+    delete task.waitingReason;
     this.resume(id, resumePrompt, note || "↻ Resume from checkpoint");
     return { ok: true, task };
   }
@@ -330,10 +368,90 @@ export class TaskRunner {
   }
   start(): void {
     this.started = true;
+    // Re-arm auto-resume timers for any durable WAITING_QUOTA / WAITING_PROVIDER tasks loaded on boot
+    for (const t of this.tasks) {
+      if (
+        t.status === "waiting" &&
+        (t.waitingFor === "WAITING_QUOTA" || t.waitingFor === "WAITING_PROVIDER") &&
+        t.resumeAfterAt
+      ) {
+        const delayMs = Math.max(100, Date.parse(t.resumeAfterAt) - (this.deps.now?.() ?? new Date()).getTime());
+        this.scheduleResourceResume(t.id, t.waitingFor, delayMs);
+      }
+    }
     this.kick();
   }
   stop(): void {
     this.started = false;
+    for (const timer of this.resumeTimers.values()) clearTimeout(timer);
+    this.resumeTimers.clear();
+  }
+  private scheduleResourceResume(id: string, kind: DurableWaitState, delayMs: number): void {
+    const prev = this.resumeTimers.get(id);
+    if (prev) clearTimeout(prev);
+    const clampedMs = Math.max(50, Math.min(30 * 60_000, delayMs));
+    const timer = setTimeout(() => {
+      this.resumeTimers.delete(id);
+      const t = this.get(id);
+      if (!t || t.status !== "waiting" || t.waitingFor !== kind) return;
+      this.resumeFromCheckpoint(id, `Auto-resumed after ${kind} recovery`);
+    }, clampedMs);
+    timer.unref?.();
+    this.resumeTimers.set(id, timer);
+  }
+  /**
+   * Durable Quota / Provider / Vision Waiting (Phase 2B.5):
+   * Persists a structured checkpoint, frees worker slot & device leases immediately,
+   * never claims false success, and schedules safe auto-resume when quota recovers.
+   */
+  suspendForResourceWait(
+    id: string,
+    kind: DurableWaitState,
+    opts: { retryAfterSec?: number; reason: string; autoResume?: boolean },
+  ): boolean {
+    const task = this.get(id);
+    if (!task || (task.status !== "running" && task.status !== "queued")) return false;
+    const wasRunning = task.status === "running";
+    const nowMs = (this.deps.now?.() ?? new Date()).getTime();
+    const retryMs =
+      typeof opts.retryAfterSec === "number" && opts.retryAfterSec > 0
+        ? Math.round(opts.retryAfterSec * 1000)
+        : kind === "WAITING_QUOTA"
+          ? 60_000
+          : kind === "WAITING_PROVIDER"
+            ? 30_000
+            : 0;
+    const resumeAfterAt = retryMs > 0 ? new Date(nowMs + retryMs).toISOString() : undefined;
+
+    task.status = "waiting";
+    task.waitingFor = kind;
+    task.waitingReason = opts.reason.slice(0, 260);
+    if (resumeAfterAt) task.resumeAfterAt = resumeAfterAt;
+    else delete task.resumeAfterAt;
+    delete task.workerId;
+
+    this.recordCheckpoint(id, `${kind}: ${opts.reason.slice(0, 140)}`, task.progressPct ?? 0, {
+      waitingState: kind,
+      ...(resumeAfterAt ? { resumeAfterAt } : {}),
+      reason: opts.reason.slice(0, 260),
+    });
+
+    if (wasRunning) {
+      this.clocks.get(id)?.pause();
+      this.runningIds.delete(id);
+      this.deps.onIdle?.(taskKey(id));
+      this.kick();
+    }
+
+    // WAITING_QUOTA & WAITING_PROVIDER auto-resume safely after Retry-After;
+    // WAITING_VISION only auto-resumes when explicitly given a retry window & autoResume !== false.
+    const shouldAutoResume =
+      opts.autoResume !== undefined ? opts.autoResume : kind !== "WAITING_VISION" && retryMs > 0;
+    if (shouldAutoResume && retryMs > 0) {
+      this.scheduleResourceResume(id, kind, retryMs);
+    }
+    this.deps.onSettled?.(task);
+    return true;
   }
   /** Suspends a running/queued task while waiting for an external async job (frees worker slot immediately!). */
   suspendForExternalJob(id: string, externalJobId: string, note?: string): boolean {
@@ -350,7 +468,8 @@ export class TaskRunner {
     });
     if (wasRunning) {
       this.clocks.get(id)?.pause();
-      if (this.running === id) this.running = undefined;
+      this.runningIds.delete(id);
+      this.deps.onIdle?.(taskKey(id));
       this.kick();
     }
     return true;
@@ -384,32 +503,43 @@ export class TaskRunner {
     return true;
   }
   private kick(): void {
-    if (!this.started || this.running) return;
-    const picked = pickNextQueuedTask(this.tasks, {
-      now: (this.deps.now?.() ?? new Date()).getTime(),
-      ...(this.deps.agingIntervalMs ? { agingIntervalMs: this.deps.agingIntervalMs } : {}),
-      ...(this.lastBusinessId ? { lastBusinessId: this.lastBusinessId } : {}),
-      ...(this.deps.admissionMetrics ? { admission: this.deps.admissionMetrics() } : {}),
-    });
-    const task = picked.task;
-    if (!task) return;
-    const budgetCheck = checkTaskBudget(task, (this.deps.now?.() ?? new Date()).getTime());
-    if (!budgetCheck.ok) {
-      task.status = "blocked";
-      task.recoveryNote = budgetCheck.reason;
-      task.finishedAt = this.iso();
-      this.save(task);
-      this.kick();
-      return;
-    }
-    this.running = task.id;
-    this.lastBusinessId = task.businessId || "default";
-    void this.run(task)
-      .catch((err: Error) => this.deps.log(`task ${task.id}: ${err.message}`))
-      .finally(() => {
-        if (this.running === task.id) this.running = undefined;
-        this.kick();
+    if (!this.started) return;
+    while (this.runningIds.size < this.maxConcurrent) {
+      const picked = pickNextQueuedTask(this.tasks, {
+        now: (this.deps.now?.() ?? new Date()).getTime(),
+        ...(this.deps.agingIntervalMs ? { agingIntervalMs: this.deps.agingIntervalMs } : {}),
+        ...(this.lastBusinessId ? { lastBusinessId: this.lastBusinessId } : {}),
+        ...(this.deps.admissionMetrics ? { admission: this.deps.admissionMetrics() } : {}),
       });
+      const task = picked.task;
+      if (!task) return;
+      const budgetCheck = checkTaskBudget(task, (this.deps.now?.() ?? new Date()).getTime());
+      if (!budgetCheck.ok) {
+        task.status = "blocked";
+        task.recoveryNote = budgetCheck.reason;
+        task.finishedAt = this.iso();
+        this.save(task);
+        continue;
+      }
+      // Prevent two device-bound (browser/pc/phone) tasks from colliding on shared UI screens
+      const needsDevice = Boolean(task.places && task.places.length > 0);
+      if (needsDevice && this.runningIds.size > 0) {
+        const anotherUsesDevice = [...this.runningIds].some((rid) => {
+          const rt = this.get(rid);
+          return Boolean(rt?.places && rt.places.length > 0);
+        });
+        if (anotherUsesDevice) return;
+      }
+      task.status = "running";
+      this.runningIds.add(task.id);
+      this.lastBusinessId = task.businessId || "default";
+      void this.run(task)
+        .catch((err: Error) => this.deps.log(`task ${task.id}: ${err.message}`))
+        .finally(() => {
+          this.runningIds.delete(task.id);
+          this.kick();
+        });
+    }
   }
   private readonly clocks = new Map<string, { pause: () => void; go: () => void }>();
   /** The running turn waits for the owner: show it, stop its clock, and let the next task start. */
@@ -421,7 +551,7 @@ export class TaskRunner {
     if (text) task.messages.push({ at: this.iso(), from: "agent", text });
     this.save();
     this.deps.onSettled?.(task);
-    if (this.running === id) this.running = undefined;
+    this.runningIds.delete(id);
     this.kick();
   }
   /** The same turn goes on. */
@@ -432,7 +562,7 @@ export class TaskRunner {
     task.status = "running";
     delete task.waitingFor;
     if (shown) task.messages.push({ at: this.iso(), from: "owner", text: shown });
-    this.running ??= id;
+    this.runningIds.add(id);
     this.save();
   }
   private async run(task: Task): Promise<void> {
@@ -519,6 +649,36 @@ export class TaskRunner {
     if (timedOut) result = { text: "The task ran past its time limit and was stopped.", failed: true };
     this.deps.onIdle?.(key);
     if ((task.status as TaskStatus) === "cancelled" || (task.status as TaskStatus) === "paused") return;
+    // Detect durable quota / vision / provider wait conditions before marking a task failed!
+    if (result.failed) {
+      const errText = result.text || "";
+      const retryMatch = /retry[_-]?after[=:\s]+(\d+)/i.exec(errText);
+      const retryAfterSec = retryMatch ? Number(retryMatch[1]) : undefined;
+      if (/WAITING_VISION|vision_quota_exhausted|vision_unavailable/i.test(errText)) {
+        this.suspendForResourceWait(task.id, "WAITING_VISION", {
+          reason: errText.slice(0, 200),
+          ...(retryAfterSec ? { retryAfterSec } : {}),
+          autoResume: false,
+        });
+        return;
+      }
+      if (/WAITING_QUOTA|quota_exhausted|\b429\b|rate.?limit|resource.?exhausted/i.test(errText)) {
+        this.suspendForResourceWait(task.id, "WAITING_QUOTA", {
+          reason: errText.slice(0, 200),
+          retryAfterSec: retryAfterSec || 60,
+          autoResume: true,
+        });
+        return;
+      }
+      if (/WAITING_PROVIDER|all_providers_failed|\b503\b/i.test(errText)) {
+        this.suspendForResourceWait(task.id, "WAITING_PROVIDER", {
+          reason: errText.slice(0, 200),
+          retryAfterSec: retryAfterSec || 30,
+          autoResume: true,
+        });
+        return;
+      }
+    }
     delete task.workerId;
     const finalReply = result.text || this.summaries.get(task.id) || "";
     if (finalReply) task.messages.push({ at: this.iso(), from: "agent", text: finalReply });
@@ -615,10 +775,18 @@ export class TaskRunner {
   cancel(id: string): boolean {
     const task = this.get(id);
     if (!task || !ACTIVE.has(task.status)) return false;
+    const t = this.resumeTimers.get(id);
+    if (t) {
+      clearTimeout(t);
+      this.resumeTimers.delete(id);
+    }
+    this.runningIds.delete(id);
     task.status = "cancelled";
     task.finishedAt = this.iso();
     delete task.next;
     delete task.waitingFor;
+    delete task.resumeAfterAt;
+    delete task.waitingReason;
     this.save();
     for (const a of this.deps.approvals.pending()) if (a.conversationKey === taskKey(id)) this.deps.approvals.resolve(a.token, false);
     this.deps.runtime().abort(taskKey(id));
