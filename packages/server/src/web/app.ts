@@ -35,6 +35,7 @@ import { classifyTask, type TaskClassification } from "./task-classifier.js";
 import { LoopGuard } from "./loop-guard.js";
 import { DurableStore } from "./durable-store.js";
 import { BackupManager } from "./backup-manager.js";
+import { ProjectStore, type ProjectStatus } from "./projects.js";
 import { ResourceLeaseManager } from "./resource-leases.js";
 import { ActionLedger, buildIdempotencyKey, isSideEffectTool } from "./action-ledger.js";
 import { buildIdentityAnchor, ScopedMemoryStore } from "./scoped-memory.js";
@@ -101,6 +102,7 @@ export function createWebApp(deps: WebDeps) {
   const profiler = new LatencyProfiler(state);
   const durable = new DurableStore(state);
   const backups = new BackupManager(durable, state.path(""));
+  const projects = new ProjectStore(durable);
   const leases = new ResourceLeaseManager(durable);
   const ledger = new ActionLedger(durable);
   const inFlightLedgerKeys = new Map<string, string>();
@@ -263,7 +265,7 @@ export function createWebApp(deps: WebDeps) {
     },
     review: (key, said) => (phoneHeld?.key === key || takeover?.key === key || pc.held?.key === key ? Promise.resolve({ kind: "accept" as const }) : adaptiveReview(key, said)),
     finish: (key, status) => live.finishRun(key, status),
-  });
+  }, projects);
   const waits = new Waits();
   let modelSpec = deps.modelSpec;
   let trying = false;
@@ -538,7 +540,16 @@ export function createWebApp(deps: WebDeps) {
     checkModel: (spec) => void usable(spec),
     onSettled: (t) => {
       live.finishRun(taskKey(t.id), t.status === "done" ? "done" : t.status === "waiting" ? "waiting" : "failed");
-      if (t.status === "done" || t.status === "failed" || t.status === "waiting") chat.add("notice", `${t.status}|${t.id}|${t.title}`);
+      if (t.status === "done" || t.status === "failed" || t.status === "waiting") {
+        chat.add("notice", `${t.status}|${t.id}|${t.title}`, undefined, undefined, t.conversationId);
+        projects.recordEvent(
+          t.projectId || "general",
+          `task_${t.status}`,
+          `${t.status === "done" ? "اكتملت مهمة" : t.status === "waiting" ? "مهمة تنتظرك" : "فشلت مهمة"}: ${t.title}`,
+          { taskId: t.id, status: t.status, waitingFor: t.waitingFor },
+          "agent",
+        );
+      }
     },
     ...(Number(env.INSTINCT_TASK_TIMEOUT_MIN) ? { timeoutMs: Number(env.INSTINCT_TASK_TIMEOUT_MIN) * 60_000 } : {}),
   });
@@ -755,8 +766,31 @@ export function createWebApp(deps: WebDeps) {
       model: modelSpec,
       hasKey: !providerOf(modelSpec) || Boolean(deps.apiKeyFor(providerOf(modelSpec)!.id)),
       modelsVersion: hub.version,
-      chat: { lines: chat.lines(), busy: chat.busy, waiting: Boolean(waits.get(chat.key)), key: chat.key, live: live.get(chat.key) ?? null },
-      tasks: tasks.list().slice(-100).map((t) => ({ id: t.id, title: t.title, businessId: t.businessId, priority: t.priority, progressPct: t.progressPct, status: t.status, waitingFor: t.waitingFor, model: t.model, createdAt: t.createdAt, finishedAt: t.finishedAt, createdBy: t.createdBy, last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined })).reverse(),
+      chat: {
+        lines: chat.lines(),
+        busy: chat.busy,
+        busyConversations: chat.busyConversationIds(),
+        waiting: Boolean(waits.get(chat.key)),
+        key: chat.key,
+        conversationId: chat.conversationId,
+        projectId: chat.projectId,
+        businessId: chat.businessId,
+        live: live.get(chat.key) ?? null,
+      },
+      businesses: projects.listBusinesses(),
+      projects: projects.listProjects().map((pr) => {
+        const pTasks = tasks.list().filter((t) => (t.projectId || "general") === pr.id);
+        return {
+          ...pr,
+          runningCount: pTasks.filter((t) => t.status === "running" || t.status === "queued").length,
+          waitingCount: pTasks.filter((t) => t.status === "waiting").length,
+          doneCount: pTasks.filter((t) => t.status === "done").length,
+          conversationCount: projects.listConversations(pr.id).length,
+          unreadCount: projects.unreadCount(pr.id),
+        };
+      }),
+      conversations: projects.listConversations(chat.projectId),
+      tasks: tasks.list().slice(-100).map((t) => ({ id: t.id, title: t.title, businessId: t.businessId, projectId: t.projectId || "general", conversationId: t.conversationId, priority: t.priority, progressPct: t.progressPct, status: t.status, waitingFor: t.waitingFor, model: t.model, createdAt: t.createdAt, finishedAt: t.finishedAt, createdBy: t.createdBy, last: t.messages.at(-1)?.from === "agent" ? t.messages.at(-1)?.text.slice(0, 280) : undefined })).reverse(),
       tasksTotal: tasks.list().length,
       approvals: approvals.pending().map((a) => ({ token: a.token, summary: a.summary, tool: a.toolName, task: taskIdOf(a.conversationKey), createdAt: a.createdAt, expiresAt: a.expiresAt })),
       desktop: desktop ? { online: mode?.mode !== undefined, mode: mode?.mode, reason: takeover?.reason, task: takeover?.key ? taskIdOf(takeover.key) : undefined, holder: holder ? taskIdOf(holder) ?? "chat" : undefined } : undefined,
@@ -842,11 +876,167 @@ export function createWebApp(deps: WebDeps) {
       switch (route) {
         case "GET state":
           return json(res, 200, await snapshot());
+        case "GET businesses":
+          return json(res, 200, { businesses: projects.listBusinesses(url.searchParams.get("includeArchived") === "true") });
+        case "POST businesses": {
+          const name = str(body.name);
+          if (!name) return json(res, 400, { error: "name is required" });
+          const biz = projects.createBusiness({
+            ...(str(body.id) ? { id: str(body.id) } : {}),
+            name,
+            ...(str(body.color) ? { color: str(body.color) } : {}),
+            ...(str(body.icon) ? { icon: str(body.icon) } : {}),
+            ...(str(body.defaultBackendId) ? { defaultBackendId: str(body.defaultBackendId) } : {}),
+          });
+          return json(res, 200, { ok: true, business: biz });
+        }
+        case "GET projects": {
+          const pid = parts[1];
+          if (!pid) {
+            const list = projects.listProjects({
+              businessId: url.searchParams.get("businessId") || undefined,
+              includeArchived: url.searchParams.get("includeArchived") === "true",
+            });
+            return json(res, 200, {
+              projects: list.map((pr) => {
+                const pTasks = tasks.list().filter((t) => (t.projectId || "general") === pr.id);
+                return {
+                  ...pr,
+                  runningCount: pTasks.filter((t) => t.status === "running" || t.status === "queued").length,
+                  waitingCount: pTasks.filter((t) => t.status === "waiting").length,
+                  doneCount: pTasks.filter((t) => t.status === "done").length,
+                  conversationCount: projects.listConversations(pr.id).length,
+                  unreadCount: projects.unreadCount(pr.id),
+                };
+              }),
+            });
+          }
+          const pr = projects.getProject(pid);
+          if (!pr) return json(res, 404, { error: "project not found" });
+          if (parts[2] === "conversations") {
+            return json(res, 200, { conversations: projects.listConversations(pr.id, url.searchParams.get("includeArchived") === "true") });
+          }
+          if (parts[2] === "events") {
+            const sinceId = url.searchParams.get("sinceId") ? Number(url.searchParams.get("sinceId")) : undefined;
+            return json(res, 200, { events: projects.listEvents(pr.id, { sinceId, limit: Number(url.searchParams.get("limit") || 50) }) });
+          }
+          if (parts[2] === "whats-new") {
+            const wn = projects.whatsNew(pr.id);
+            const pTasks = tasks.list().filter((t) => (t.projectId || "general") === pr.id);
+            return json(res, 200, {
+              ...wn,
+              runningTasks: pTasks.filter((t) => t.status === "running" || t.status === "queued"),
+              waitingTasks: pTasks.filter((t) => t.status === "waiting"),
+            });
+          }
+          const pTasks = tasks.listPaginated({ projectId: pr.id, limit: 50 });
+          return json(res, 200, {
+            project: pr,
+            conversations: projects.listConversations(pr.id),
+            tasks: pTasks.items,
+            tasksTotal: pTasks.total,
+            events: projects.listEvents(pr.id, { limit: 30 }),
+            unreadCount: projects.unreadCount(pr.id),
+          });
+        }
+        case "POST projects": {
+          const [, pid, verb] = parts;
+          if (!pid) {
+            const name = str(body.name);
+            if (!name) return json(res, 400, { error: "name is required" });
+            const pr = projects.createProject({
+              ...(str(body.id) ? { id: str(body.id) } : {}),
+              ...(str(body.businessId) ? { businessId: str(body.businessId) } : {}),
+              name,
+              ...(str(body.icon) ? { icon: str(body.icon) } : {}),
+              ...(str(body.goal) ? { goal: str(body.goal) } : {}),
+              ...(str(body.stage) ? { stage: str(body.stage) } : {}),
+              ...(Array.isArray(body.nextActions) ? { nextActions: body.nextActions.map(String) } : {}),
+              ...(str(body.defaultBackendId) ? { defaultBackendId: str(body.defaultBackendId) } : {}),
+            });
+            return json(res, 200, { ok: true, project: pr, conversations: projects.listConversations(pr.id) });
+          }
+          if (verb === "select") {
+            const conv = chat.selectProject(pid);
+            if (!conv) return json(res, 404, { error: "project not found" });
+            return json(res, 200, { ok: true, projectId: conv.projectId, conversation: conv });
+          }
+          if (verb === "conversations") {
+            const conv = projects.createConversation(pid, str(body.title) || undefined);
+            if (body.select !== false) chat.selectConversation(conv.id);
+            return json(res, 200, { ok: true, conversation: conv });
+          }
+          if (verb === "archive") {
+            return json(res, 200, { ok: projects.archiveProject(pid) });
+          }
+          if (verb === "restore") {
+            return json(res, 200, { ok: projects.restoreProject(pid) });
+          }
+          if (verb === "read") {
+            return json(res, 200, { ok: true, cursor: projects.markRead(pid) });
+          }
+          if (verb === "state" || verb === "update") {
+            try {
+              const updated = projects.updateProject(pid, {
+                ...(str(body.name) ? { name: str(body.name) } : {}),
+                ...(str(body.icon) ? { icon: str(body.icon) } : {}),
+                ...(typeof body.goal === "string" ? { goal: body.goal } : {}),
+                ...(typeof body.stage === "string" ? { stage: body.stage } : {}),
+                ...(str(body.status) ? { status: str(body.status) as ProjectStatus } : {}),
+                ...(typeof body.statusSummary === "string" ? { statusSummary: body.statusSummary } : {}),
+                ...(typeof body.latestResult === "string" ? { latestResult: body.latestResult } : {}),
+                ...(Array.isArray(body.blockers) ? { blockers: body.blockers.map(String) } : {}),
+                ...(Array.isArray(body.nextActions) ? { nextActions: body.nextActions.map(String) } : {}),
+                ...(body.addDecision && typeof body.addDecision.text === "string"
+                  ? { addDecision: { text: body.addDecision.text, by: str(body.addDecision.by) || "owner" } }
+                  : {}),
+                ...(Array.isArray(body.rejectedApproaches) ? { rejectedApproaches: body.rejectedApproaches.map(String) } : {}),
+                ...(str(body.defaultBackendId) ? { defaultBackendId: str(body.defaultBackendId) } : {}),
+                ...(typeof body.expectedRevision === "number" ? { expectedRevision: body.expectedRevision } : {}),
+              });
+              return json(res, updated ? 200 : 404, updated ? { ok: true, project: updated } : { error: "project not found" });
+            } catch (err) {
+              return json(res, 409, { error: err instanceof Error ? err.message : String(err) });
+            }
+          }
+          return json(res, 404, { error: "not found" });
+        }
+        case "GET conversations": {
+          const cid = parts[1];
+          if (!cid) return json(res, 200, { conversations: projects.listConversations(chat.projectId) });
+          const conv = projects.getConversation(cid);
+          if (!conv) return json(res, 404, { error: "conversation not found" });
+          if (parts[2] === "messages") {
+            return json(res, 200, { conversation: conv, messages: chat.lines(conv.id), busy: chat.isBusy(conv.id) });
+          }
+          return json(res, 200, { conversation: conv, busy: chat.isBusy(conv.id) });
+        }
+        case "POST conversations": {
+          const [, cid, verb] = parts;
+          if (!cid) return json(res, 400, { error: "conversation id required" });
+          if (verb === "select") {
+            const conv = chat.selectConversation(cid);
+            if (!conv) return json(res, 404, { error: "conversation not found" });
+            return json(res, 200, { ok: true, conversation: conv, lines: chat.lines(conv.id) });
+          }
+          if (verb === "rename") {
+            const updated = projects.renameConversation(cid, str(body.title));
+            return json(res, updated ? 200 : 400, updated ? { ok: true, conversation: updated } : { error: "invalid title or not found" });
+          }
+          if (verb === "archive") {
+            return json(res, 200, { ok: projects.archiveConversation(cid) });
+          }
+          return json(res, 404, { error: "not found" });
+        }
         case "POST chat": {
           const ackT0 = performance.now();
+          const targetConvId = str(body.conversationId) || undefined;
+          if (targetConvId) chat.selectConversation(targetConvId);
+          else if (str(body.projectId)) chat.selectProject(str(body.projectId));
           if (parts[1] === "reset") {
-            chat.reset();
+            const created = chat.reset(str(body.title) || undefined);
             loopGuard.reset(chat.key);
+            return json(res, 200, { ok: true, conversation: created });
           }
           else if (parts[1] === "stop") chat.stop();
           else if (parts[1] === "chatgpt") {
@@ -1146,9 +1336,10 @@ export function createWebApp(deps: WebDeps) {
             const limit = Number(url.searchParams.get("limit") || 50);
             const offset = Number(url.searchParams.get("offset") || 0);
             const businessId = url.searchParams.get("businessId") || undefined;
+            const projectId = url.searchParams.get("projectId") || undefined;
             const status = url.searchParams.get("status") || undefined;
             const includeArchived = url.searchParams.get("includeArchived") === "true";
-            const page = tasks.listPaginated({ limit, offset, businessId, status, includeArchived });
+            const page = tasks.listPaginated({ limit, offset, businessId, projectId, status, includeArchived });
             return json(res, 200, {
               ...page,
               items: page.items.map((t) => ({
@@ -1182,27 +1373,35 @@ export function createWebApp(deps: WebDeps) {
           if (!id) {
             const prompt = str(body.prompt);
             const modelOverride = str(body.model);
-            const businessId = str(body.businessId) || "default";
+            const projectId = str(body.projectId) || chat.projectId || "general";
+            const projectObj = projects.getProject(projectId);
+            const businessId = str(body.businessId) || projectObj?.businessId || chat.businessId || "default";
+            const conversationId = str(body.conversationId) || chat.conversationId;
             const priority = typeof body.priority === "number" ? body.priority : undefined;
             const budgetMs = typeof body.budgetMs === "number" ? body.budgetMs : undefined;
             const budgetUsd = typeof body.budgetUsd === "number" ? body.budgetUsd : undefined;
             if (prompt && !modelOverride && body.bypassHotPath !== true) {
               const hp = await hotPath.tryExecute(prompt, businessId);
               if (hp.matched && hp.reply) {
-                const doneTask = tasks.createCompleted({ title: str(body.title), prompt, reply: hp.reply });
-                return json(res, 200, { id: doneTask.id, hotPath: true, skillId: hp.skillId, autoMatched: hp.autoMatched, ms: hp.totalMs });
+                const doneTask = tasks.createCompleted({ title: str(body.title), prompt, reply: hp.reply, businessId, projectId, conversationId });
+                return json(res, 200, { id: doneTask.id, projectId, hotPath: true, skillId: hp.skillId, autoMatched: hp.autoMatched, ms: hp.totalMs });
               }
             }
+            const createdTask = tasks.create({
+              title: str(body.title),
+              prompt,
+              businessId,
+              projectId,
+              conversationId,
+              ...(priority !== undefined ? { priority } : {}),
+              ...(budgetMs !== undefined ? { budgetMs } : {}),
+              ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+              ...(modelOverride ? { model: modelOverride } : {}),
+            });
+            projects.recordEvent(projectId, "task_created", `مهمة جديدة: ${createdTask.title}`, { taskId: createdTask.id }, "owner");
             return json(res, 200, {
-              id: tasks.create({
-                title: str(body.title),
-                prompt,
-                businessId,
-                ...(priority !== undefined ? { priority } : {}),
-                ...(budgetMs !== undefined ? { budgetMs } : {}),
-                ...(budgetUsd !== undefined ? { budgetUsd } : {}),
-                ...(modelOverride ? { model: modelOverride } : {}),
-              }).id,
+              id: createdTask.id,
+              projectId,
             });
           }
           if (verb === "subtasks") {

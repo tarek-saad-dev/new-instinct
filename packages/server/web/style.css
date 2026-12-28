@@ -164,3 +164,9 @@ nav button{flex:1;justify-content:center;padding:6px 0;font-size:11.5px;gap:2px;
 .trace-box .exec-steps{margin-top:8px;border-top:0;padding-top:0}
 .tag.paused,.tag.blocked{background:var(--warn-bg);color:var(--warn)}
 .tag.partial_success{background:var(--ok-bg);color:var(--ok)}
+
+/* Phase 3.1 — Project & Multi-Chat Bar + My Projects Cards */
+.proj-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 14px; border-bottom: 1px solid var(--line, rgba(255,255,255,.08)); background: var(--panel, rgba(255,255,255,.02)); }
+.proj-sel { max-width: 220px; padding: 5px 8px; font-size: .88rem; }
+.proj-card.active { border-color: var(--accent, #3aa58c); }
+.proj-detail { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line, rgba(255,255,255,.08)); }

@@ -53,6 +53,7 @@ export interface TaskPaginationQuery {
   limit?: number;
   offset?: number;
   businessId?: string;
+  projectId?: string;
   status?: string;
   includeArchived?: boolean;
 }
@@ -152,10 +153,23 @@ export class DurableStore {
       .run(String(SCHEMA_VERSION));
   }
 
-  ensureColumn(table: string, column: string, sqlType: string): boolean {
+  private readonly columnCache = new Set<string>();
+
+  hasColumn(table: string, column: string): boolean {
+    const key = `${table}.${column}`;
+    if (this.columnCache.has(key)) return true;
     const cols = this.db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
-    if (cols.some((c) => c.name === column)) return false;
+    if (cols.some((c) => c.name === column)) {
+      this.columnCache.add(key);
+      return true;
+    }
+    return false;
+  }
+
+  ensureColumn(table: string, column: string, sqlType: string): boolean {
+    if (this.hasColumn(table, column)) return false;
     this.db.exec(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${sqlType}`);
+    this.columnCache.add(`${table}.${column}`);
     return true;
   }
 
@@ -292,6 +306,10 @@ export class DurableStore {
       where.push("business_id = ?");
       params.push(query.businessId);
     }
+    if (query.projectId) {
+      where.push("project_id = ?");
+      params.push(query.projectId);
+    }
     if (query.status) {
       where.push("status = ?");
       params.push(query.status);
@@ -334,6 +352,55 @@ export class DurableStore {
   upsertTask(task: Record<string, any>): void {
     if (this.closed) return;
     const now = new Date().toISOString();
+    const hasProjectCol = this.hasColumn("tasks", "project_id");
+    if (hasProjectCol) {
+      this.db
+        .prepare(`
+          INSERT INTO tasks (
+            id, business_id, project_id, conversation_id, priority, status, waiting_for, progress_pct,
+            retry_count, max_retries, worker_id, heartbeat_at,
+            created_at, started_at, finished_at, archived_at, updated_at, payload_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            business_id = excluded.business_id,
+            project_id = excluded.project_id,
+            conversation_id = excluded.conversation_id,
+            priority = excluded.priority,
+            status = excluded.status,
+            waiting_for = excluded.waiting_for,
+            progress_pct = excluded.progress_pct,
+            retry_count = excluded.retry_count,
+            max_retries = excluded.max_retries,
+            worker_id = excluded.worker_id,
+            heartbeat_at = excluded.heartbeat_at,
+            started_at = excluded.started_at,
+            finished_at = excluded.finished_at,
+            archived_at = excluded.archived_at,
+            updated_at = excluded.updated_at,
+            payload_json = excluded.payload_json
+        `)
+        .run(
+          String(task.id),
+          typeof task.businessId === "string" && task.businessId ? task.businessId : "default",
+          typeof task.projectId === "string" && task.projectId ? task.projectId : "general",
+          typeof task.conversationId === "string" ? task.conversationId : null,
+          typeof task.priority === "number" ? task.priority : 2,
+          String(task.status ?? "queued"),
+          typeof task.waitingFor === "string" ? task.waitingFor : null,
+          typeof task.progressPct === "number" ? Math.max(0, Math.min(100, Math.round(task.progressPct))) : task.status === "done" ? 100 : 0,
+          typeof task.retryCount === "number" ? task.retryCount : 0,
+          typeof task.maxRetries === "number" ? task.maxRetries : 3,
+          typeof task.workerId === "string" ? task.workerId : null,
+          typeof task.heartbeatAt === "string" ? task.heartbeatAt : null,
+          String(task.createdAt ?? now),
+          typeof task.startedAt === "string" ? task.startedAt : null,
+          typeof task.finishedAt === "string" ? task.finishedAt : null,
+          typeof task.archivedAt === "string" ? task.archivedAt : null,
+          now,
+          JSON.stringify(task),
+        );
+      return;
+    }
     this.db
       .prepare(`
         INSERT INTO tasks (
