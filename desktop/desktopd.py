@@ -14,13 +14,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 import page
 
 TOKEN = os.environ.get("DESKTOP_TOKEN", "")
 W, H = 1280, 800
 FW, FH = 1200, 750
+FRAME_SEQ = 0
 ROOTS = [Path("/data/workspace"), Path("/home/desk")]
 MAX_FILE = 8 * 1024 * 1024
 MAX_OUTPUT = 48_000
@@ -54,23 +55,70 @@ def grab():
 
 
 def encode(im, size=(FW, FH)):
+    global FRAME_SEQ
+    FRAME_SEQ += 1
     im = im.resize(size, Image.LANCZOS)
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=72)
-    return {"image_b64": base64.b64encode(buf.getvalue()).decode(), "format": "jpeg", "mime": "image/jpeg",
-            "width": size[0], "height": size[1]}
+    return {
+        "image_b64": base64.b64encode(buf.getvalue()).decode(),
+        "format": "jpeg",
+        "mime": "image/jpeg",
+        "width": size[0],
+        "height": size[1],
+        "frame_id": f"f_{FRAME_SEQ}",
+        "coordinate_space": "frame",
+        "frame_width": size[0],
+        "frame_height": size[1],
+        "display_width": W,
+        "display_height": H,
+    }
 
 
-def screenshot():
-    return encode(grab())
+def screenshot(som=False):
+    im = grab()
+    if som:
+        try:
+            boxes = page.som_boxes()
+            if boxes:
+                draw = ImageDraw.Draw(im)
+                # Chrome viewport top offset (tab + omnibox bar ~ 88px on 1280x800)
+                top_offset = 88
+                for b in boxes[:80]:
+                    bx = max(0, min(W - 2, round(b["x"])))
+                    by = max(0, min(H - 2, round(b["y"] + top_offset)))
+                    bw = max(8, min(W - bx, round(b["w"])))
+                    bh = max(8, min(H - by, round(b["h"])))
+                    draw.rectangle([bx, by, bx + bw, by + bh], outline=(255, 80, 40), width=2)
+                    tag = str(b["ref"])
+                    tw = max(16, len(tag) * 7 + 6)
+                    draw.rectangle([bx, max(0, by - 14), min(W - 1, bx + tw), by + 1], fill=(220, 38, 38))
+                    draw.text((bx + 3, max(0, by - 13)), tag, fill=(255, 255, 255))
+        except Exception:
+            pass
+    return encode(im)
 
 
-def point(value, name="coordinate"):
+def point(value, name="coordinate", space="frame"):
     if not (isinstance(value, list) and len(value) == 2 and all(isinstance(v, (int, float)) for v in value)):
         raise ActionError(f"{name} must be [x, y]")
-    x, y = value
+    x, y = float(value[0]), float(value[1])
+    sp = (space or "frame").strip().lower()
+    if sp == "normalized_1000":
+        if not (0 <= x <= 1000 and 0 <= y <= 1000):
+            raise ActionError(f"{name} [{x}, {y}] is outside normalized_1000 bounds (0..1000)")
+        return min(W - 1, round(x * W / 1000.0)), min(H - 1, round(y * H / 1000.0))
+    if sp == "display":
+        if not (0 <= x <= W and 0 <= y <= H):
+            raise ActionError(f"{name} [{x}, {y}] is outside display bounds ({W}x{H})")
+        return min(W - 1, round(x)), min(H - 1, round(y))
+    if sp != "frame":
+        raise ActionError(f"unsupported coordinate_space {space!r}; use 'frame', 'normalized_1000', or 'display'")
     if not (0 <= x <= FW and 0 <= y <= FH):
-        raise ActionError(f"{name} is outside the {FW}x{FH} frame")
+        raise ActionError(
+            f"{name} is outside the {FW}x{FH} frame (got [{round(x)}, {round(y)}]). "
+            f"Pass coordinate_space='normalized_1000' if using 0..1000 coordinates, or use browser_read + browser_click."
+        )
     return min(W - 1, round(x * W / FW)), min(H - 1, round(y * H / FH))
 
 
@@ -112,8 +160,9 @@ def act(a):
         return page.do(a)
     repeat = max(1, min(100, int(a.get("repeat") or 1)))
     mods = [keyname(a["modifier"])] if a.get("modifier") else []
+    space = a.get("coordinate_space") or "frame"
     if a.get("coordinate") is not None and name not in ("left_click_drag",):
-        x, y = point(a["coordinate"])
+        x, y = point(a["coordinate"], "coordinate", space)
         xdo("mousemove", "--sync", x, y)
     for m in mods:
         for k in m.split("+"):
@@ -127,8 +176,8 @@ def act(a):
             pass
         elif name == "left_click_drag":
             if a.get("start_coordinate") is not None:
-                xdo("mousemove", "--sync", *point(a["start_coordinate"], "start_coordinate"))
-            x, y = point(a.get("coordinate"))
+                xdo("mousemove", "--sync", *point(a["start_coordinate"], "start_coordinate", space))
+            x, y = point(a.get("coordinate"), "coordinate", space)
             xdo("mousedown", 1)
             time.sleep(0.1)
             xdo("mousemove", "--sync", x, y)
@@ -170,6 +219,8 @@ def act(a):
             scale = min(FW / im.width, FH / im.height)
             return {"ok": True, **encode(im, (round(im.width * scale), round(im.height * scale))),
                     "note": "zoomed view; click coordinates still use the full screenshot frame"}
+        elif name == "som_screenshot":
+            return {"ok": True, **screenshot(som=True)}
         elif name != "screenshot":
             raise ActionError(f"unknown action {name!r}")
     finally:
