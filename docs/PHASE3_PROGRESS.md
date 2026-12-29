@@ -12,7 +12,8 @@ This report tracks all Phase 3 milestones, architecture invariants, real benchma
 | **3.1** | Projects + Multi-Chat + Project State Foundation + My Projects Dashboard | PR #33 (`2adca40`) | 🟢 Merged | ✅ Live (`المشاريع` + `.proj-bar` + `57` msgs migrated) |
 | **3.2A** | Local Asset Vault + `BlobStorageBackend` + Storage Policies + Auto-Ingestion + Versioning + 8 Scoped Tools + Telemetry | PR #34 (`ecd9689`) | 🟢 Merged | ✅ Live (`GET /api/storage/stats` 200) |
 | **3.3** | Project Context Engine + Memory Inheritance (`Personal → Business → Project → Task`) + Atomic Continue Engine | PR #35 (`5c5b337`) | 🟢 Merged | ✅ Live (`5c5b337`) |
-| **3.2B** | Google Drive 5TB Multi-Account Adapter + Resumable Uploads + Smart Cache + Two-Way Changes + Library/Storage/Backup UI | `feat/phase3-2b-gdrive-library-backup-ui` | 🟢 Implemented & Testing | Pending PR & Deploy |
+| **3.2B** | Google Drive 5TB Multi-Account Adapter + Resumable Uploads + Smart Cache + Two-Way Changes + Library/Storage/Backup UI | PR #36 (`f1fb992`), PR #38 (`7319f6e`) | 🟢 Merged | ✅ Live (`4/4` real files synced to 5TB Drive) |
+| **3.2C** | Streaming Binary Upload (`O(1)` RAM), Bounded-Chunk Drive Sync, Cold Range Proxy, Auto-Offload, Offsite Drive Backup + Remote Restore Verify | PR #39 | 🟢 Implemented & Tested | Pending deploy |
 
 ---
 

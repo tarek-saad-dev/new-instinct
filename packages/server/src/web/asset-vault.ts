@@ -16,6 +16,7 @@
 import crypto, { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { Readable } from "node:stream";
 import { Type } from "typebox";
 import { defineTool, textResult, type RegisteredTool } from "@open-instinct/core";
 import { readDiskMetrics, type DiskMetrics } from "./backup-manager.js";
@@ -45,7 +46,10 @@ export interface BlobStorageBackend {
   readonly id: string;
   readonly kind: "local" | "gdrive" | "s3" | "r2";
   put(tenantId: string, data: Buffer, opts?: { expectedSha256?: string }): BlobPutResult;
+  putStream(tenantId: string, stream: Readable, opts?: { expectedSha256?: string; expectedBytes?: number }): Promise<BlobPutResult>;
   getBuffer(storageKey: string): Buffer;
+  readChunk(storageKey: string, offset: number, length: number): Buffer;
+  computeMd5(storageKey: string): Promise<string>;
   getReadStream(storageKey: string, range?: { start: number; end: number }): fs.ReadStream;
   exists(storageKey: string): boolean;
   stat(storageKey: string): { sizeBytes: number } | null;
@@ -122,9 +126,12 @@ export interface StorageTelemetry {
   logicalBytes: number;
   physicalBytes: number;
   dedupSavedBytes: number;
+  unsyncedAssets: number;
+  verifiedRemoteAssets: number;
   pendingUploads: number;
   failedUploads: number;
   byBusiness: Array<{ businessId: string; assetCount: number; logicalBytes: number }>;
+  byProject: Array<{ businessId: string; projectId: string; assetCount: number; logicalBytes: number }>;
   byClass: Array<{ assetClass: string; assetCount: number; logicalBytes: number }>;
   disk: DiskMetrics | null;
 }
@@ -251,8 +258,88 @@ export class LocalFsBackend implements BlobStorageBackend {
     return { backendId: this.id, storageKey: relKey, sha256, sizeBytes: data.length, deduplicated: false };
   }
 
+  async putStream(
+    tenantId: string,
+    stream: Readable,
+    opts: { expectedSha256?: string; expectedBytes?: number } = {},
+  ): Promise<BlobPutResult> {
+    if (opts.expectedBytes && opts.expectedBytes > 0) {
+      this.checkDiskHeadroom(opts.expectedBytes);
+    }
+    const safeTenant = sanitizeSegment(tenantId, "default");
+    const tmpDir = path.join(this.rootDir, safeTenant, "_incoming");
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpPath = path.join(tmpDir, `${randomBytes(8).toString("hex")}.tmp`);
+    const hash = crypto.createHash("sha256");
+    let sizeBytes = 0;
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const ws = fs.createWriteStream(tmpPath, { mode: 0o600 });
+        ws.on("error", reject);
+        stream.on("error", reject);
+        stream.on("data", (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          sizeBytes += buf.length;
+          hash.update(buf);
+        });
+        ws.on("finish", () => resolve());
+        stream.pipe(ws);
+      });
+
+      if (sizeBytes === 0) throw new Error("empty upload stream");
+      const sha256 = hash.digest("hex");
+      if (opts.expectedSha256 && opts.expectedSha256.toLowerCase() !== sha256) {
+        throw new Error(`SHA-256 mismatch: expected ${opts.expectedSha256}, got ${sha256}`);
+      }
+
+      const relKey = path.posix.join(safeTenant, sha256.slice(0, 2), sha256);
+      const fullPath = this.resolveKey(relKey);
+      if (fs.existsSync(fullPath) && fs.statSync(fullPath).size === sizeBytes) {
+        fs.unlinkSync(tmpPath);
+        return { backendId: this.id, storageKey: relKey, sha256, sizeBytes, deduplicated: true };
+      }
+
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.renameSync(tmpPath, fullPath);
+      return { backendId: this.id, storageKey: relKey, sha256, sizeBytes, deduplicated: false };
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    }
+  }
+
   getBuffer(storageKey: string): Buffer {
     return fs.readFileSync(this.resolveKey(storageKey));
+  }
+
+  /** Bounded-RAM slice read for large-file resumable chunk uploads (never loads entire file into RAM). */
+  readChunk(storageKey: string, offset: number, length: number): Buffer {
+    const fullPath = this.resolveKey(storageKey);
+    const fd = fs.openSync(fullPath, "r");
+    try {
+      const buf = Buffer.allocUnsafe(length);
+      const bytesRead = fs.readSync(fd, buf, 0, length, offset);
+      return bytesRead === length ? buf : buf.subarray(0, bytesRead);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /** Streaming MD5 checksum calculation with O(1) memory footprint. */
+  async computeMd5(storageKey: string): Promise<string> {
+    const fullPath = this.resolveKey(storageKey);
+    return new Promise<string>((resolve, reject) => {
+      const hash = crypto.createHash("md5");
+      const rs = fs.createReadStream(fullPath, { highWaterMark: 256 * 1024 });
+      rs.on("error", reject);
+      rs.on("data", (chunk) => hash.update(chunk));
+      rs.on("end", () => resolve(hash.digest("hex")));
+    });
   }
 
   getReadStream(storageKey: string, range?: { start: number; end: number }): fs.ReadStream {
@@ -650,6 +737,105 @@ export class AssetVault {
     return { asset, revision, deduplicated: putRes.deduplicated };
   }
 
+  /**
+   * Streams a large upload directly into the vault in O(1) RAM (no base64, no full-file RAM buffer).
+   */
+  async saveAssetFromStream(input: {
+    assetId?: string;
+    businessId: string;
+    projectId?: string | null;
+    scope?: AssetScope;
+    name: string;
+    folderPath?: string;
+    mimeType?: string;
+    assetClass?: AssetClass;
+    backendId?: string;
+    stream: Readable;
+    expectedBytes?: number;
+    tags?: string[];
+    createdBy?: string;
+    provenance?: AssetProvenance;
+    approve?: boolean;
+  }): Promise<{ asset: AssetRecord; revision: AssetRevisionRecord; deduplicated: boolean }> {
+    const businessId = input.businessId.trim();
+    if (!businessId) throw new Error("businessId is required");
+    const scope: AssetScope = input.scope === "business_shared" ? "business_shared" : "project";
+    const projectId = scope === "business_shared" ? null : input.projectId?.trim() || "general";
+    const name = input.name.trim().slice(0, 180) || "untitled";
+    const folderPath = normalizeFolder(input.folderPath);
+    const mimeType = detectMime(name, input.mimeType);
+    const assetClass: AssetClass = input.assetClass ?? "deliverable";
+    const backend = this.getBackend(input.backendId);
+
+    const putRes = await backend.putStream(businessId, input.stream, { expectedBytes: input.expectedBytes });
+    if (!backend.exists(putRes.storageKey)) {
+      throw new Error("Asset persistence verification failed: stored blob is not readable");
+    }
+
+    const now = new Date().toISOString();
+    let assetId = input.assetId?.trim();
+    let versionNum = 1;
+    if (assetId) {
+      const existing = this.getAsset(assetId);
+      if (!existing) throw new Error(`asset not found: ${assetId}`);
+      if (existing.businessId !== businessId) throw new Error("cross-business asset modification denied");
+      const prev = this.durable.db
+        .prepare("SELECT COALESCE(MAX(version_num), 0) AS v FROM asset_revisions WHERE asset_id = ?")
+        .get(assetId) as { v: number } | undefined;
+      versionNum = Number(prev?.v ?? 0) + 1;
+    } else {
+      assetId = `ast-${randomBytes(5).toString("hex")}`;
+    }
+
+    const revId = `rev-${randomBytes(5).toString("hex")}`;
+    const provenance: AssetProvenance = { ...(input.provenance ?? {}), createdAt: input.provenance?.createdAt ?? now };
+
+    this.durable.db.exec("BEGIN");
+    try {
+      if (versionNum === 1) {
+        this.durable.db
+          .prepare(`
+            INSERT INTO assets (
+              id, business_id, project_id, scope, name, folder_path, mime_type,
+              asset_class, backend_id, head_revision_id, approved_revision_id,
+              pinned, tags_json, created_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+          `)
+          .run(
+            assetId, businessId, projectId, scope, name, folderPath, mimeType,
+            assetClass, backend.id, revId, input.approve ? revId : null,
+            JSON.stringify((input.tags ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 20)),
+            input.createdBy?.trim() || "owner", now, now,
+          );
+      }
+      this.durable.db
+        .prepare(`
+          INSERT INTO asset_revisions (
+            id, asset_id, version_num, storage_key, backend_id, sha256,
+            size_bytes, mime_type, sync_status, provenance_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local_only', ?, ?)
+        `)
+        .run(revId, assetId, versionNum, putRes.storageKey, backend.id, putRes.sha256, putRes.sizeBytes, mimeType, JSON.stringify(provenance), now);
+      if (versionNum > 1) {
+        this.durable.db
+          .prepare(`
+            UPDATE assets SET head_revision_id = ?, approved_revision_id = COALESCE(?, approved_revision_id),
+              mime_type = ?, updated_at = ? WHERE id = ?
+          `)
+          .run(revId, input.approve ? revId : null, mimeType, now, assetId);
+      }
+      this.durable.db.exec("COMMIT");
+    } catch (err) {
+      this.durable.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    const asset = this.getAsset(assetId)!;
+    const revision = this.getRevision(revId)!;
+    this.indexAssetFts(asset, `${provenance.prompt ?? ""} ${provenance.model ?? ""}`);
+    return { asset, revision, deduplicated: putRes.deduplicated };
+  }
+
   getAsset(assetId: string, scopeGuard?: { businessId?: string }): AssetRecord | undefined {
     const r = this.durable.db
       .prepare("SELECT * FROM assets WHERE id = ?")
@@ -1020,6 +1206,35 @@ export class AssetVault {
       logicalBytes: Number(r.logical_bytes),
     }));
 
+    const byProject = (
+      this.durable.db
+        .prepare(`
+          SELECT a.business_id, COALESCE(a.project_id, 'shared') AS project_id, COUNT(DISTINCT a.id) AS asset_count, COALESCE(SUM(r.size_bytes), 0) AS logical_bytes
+          FROM assets a
+          LEFT JOIN asset_revisions r ON r.asset_id = a.id
+          WHERE a.trashed_at IS NULL
+          GROUP BY a.business_id, COALESCE(a.project_id, 'shared')
+          ORDER BY logical_bytes DESC
+        `)
+        .all() as Array<Record<string, any>>
+    ).map((r) => ({
+      businessId: String(r.business_id),
+      projectId: String(r.project_id),
+      assetCount: Number(r.asset_count),
+      logicalBytes: Number(r.logical_bytes),
+    }));
+
+    const syncCounts = this.durable.db
+      .prepare(`
+        SELECT
+          SUM(CASE WHEN r.sync_status = 'synced' AND r.remote_file_id IS NOT NULL THEN 1 ELSE 0 END) AS verified_remote,
+          SUM(CASE WHEN r.sync_status != 'synced' OR r.remote_file_id IS NULL THEN 1 ELSE 0 END) AS unsynced
+        FROM assets a
+        JOIN asset_revisions r ON r.id = a.head_revision_id
+        WHERE a.trashed_at IS NULL
+      `)
+      .get() as Record<string, any>;
+
     const byClass = (
       this.durable.db
         .prepare(`
@@ -1046,9 +1261,12 @@ export class AssetVault {
       logicalBytes,
       physicalBytes,
       dedupSavedBytes: Math.max(0, logicalBytes - physicalBytes),
+      unsyncedAssets: Number(syncCounts?.unsynced ?? 0),
+      verifiedRemoteAssets: Number(syncCounts?.verified_remote ?? 0),
       pendingUploads: Number(revStats?.pending_uploads ?? 0),
       failedUploads: Number(revStats?.failed_uploads ?? 0),
       byBusiness,
+      byProject,
       byClass,
       disk: readDiskMetrics(this.vaultDir),
     };

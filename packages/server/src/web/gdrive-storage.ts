@@ -16,9 +16,11 @@
  */
 import crypto, { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import type { AssetRevisionRecord, AssetVault, SyncStatus } from "./asset-vault.js";
-import { readDiskMetrics } from "./backup-manager.js";
+import { readDiskMetrics, type BackupManager, type RestoreVerificationResult } from "./backup-manager.js";
 import type { DurableStore } from "./durable-store.js";
 
 const DEFAULT_OAUTH_BASE = "https://oauth2.googleapis.com";
@@ -95,6 +97,14 @@ export interface DriveSyncSummary {
     diskFreeBytes: number | null;
     diskPressure: string;
   };
+  remoteBackups: Array<{
+    filename: string;
+    remoteFileId: string;
+    sizeBytes: number;
+    uploadedAt: string;
+    lastRestoreVerifiedAt: string | null;
+    lastRestoreOk: boolean | null;
+  }>;
   conflictsCount: number;
 }
 
@@ -238,6 +248,17 @@ export class GoogleDriveManager {
         detail_json TEXT NOT NULL DEFAULT '{}',
         resolved_at TEXT,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS gdrive_backups (
+        filename TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        remote_file_id TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        md5_checksum TEXT,
+        uploaded_at TEXT NOT NULL,
+        last_restore_verified_at TEXT,
+        last_restore_ok INTEGER
       );
     `);
 
@@ -795,11 +816,14 @@ export class GoogleDriveManager {
     if (!rev) throw new Error(`Revision not found: ${item.revisionId}`);
     const asset = this.vault.getAsset(item.assetId);
     if (!asset) throw new Error(`Asset not found: ${item.assetId}`);
-    const data = this.vault.getBackend(rev.backendId).getBuffer(rev.storageKey);
+    const backend = this.vault.getBackend(rev.backendId);
+    const st = backend.stat(rev.storageKey);
+    if (!st) throw new Error(`Local blob missing for revision ${rev.id}`);
+    const totalSize = st.sizeBytes;
 
     // Check Drive quota headroom before uploading
     const acct = this.getAccount(item.accountId);
-    if (acct && acct.quotaTotalBytes > 0 && acct.quotaFreeBytes < data.length) {
+    if (acct && acct.quotaTotalBytes > 0 && acct.quotaFreeBytes < totalSize) {
       throw new Error("DRIVE_QUOTA_EXHAUSTED: insufficient Google Drive storage quota");
     }
 
@@ -823,7 +847,7 @@ export class GoogleDriveManager {
           headers: {
             "content-type": "application/json; charset=UTF-8",
             "x-upload-content-type": rev.mimeType,
-            "x-upload-content-length": String(data.length),
+            "x-upload-content-length": String(totalSize),
           },
           body: JSON.stringify({
             name: `${asset.name}`,
@@ -848,25 +872,25 @@ export class GoogleDriveManager {
         .run(sessionUri, new Date().toISOString(), item.id);
     }
 
-    // 2. Upload chunks cleanly (omit manual content-length so Node 22 Undici computes exact length safely)
+    // 2. Upload bounded chunks via readChunk() (O(1) RAM even for 500MB–1GB videos!)
     let remoteMeta: { id?: string; size?: string; md5Checksum?: string } | null = null;
-    while (offset < data.length) {
-      const end = Math.min(data.length, offset + this.chunkBytes);
-      const chunk = Buffer.from(data.subarray(offset, end));
+    while (offset < totalSize) {
+      const chunkLen = Math.min(this.chunkBytes, totalSize - offset);
+      const end = offset + chunkLen;
+      const chunk = backend.readChunk(rev.storageKey, offset, chunkLen);
       const putHeaders: Record<string, string> = {
         "content-type": rev.mimeType,
       };
-      if (data.length > this.chunkBytes || offset > 0) {
-        putHeaders["content-range"] = `bytes ${offset}-${end - 1}/${data.length}`;
+      if (totalSize > this.chunkBytes || offset > 0) {
+        putHeaders["content-range"] = `bytes ${offset}-${end - 1}/${totalSize}`;
       }
       const putRes = await this.fetchImpl(sessionUri, {
         method: "PUT",
         headers: putHeaders,
-        body: chunk,
+        body: new Uint8Array(chunk),
       });
 
       if (putRes.status === 308) {
-        // Resume Incomplete — advance offset from Range header
         const range = putRes.headers.get("range");
         const m = range && /bytes=0-(\d+)/.exec(range);
         offset = m ? Number(m[1]) + 1 : end;
@@ -878,7 +902,7 @@ export class GoogleDriveManager {
 
       if (putRes.status === 200 || putRes.status === 201) {
         remoteMeta = (await putRes.json()) as { id?: string; size?: string; md5Checksum?: string };
-        offset = data.length;
+        offset = totalSize;
         break;
       }
 
@@ -893,12 +917,12 @@ export class GoogleDriveManager {
 
     if (!remoteMeta?.id) throw new Error("Drive upload completed without remote file ID");
 
-    // 3. Verify integrity (size + optional md5Checksum) before marking synced!
-    if (remoteMeta.size && Number(remoteMeta.size) !== data.length) {
-      throw new Error(`Remote size mismatch: expected ${data.length}, got ${remoteMeta.size}`);
+    // 3. Verify integrity using streaming MD5 (O(1) RAM) before marking synced!
+    if (remoteMeta.size && Number(remoteMeta.size) !== totalSize) {
+      throw new Error(`Remote size mismatch: expected ${totalSize}, got ${remoteMeta.size}`);
     }
     if (remoteMeta.md5Checksum) {
-      const localMd5 = crypto.createHash("md5").update(data).digest("hex");
+      const localMd5 = await backend.computeMd5(rev.storageKey);
       if (localMd5 !== remoteMeta.md5Checksum.toLowerCase()) {
         throw new Error(`Remote MD5 mismatch: expected ${localMd5}, got ${remoteMeta.md5Checksum}`);
       }
@@ -908,7 +932,7 @@ export class GoogleDriveManager {
     this.updateRevisionSyncStatus(rev.id, "synced", remoteMeta.id);
     this.durable.db
       .prepare("UPDATE gdrive_sync_queue SET status = 'done', bytes_uploaded = ?, last_error = NULL, updated_at = ? WHERE id = ?")
-      .run(data.length, now, item.id);
+      .run(totalSize, now, item.id);
     this.durable.db
       .prepare("UPDATE gdrive_accounts SET last_sync_at = ?, last_error = NULL, updated_at = ? WHERE id = ?")
       .run(now, now, item.accountId);
@@ -969,14 +993,12 @@ export class GoogleDriveManager {
   }
 
   /**
-   * Cold -> Hot hydration: downloads a synced revision back from Google Drive into local cache
-   * and verifies exact SHA-256 integrity against SQLite before returning.
+   * Cold -> Hot streaming hydration: streams a synced revision from Google Drive directly
+   * into local cache in O(1) RAM, verifying exact SHA-256 integrity against SQLite.
    */
-  async hydrateRevision(revision: AssetRevisionRecord, accountId?: string): Promise<Buffer> {
+  async hydrateRevisionToLocal(revision: AssetRevisionRecord, accountId?: string): Promise<void> {
     const backend = this.vault.getBackend(revision.backendId);
-    if (backend.exists(revision.storageKey)) {
-      return backend.getBuffer(revision.storageKey);
-    }
+    if (backend.exists(revision.storageKey)) return;
     if (!revision.remoteFileId) {
       throw new Error(`Blob missing locally and no remoteFileId recorded for revision ${revision.id}`);
     }
@@ -984,18 +1006,146 @@ export class GoogleDriveManager {
     if (!acct) throw new Error("No connected Google Drive account to download cold asset");
 
     const res = await this.authedFetch(acct.id, `${this.driveApi}/files/${encodeURIComponent(revision.remoteFileId)}?alt=media`);
-    if (!res.ok) {
+    if (!res.ok || !res.body) {
       throw new Error(`Drive download failed (${res.status}) for ${revision.remoteFileId}`);
     }
-    const data = Buffer.from(await res.arrayBuffer());
-    const actualSha = crypto.createHash("sha256").update(data).digest("hex");
-    if (actualSha !== revision.sha256) {
-      throw new Error(`Hydrated blob SHA-256 mismatch: expected ${revision.sha256}, got ${actualSha}`);
-    }
-    // Restore to local cache atomically
     const asset = this.vault.getAsset(revision.assetId);
-    backend.put(asset?.businessId || "default", data, { expectedSha256: revision.sha256 });
-    return data;
+    const nodeStream = Readable.fromWeb(res.body as any);
+    await backend.putStream(asset?.businessId || "default", nodeStream, {
+      expectedSha256: revision.sha256,
+      expectedBytes: revision.sizeBytes,
+    });
+  }
+
+  /** Backward-compatible buffer hydration helper. */
+  async hydrateRevision(revision: AssetRevisionRecord, accountId?: string): Promise<Buffer> {
+    await this.hydrateRevisionToLocal(revision, accountId);
+    return this.vault.getBackend(revision.backendId).getBuffer(revision.storageKey);
+  }
+
+  /**
+   * Direct Smart Streaming for Cold large media: proxies an exact HTTP `Range` request
+   * straight to Google Drive without downloading the entire 100MB–1GB file to VPS disk!
+   */
+  async proxyRemoteRange(
+    revision: AssetRevisionRecord,
+    rangeHeader: string,
+    accountId?: string,
+  ): Promise<Response> {
+    if (!revision.remoteFileId) throw new Error("No remoteFileId for range proxy");
+    const acct = accountId ? this.getAccount(accountId) : this.getDefaultAccount();
+    if (!acct) throw new Error("No connected Google Drive account");
+    return this.authedFetch(acct.id, `${this.driveApi}/files/${encodeURIComponent(revision.remoteFileId)}?alt=media`, {
+      headers: { range: rangeHeader },
+    });
+  }
+
+  // ────────────────────── Encrypted Offsite Backups on Drive ──────────────────────
+
+  /**
+   * Uploads an encrypted `.enc` database backup to `Instinct Workspace/Backups` and verifies
+   * remote size & MD5 checksum.
+   */
+  async uploadBackupToDrive(
+    backupPath: string,
+    filename: string,
+    accountId?: string,
+  ): Promise<{ ok: true; remoteFileId: string; sizeBytes: number; md5: string } | null> {
+    const acct = accountId ? this.getAccount(accountId) : this.getDefaultAccount();
+    if (!acct || acct.status !== "connected") return null;
+    if (!fs.existsSync(backupPath)) throw new Error(`Backup file missing: ${backupPath}`);
+
+    const data = fs.readFileSync(backupPath);
+    const localMd5 = crypto.createHash("md5").update(data).digest("hex");
+    const backupsFolderId = await this.ensureFolder(acct.id, "/Instinct Workspace/Backups");
+
+    const initRes = await this.authedFetch(
+      acct.id,
+      `${this.uploadApi}/files?uploadType=resumable&fields=id,size,md5Checksum`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json; charset=UTF-8",
+          "x-upload-content-type": "application/octet-stream",
+          "x-upload-content-length": String(data.length),
+        },
+        body: JSON.stringify({
+          name: filename,
+          parents: [backupsFolderId],
+          appProperties: { instinctBackup: "true" },
+        }),
+      },
+    );
+    if (!initRes.ok) throw new Error(`Backup Drive init failed (${initRes.status})`);
+    const sessionUri = initRes.headers.get("location");
+    if (!sessionUri) throw new Error("Missing resumable Location for backup upload");
+
+    const putRes = await this.fetchImpl(sessionUri, {
+      method: "PUT",
+      headers: { "content-type": "application/octet-stream" },
+      body: new Uint8Array(data),
+    });
+    if (!putRes.ok) throw new Error(`Backup Drive PUT failed (${putRes.status}): ${await putRes.text()}`);
+    const meta = (await putRes.json()) as { id?: string; size?: string; md5Checksum?: string };
+    if (!meta.id) throw new Error("No remoteFileId returned for Drive backup");
+    if (meta.size && Number(meta.size) !== data.length) throw new Error("Remote backup size mismatch");
+    if (meta.md5Checksum && meta.md5Checksum.toLowerCase() !== localMd5) throw new Error("Remote backup MD5 mismatch");
+
+    this.durable.db
+      .prepare(`
+        INSERT OR REPLACE INTO gdrive_backups (filename, account_id, remote_file_id, size_bytes, md5_checksum, uploaded_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `)
+      .run(filename, acct.id, meta.id, data.length, localMd5, new Date().toISOString());
+
+    return { ok: true, remoteFileId: meta.id, sizeBytes: data.length, md5: localMd5 };
+  }
+
+  /**
+   * Downloads an encrypted backup from Google Drive into an isolated temp directory,
+   * runs full AES-256-GCM decrypt + SQLite integrity_check + foreign_key_check + parity verify,
+   * and cleans up the temp directory automatically.
+   */
+  async verifyRemoteBackupRestore(
+    filename: string,
+    backupManager: BackupManager,
+  ): Promise<RestoreVerificationResult & { remoteFileId?: string }> {
+    const row = this.durable.db
+      .prepare("SELECT * FROM gdrive_backups WHERE filename = ?")
+      .get(filename) as Record<string, any> | undefined;
+    if (!row?.remote_file_id) {
+      return {
+        ok: false,
+        integrityCheck: "not_uploaded",
+        foreignKeyErrors: -1,
+        checksumMatch: false,
+        parityMatch: false,
+        tableCounts: {},
+        expectedCounts: {},
+        durationMs: 0,
+        error: "Backup has not been uploaded to Google Drive yet",
+      };
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "instinct-remote-bkp-"));
+    try {
+      const res = await this.authedFetch(
+        String(row.account_id),
+        `${this.driveApi}/files/${encodeURIComponent(String(row.remote_file_id))}?alt=media`,
+      );
+      if (!res.ok) throw new Error(`Remote backup download failed (${res.status})`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      const tmpPath = path.join(tmpDir, filename);
+      fs.writeFileSync(tmpPath, buf);
+
+      const verification = backupManager.verifyBackup(tmpPath);
+      this.durable.db
+        .prepare("UPDATE gdrive_backups SET last_restore_verified_at = ?, last_restore_ok = ? WHERE filename = ?")
+        .run(new Date().toISOString(), verification.ok ? 1 : 0, filename);
+      return { ...verification, remoteFileId: String(row.remote_file_id) };
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 
   // ────────────────────── Incremental Two-Way Change Tracking ──────────────────────
@@ -1074,6 +1224,19 @@ export class GoogleDriveManager {
       .get() as { b: number };
     const disk = readDiskMetrics(this.vault.vaultDir);
 
+    const remoteBackups = (
+      this.durable.db
+        .prepare("SELECT * FROM gdrive_backups ORDER BY uploaded_at DESC LIMIT 10")
+        .all() as Array<Record<string, any>>
+    ).map((r) => ({
+      filename: String(r.filename),
+      remoteFileId: String(r.remote_file_id),
+      sizeBytes: Number(r.size_bytes ?? 0),
+      uploadedAt: String(r.uploaded_at),
+      lastRestoreVerifiedAt: r.last_restore_verified_at ? String(r.last_restore_verified_at) : null,
+      lastRestoreOk: r.last_restore_ok === null || r.last_restore_ok === undefined ? null : Number(r.last_restore_ok) === 1,
+    }));
+
     return {
       configured: this.isConfigured(),
       accounts,
@@ -1090,6 +1253,7 @@ export class GoogleDriveManager {
         diskFreeBytes: disk?.freeBytes ?? null,
         diskPressure: disk?.pressure ?? "unknown",
       },
+      remoteBackups,
       conflictsCount,
     };
   }
@@ -1098,7 +1262,15 @@ export class GoogleDriveManager {
     if (this.workerTimer) return;
     this.workerTimer = setInterval(() => {
       if (this.getDefaultAccount()) {
-        void this.processSyncQueue(3).catch(() => {});
+        void this.processSyncQueue(3)
+          .then(() => {
+            const disk = readDiskMetrics(this.vault.vaultDir);
+            if (disk && disk.pressure !== "ok") {
+              // Automatic Cloud Offloading when VPS disk is >= 80% used (only evicts synced, unpinned blobs!)
+              this.evictLocalCache(Math.min(this.maxCacheBytes, 512 * 1024 * 1024));
+            }
+          })
+          .catch(() => {});
       }
     }, intervalMs);
     this.workerTimer.unref?.();
