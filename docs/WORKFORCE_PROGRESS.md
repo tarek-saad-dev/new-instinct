@@ -21,6 +21,6 @@
 | PR | Scope | Status | Verification |
 |---|---|---|---|
 | **PR #45** | **W1 + W2 + W8/W9 Core** — Employee Registry (16 seeded roles + templates), Executive Director & Workforce Orchestrator (`3/3` tests pass) | ✅ Merged (`1b3ae25`) | PR #45 |
-| **PR #46** | **W3 + W4 + W7** — Internal Team Comms (channels, DMs, 11 message types, receipts, loop guard), Unified Capability & Resource Router (12 connectors audited honestly), Extended Scoped Memory (department/employee/customer isolation, `10/10` tests pass) | ✅ Ready / CI | PR #46 |
-| **PR #46** | **W5 + W6 + W9** — Workforce Command Center UI (Command Center, AI Employees, Departments, Channels, Resources, Approvals), Isolated Customer Inbox & Safe Draft-Only WhatsApp Integration, Performance & Quality Metrics | ⏳ Pending | — |
+| **PR #46** | **W3 + W4 + W7** — Internal Team Comms (channels, DMs, 11 message types, receipts, loop guard), Unified Capability & Resource Router (12 connectors audited honestly), Extended Scoped Memory (department/employee/customer isolation, `10/10` tests pass) | ✅ Merged (`559b6e2`) | PR #46 |
+| **PR #47** | **W5 + W6 + W9** — Workforce Command Center UI (7 integrated sub-tabs: Command Center, AI Employees, Departments, Channels, Resources, Customer Inbox, Approvals), Isolated Customer Inbox (`customer-inbox.ts`, draft-only outbound), Real W9 Quality & System Telemetry (`7/7` workforce tests pass) | ✅ Ready / CI | PR #47 |
 | **E2E** | **Mandatory CUT Marketing Acceptance Test** — Isolated project, live multi-employee run, Drive storage, simulated failure recovery, restart persistence, honest connector reporting | ⏳ Pending | — |
