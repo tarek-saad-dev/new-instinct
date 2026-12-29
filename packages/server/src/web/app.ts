@@ -947,7 +947,7 @@ export function createWebApp(deps: WebDeps) {
             }
           }
           if (parts[1] === "sync") {
-            const syncRes = await gdrive.processSyncQueue(Number(body.maxItems || 10));
+            const syncRes = await gdrive.processSyncQueue(Number(body.maxItems || 10), { force: body.force !== false });
             return json(res, 200, { ok: true, ...syncRes, summary: gdrive.summary() });
           }
           if (parts[1] === "retry-failed") {
