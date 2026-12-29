@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { StateDir } from "@open-instinct/core";
 import { DurableStore } from "../src/web/durable-store.js";
 import { AccountVault, extractVerificationFromEmail } from "../src/web/account-vault.js";
+import { decodeMimeHeader, decodeQuotedPrintable, normalizeAppPassword } from "../src/web/gmail-imap.js";
 
 const dirs: string[] = [];
 const stores: DurableStore[] = [];
@@ -124,5 +125,53 @@ describe("AccountVault & Multi-Provider Mailbox Library", () => {
     expect(lookupJson.savedAccounts[0].password).toBe(createdJson.suggestedPassword);
     // Vault key file created inside secrets/
     expect(readFileSync(state.path("secrets", "vault.key"), "utf8").trim()).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("supports Multi-Gmail Pool: encrypted App Passwords, bulk import, IMAP/Chrome readiness & sorted gmailPool lookup", async () => {
+    expect(normalizeAppPassword("abcd efgh ijkl mnop")).toBe("abcdefghijklmnop");
+    expect(decodeMimeHeader(`=?UTF-8?B?${Buffer.from("رمز التحقق", "utf8").toString("base64")}?=`)).toBe("رمز التحقق");
+    expect(decodeQuotedPrintable("Code=3A=20493386=\r\n!")).toBe("Code: 493386!");
+
+    const fakeFetch: typeof fetch = (async () => new Response("{}", { status: 200 })) as typeof fetch;
+    const { vault, durable } = setupVault(fakeFetch);
+
+    const bulk = vault.registerBulkOwnerMailboxes(
+      "alpha.drvo@gmail.com:abcd efgh ijkl mnop\nbeta.drvo@gmail.com\ngamma.drvo@gmail.com, Marketing",
+      "drvo",
+    );
+    expect(bulk).toHaveLength(3);
+    expect(bulk[0]!.hasAppPassword).toBe(true);
+    expect(bulk[1]!.hasAppPassword).toBe(false);
+    expect(bulk[2]!.notes).toBe("Marketing");
+
+    // Ensure App Password is encrypted at rest in SQLite and never exposed in MailboxRecord
+    const rawSecret = durable.db.prepare("SELECT secret_enc FROM agent_mailboxes WHERE id = ?").get(bulk[0]!.id) as { secret_enc: string };
+    expect(rawSecret.secret_enc).not.toContain("abcdefghijklmnop");
+    expect(rawSecret.secret_enc.split(".")).toHaveLength(3);
+
+    // Mark beta as Chrome-verified, and verify alpha IMAP + Chrome -> ready_full + primary
+    vault.updateMailbox(bulk[1]!.id, { chromeVerified: true, authUserIndex: 1 });
+    vault.updateMailbox(bulk[0]!.id, { chromeVerified: true, authUserIndex: 0, isPrimary: true });
+    const check = await vault.verifyMailboxImap(bulk[0]!.id, async (email, pass) => {
+      expect(email).toBe("alpha.drvo@gmail.com");
+      expect(pass).toBe("abcdefghijklmnop");
+      return { ok: true, inboxCount: 42, unseenCount: 3, latencyMs: 120 };
+    });
+    expect(check.ok).toBe(true);
+    expect(check.mailbox?.imapVerified).toBe(true);
+    expect(check.mailbox?.readiness).toBe("ready_full");
+
+    // account_lookup returns gmailPool sorted: primary+ready_full first, then ready_chrome, then unverified
+    const lookupTool = vault.tools().find((t) => t.spec.name === "account_lookup")!;
+    const res = await lookupTool.spec.execute({ domain: "muse.ai", businessId: "drvo" }, {} as any);
+    const json = JSON.parse((res.content[0] as any).text);
+    expect(json.gmailPool.map((g: any) => g.email)).toEqual([
+      "alpha.drvo@gmail.com",
+      "beta.drvo@gmail.com",
+      "gamma.drvo@gmail.com",
+    ]);
+    expect(json.gmailPool[0].readiness).toBe("ready_full");
+    expect(json.gmailPool[1].readiness).toBe("ready_chrome");
+    expect(json.gmailPool[2].readiness).toBe("unverified");
   });
 });

@@ -1197,19 +1197,218 @@ function accountsView(root) {
   if (root.dataset.view === "accounts" && root.firstChild) return;
   root.dataset.view = "accounts";
   const box = h("div", { id: "vault-box" }, h("p", { class: "hint" }, "بيحمّل مكتبة الحسابات والإيميلات…"));
-  const ownerEmail = h("input", { id: "v-owner-email", type: "email", dir: "ltr", placeholder: "my.gmail@gmail.com", required: true });
+
+  const renderInboxMessages = (container, msgs) => {
+    if (!msgs.length) {
+      container.textContent = "مفيش رسائل حديثة في البريد الوارد.";
+      return;
+    }
+    container.replaceChildren(
+      ...msgs.map((m) =>
+        h("div", { style: "margin-top:6px;padding:8px 10px;background:var(--soft);border-radius:8px;border:1px solid var(--line)" },
+          h("div", { class: "row", style: "gap:6px" },
+            h("strong", {}, m.subject || "(بدون عنوان)"),
+            h("span", { class: "space" }),
+            h("span", { class: "hint", dir: "ltr", style: "margin:0" }, m.from || "")),
+          m.otpCodes?.length > 0 && h("div", { style: "margin-top:5px" },
+            "🔑 كود OTP: ",
+            ...m.otpCodes.map((c) => h("code", { style: "font-size:15px;font-weight:700;margin-inline:4px;padding:2px 6px;background:var(--bg);border-radius:4px;cursor:pointer", title: "اضغط للنسخ", onclick: () => { navigator.clipboard?.writeText(c); toast(`تم نسخ الكود: ${c}`); } }, c))),
+          m.verifyLinks?.length > 0 && h("div", { style: "margin-top:4px" }, h("a", { href: m.verifyLinks[0], target: "_blank", rel: "noopener" }, "🔗 فتح رابط التفعيل")),
+          !m.otpCodes?.length && !m.verifyLinks?.length && m.text && h("div", { class: "hint", style: "margin-top:4px" }, m.text.slice(0, 140))),
+      ),
+    );
+  };
+
+  let accQuery = "";
   const draw = ({ mailboxes = [], accounts = [] }) => {
+    const gmails = mailboxes.filter((m) => m.provider === "owner");
+    const temps = mailboxes.filter((m) => m.provider !== "owner");
+    const fullCount = gmails.filter((m) => m.chromeVerified && m.imapVerified).length;
+    const chromeCount = gmails.filter((m) => m.chromeVerified).length;
+    const imapCount = gmails.filter((m) => m.imapVerified).length;
+
+    const ownerEmail = h("input", { id: "v-owner-email", type: "email", dir: "ltr", placeholder: "my.account@gmail.com", required: true });
+    const ownerAppPass = h("input", { id: "v-owner-apppass", type: "password", dir: "ltr", autocomplete: "off", placeholder: "App Password (16 حرف — اختياري للـ OTP التلقائي)" });
+    const ownerNotes = h("input", { id: "v-owner-notes", placeholder: "ملاحظة / مشروع (اختياري)" });
+    const bulkBox = h("textarea", { rows: 4, dir: "ltr", placeholder: "account1@gmail.com\naccount2@gmail.com:abcd efgh ijkl mnop\naccount3@gmail.com" });
+    const tempProv = h("select", { style: "width:auto" },
+      h("option", { value: "" }, "مزود تلقائي"),
+      h("option", { value: "mail.tm" }, "mail.tm"),
+      h("option", { value: "maildrop" }, "maildrop"),
+      h("option", { value: "guerrillamail" }, "guerrillamail"),
+      h("option", { value: "tempmail.lol" }, "tempmail.lol"));
+
+    const accDomain = h("input", { dir: "ltr", placeholder: "domain.com (مثال: muse.ai)", required: true });
+    const accEmail = h("input", { dir: "ltr", type: "email", placeholder: "email@gmail.com" });
+    const accPass = h("input", { dir: "ltr", type: "password", autocomplete: "off", placeholder: "كلمة السر (اختياري)" });
+    const accMethod = h("select", { style: "width:auto" },
+      h("option", { value: "google_sso" }, "Google SSO"),
+      h("option", { value: "email_otp" }, "Email + OTP"),
+      h("option", { value: "email_password" }, "Email + Pass"));
+    const accSearch = h("input", { placeholder: "ابحث في حسابات المواقع…", value: accQuery, style: "max-width:240px", oninput: (e) => { accQuery = e.target.value; draw({ mailboxes, accounts }); } });
+
+    const filteredAccounts = accQuery.trim()
+      ? accounts.filter((a) => `${a.domain} ${a.email} ${a.notes}`.toLowerCase().includes(accQuery.trim().toLowerCase()))
+      : accounts;
+
     box.replaceChildren(
+      // --- Summary Health Bar ---
+      h("div", { class: "panel" },
+        h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
+          h("span", { class: "chip" }, `📧 حسابات Gmail: ${gmails.length}`),
+          h("span", { class: `chip ${fullCount > 0 ? "ok" : ""}` }, `⭐ جاهز بالكامل (Chrome + OTP): ${fullCount}`),
+          h("span", { class: `chip ${chromeCount > 0 ? "ok" : ""}` }, `🌐 Chrome مفتوح: ${chromeCount}`),
+          h("span", { class: `chip ${imapCount > 0 ? "ok" : ""}` }, `⚡ OTP تلقائي (IMAP): ${imapCount}`),
+          h("span", { class: "space" }),
+          gmails.some((g) => g.hasAppPassword) && h("button", {
+            onclick: act(async () => {
+              toast("بيفحص اتصال كل حسابات Gmail (IMAP)…");
+              const r = await api("vault/verify-all", {});
+              const okN = (r.results || []).filter((x) => x.ok).length;
+              toast(`اكتمل الفحص: ${okN}/${(r.results || []).length} شغال`);
+              draw(await api("vault"));
+            }),
+          }, "🔄 فحص كل الـ Gmail (IMAP)")),
+        h("p", { class: "hint", style: "margin-bottom:0" },
+          "لأقوى أداء بدون تعطيل: (1) سجّل دخول حسابات Gmail في متصفح Chrome عشان «Continue with Google» يشتغل بضغطة واحدة، و(2) أضف ",
+          h("a", { href: "https://myaccount.google.com/apppasswords", target: "_blank", rel: "noopener" }, "Google App Password (16 حرف)"),
+          " عشان الوكيل يقرأ أكواد الـ OTP من Gmail في الخلفية في أقل من ثانية.")),
+
+      // --- Panel 1: Gmail Pool ---
       h("div", { class: "panel" },
         h("div", { class: "row" },
-          h("h3", { style: "margin:0" }, `مكتبة الإيميلات (${mailboxes.length})`),
+          h("h3", { style: "margin:0" }, `مكتبة حسابات Gmail الحقيقية (${gmails.length})`),
           h("span", { class: "space" }),
-          h("button", { class: "main", onclick: act(async () => { const r = await api("vault/mailbox", {}); toast(`اتعمل إيميل: ${r.mailbox?.email}`); draw(await api("vault")); }) }, "+ إنشاء إيميل جديد (OTP)")),
-        h("p", { class: "hint" }, "الوكيل بيستخدم الإيميلات دي تلقائيًا في التسجيل واستقبال أكواد الـ OTP بدون انتظارك."),
-        h("form", { class: "row", style: "flex-wrap:nowrap;margin:10px 0", onsubmit: act(async (e) => { e.preventDefault(); await api("vault/mailbox", { ownerEmail: ownerEmail.value }); ownerEmail.value = ""; draw(await api("vault")); }, "اتحفظ الإيميل الأساسي") },
-          ownerEmail, h("button", {}, "ضيف جيميل أساسي")),
-        mailboxes.length
-          ? h("ul", { class: "list" }, mailboxes.map((mb) => {
+          h("a", { href: "https://myaccount.google.com/apppasswords", target: "_blank", rel: "noopener", class: "hint", style: "margin:0" }, "🔑 إنشاء App Password من جوجل ↗")),
+        h("form", {
+          style: "display:grid;grid-template-columns:1.2fr 1.2fr 1fr auto;gap:8px;margin:12px 0 8px",
+          onsubmit: act(async (e) => {
+            e.preventDefault();
+            const r = await api("vault/mailbox", {
+              ownerEmail: ownerEmail.value,
+              appPassword: ownerAppPass.value,
+              notes: ownerNotes.value || "Owner Gmail",
+            });
+            ownerEmail.value = "";
+            ownerAppPass.value = "";
+            ownerNotes.value = "";
+            if (r.imapCheck) {
+              toast(r.imapCheck.ok ? `تمت الإضافة والتحقق ✅ (${r.imapCheck.inboxCount ?? 0} رسالة في INBOX)` : `اتضاف الجيميل لكن فشل IMAP: ${r.imapCheck.error}`);
+            } else {
+              toast("اتضاف حساب Gmail — اضغط «افتح في المتصفح» لتسجيل الدخول");
+            }
+            draw(await api("vault"));
+          }),
+        }, ownerEmail, ownerAppPass, ownerNotes, h("button", { class: "main" }, "+ إضافة Gmail")),
+        h("details", { style: "margin-bottom:12px" },
+          h("summary", { class: "hint", style: "cursor:pointer" }, "+ إضافة عدة حسابات Gmail دفعة واحدة (سطر لكل حساب، أو email:appPassword)"),
+          h("form", {
+            style: "margin-top:8px",
+            onsubmit: act(async (e) => {
+              e.preventDefault();
+              const r = await api("vault/mailbox", { bulkOwnerEmails: bulkBox.value });
+              bulkBox.value = "";
+              toast(`تمت إضافة ${r.count || 0} حساب Gmail`);
+              draw(await api("vault"));
+            }),
+          }, bulkBox, h("div", { class: "row", style: "margin-top:6px" }, h("button", { class: "main" }, "حفظ القائمة")))),
+        gmails.length
+          ? h("ul", { class: "list" }, gmails.map((mb) => {
+              const inboxBox = h("div", { class: "hint", style: "margin-top:6px" });
+              const editPassWrap = h("div", { style: "display:none;margin-top:8px;padding:8px;background:var(--soft);border-radius:8px" });
+              const passInput = h("input", { type: "password", dir: "ltr", autocomplete: "off", placeholder: "الصق الـ 16 حرف من Google App Passwords" });
+              editPassWrap.append(
+                h("form", {
+                  class: "row",
+                  style: "flex-wrap:nowrap;gap:6px",
+                  onsubmit: act(async (e) => {
+                    e.preventDefault();
+                    const r = await api(`vault/mailbox/${mb.id}/update`, { appPassword: passInput.value });
+                    passInput.value = "";
+                    editPassWrap.style.display = "none";
+                    if (r.imapCheck) {
+                      toast(r.imapCheck.ok ? `IMAP شغال ✅ (${r.imapCheck.latencyMs}ms · ${r.imapCheck.inboxCount ?? 0} رسالة)` : `فشل الاتصال: ${r.imapCheck.error}`);
+                    }
+                    draw(await api("vault"));
+                  }),
+                }, passInput, h("button", { class: "main" }, "حفظ + اختبار IMAP"), h("button", { type: "button", class: "quiet", onclick: () => { editPassWrap.style.display = "none"; } }, "إلغاء")));
+
+              const chromeBadge = mb.chromeVerified
+                ? h("span", { class: "tag done", title: "الحساب مفتوح ومسجل دخول داخل Chrome" }, `🟢 Chrome مفتوح${mb.authUserIndex >= 0 ? ` (u/${mb.authUserIndex})` : ""}`)
+                : h("span", { class: "tag off", title: "لم يتم التأكد من تسجيل الدخول في Chrome بعد" }, "⚪ Chrome غير مؤكد");
+              const imapBadge = mb.imapVerified
+                ? h("span", { class: "tag done", title: "قراءة أكواد OTP تلقائياً عبر IMAP شغالة" }, "⚡ OTP تلقائي (IMAP)")
+                : mb.hasAppPassword
+                  ? h("span", { class: "tag waiting", title: "App Password محفوظ لكن لم ينجح آخر فحص" }, "🟡 IMAP يحتاج فحص")
+                  : h("span", { class: "tag off", title: "أضف App Password لقراءة الـ OTP تلقائياً بدون فتح المتصفح" }, "⚪ بدون App Password");
+
+              return h("li", { class: "item" },
+                h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
+                  h("span", { class: "t", dir: "ltr", style: "font-weight:700" }, mb.email),
+                  mb.isPrimary && h("span", { class: "chip hot" }, "⭐ أساسي"),
+                  chromeBadge,
+                  imapBadge,
+                  h("span", { class: "space" }),
+                  !mb.isPrimary && h("button", {
+                    class: "quiet",
+                    onclick: act(async () => { await api(`vault/mailbox/${mb.id}/update`, { isPrimary: true }); draw(await api("vault")); }, "تم تعيينه كأساسي"),
+                  }, "⭐ أساسي"),
+                  h("button", {
+                    class: "main",
+                    onclick: act(async () => {
+                      await api(`vault/mailbox/${mb.id}/open-chrome`, { mode: mb.chromeVerified ? "inbox" : "signin" });
+                      toast(`اتفتح ${mb.email} في المتصفح — سجّل الدخول ودوس «خلصت، كمّل»`);
+                      go("browser");
+                    }),
+                  }, mb.chromeVerified ? "🌐 فتح Gmail" : "🌐 افتح للتسجيل"),
+                  h("button", {
+                    onclick: async (e) => {
+                      const b = e.currentTarget; b.disabled = true; inboxBox.textContent = "بيفحص جلسة Gmail داخل Chrome…";
+                      try {
+                        const r = await api(`vault/mailbox/${mb.id}/verify-chrome`, {});
+                        toast(r.hint || (r.ok ? "متصل في Chrome ✅" : "غير مسجل دخول في Chrome"));
+                        draw(await api("vault"));
+                      } catch (err) { inboxBox.textContent = err.message; } finally { b.disabled = false; }
+                    },
+                  }, "✅ فحص Chrome"),
+                  h("button", {
+                    onclick: () => { editPassWrap.style.display = editPassWrap.style.display === "none" ? "block" : "none"; passInput.focus(); },
+                  }, mb.hasAppPassword ? "🔑 تعديل App Pass" : "🔑 ربط App Pass"),
+                  mb.hasAppPassword && h("button", {
+                    onclick: async (e) => {
+                      const b = e.currentTarget; b.disabled = true; inboxBox.textContent = "بيقرأ أحدث رسائل وأكواد OTP من Gmail (IMAP)…";
+                      try {
+                        const r = await api(`vault/mailbox/${mb.id}/inbox`, {});
+                        if (r.error) inboxBox.textContent = `❌ ${r.error}`;
+                        else renderInboxMessages(inboxBox, r.messages || []);
+                      } catch (err) { inboxBox.textContent = `❌ ${err.message}`; } finally { b.disabled = false; }
+                    },
+                  }, "📨 فحص الـ OTP"),
+                  h("button", { class: "quiet bad", onclick: act(async () => { if (!confirm(`تمسح ${mb.email}؟`)) return; await api(`vault/mailbox/${mb.id}/delete`, {}); draw(await api("vault")); }) }, "امسح")),
+                h("div", { class: "hint", style: "margin-top:4px" },
+                  `${mb.notes || "Owner Gmail"}${mb.lastVerifiedAt ? ` · آخر فحص: ${when(mb.lastVerifiedAt)}` : ""}`),
+                mb.lastError && h("div", { class: "hint", style: "color:var(--bad);margin-top:4px" }, `⚠️ ${mb.lastError}`),
+                editPassWrap,
+                inboxBox);
+            }))
+          : h("p", { class: "hint" }, "مفيش حسابات Gmail مضافة لسه — أضف حساباتك فوق عشان الوكيل يستخدمها في Google SSO وقراءة الـ OTP تلقائياً.")),
+
+      // --- Panel 2: Disposable Temp-Mail Pool ---
+      h("div", { class: "panel" },
+        h("div", { class: "row", style: "gap:8px" },
+          h("h3", { style: "margin:0" }, `إيميلات الـ OTP المؤقتة (${temps.length})`),
+          h("span", { class: "space" }),
+          tempProv,
+          h("button", {
+            onclick: act(async () => {
+              const r = await api("vault/mailbox", { ...(tempProv.value ? { provider: tempProv.value } : {}) });
+              toast(`اتعمل إيميل: ${r.mailbox?.email}`);
+              draw(await api("vault"));
+            }),
+          }, "+ إنشاء إيميل مؤقت (OTP)")),
+        h("p", { class: "hint" }, "بتُستخدم تلقائيًا كبديل فوري لو عايز حسابات إضافية أو تجارب سريعة مع تبديل تلقائي بين المزودين."),
+        temps.length
+          ? h("ul", { class: "list" }, temps.map((mb) => {
               const inboxBox = h("div", { class: "hint", style: "margin-top:6px" });
               return h("li", { class: "item" },
                 h("div", { class: "row" },
@@ -1217,28 +1416,40 @@ function accountsView(root) {
                   h("span", { class: "chip prov", dir: "ltr" }, mb.provider),
                   mb.businessId && mb.businessId !== "default" && h("span", { class: "chip" }, mb.businessId),
                   h("span", { class: "space" }),
-                  mb.provider !== "owner" && h("button", { onclick: async (e) => {
+                  h("button", { onclick: async (e) => {
                     const b = e.currentTarget; b.disabled = true; inboxBox.textContent = "بيفحص البريد الوارد…";
                     try {
                       const r = await api(`vault/mailbox/${mb.id}/inbox`, {});
-                      const msgs = r.messages || [];
-                      if (!msgs.length) inboxBox.textContent = "مفيش رسائل لسه.";
-                      else inboxBox.replaceChildren(...msgs.map((m) => h("div", { style: "margin-top:6px;padding:6px 8px;background:var(--soft);border-radius:8px" },
-                        h("div", {}, h("strong", {}, m.subject || "(بدون عنوان)"), " — ", h("bdi", { dir: "ltr" }, m.from)),
-                        m.otpCodes?.length > 0 && h("div", { style: "margin-top:4px" }, "كود OTP: ", m.otpCodes.map((c) => h("code", { style: "font-size:15px;font-weight:700;margin-inline:4px" }, c))),
-                        m.verifyLinks?.length > 0 && h("div", { style: "margin-top:4px" }, h("a", { href: m.verifyLinks[0], target: "_blank", rel: "noopener" }, "رابط التفعيل")))));
+                      renderInboxMessages(inboxBox, r.messages || []);
                     } catch (err) { inboxBox.textContent = err.message; } finally { b.disabled = false; }
                   } }, "فحص الـ OTP"),
                   h("button", { class: "quiet bad", onclick: act(async () => { if (!confirm(`تمسح ${mb.email}؟`)) return; await api(`vault/mailbox/${mb.id}/delete`, {}); draw(await api("vault")); }) }, "امسح")),
                 mb.notes && h("div", { class: "hint" }, mb.notes),
                 inboxBox);
             }))
-          : h("p", { class: "hint" }, "مفيش إيميلات محفوظة لسه.")),
+          : h("p", { class: "hint" }, "مفيش إيميلات مؤقتة لسه.")),
+
+      // --- Panel 3: Saved Site Accounts ---
       h("div", { class: "panel" },
-        h("h3", {}, `مكتبة حسابات المواقع (${accounts.length})`),
-        h("p", { class: "hint" }, "أي موقع الوكيل بيسجّل فيه (بجوجل أو بإيميل + OTP) بيتحفظ هنا تلقائيًا عشان يستخدمه تاني مباشرة."),
-        accounts.length
-          ? h("ul", { class: "list" }, accounts.map((acc) => {
+        h("div", { class: "row", style: "gap:8px;margin-bottom:6px" },
+          h("h3", { style: "margin:0" }, `مكتبة حسابات المواقع (${accounts.length})`),
+          h("span", { class: "space" }),
+          accSearch),
+        h("p", { class: "hint" }, "أي موقع الوكيل بيسجّل فيه (بجوجل أو بإيميل + OTP) بيتحفظ هنا تلقائيًا، وتقدر تضيف حساباتك الجاهزة يدوياً."),
+        h("details", { style: "margin-bottom:10px" },
+          h("summary", { class: "hint", style: "cursor:pointer" }, "+ إضافة حساب موقع يدوياً"),
+          h("form", {
+            style: "display:grid;grid-template-columns:1fr 1fr 1fr auto auto;gap:8px;margin-top:8px",
+            onsubmit: act(async (e) => {
+              e.preventDefault();
+              await api("vault/account", { domain: accDomain.value, email: accEmail.value, password: accPass.value, authMethod: accMethod.value });
+              accDomain.value = accEmail.value = accPass.value = "";
+              toast("اتحفظ حساب الموقع ✅");
+              draw(await api("vault"));
+            }),
+          }, accDomain, accEmail, accPass, accMethod, h("button", { class: "main" }, "حفظ"))),
+        filteredAccounts.length
+          ? h("ul", { class: "list" }, filteredAccounts.map((acc) => {
               const passSlot = h("span", { class: "chip model", dir: "ltr" });
               return h("li", { class: "item" },
                 h("div", { class: "row" },
@@ -1251,7 +1462,7 @@ function accountsView(root) {
                 passSlot.textContent ? h("div", { style: "margin-top:6px" }, passSlot) : passSlot,
                 h("div", { class: "hint" }, `آخر استخدام: ${when(acc.lastUsedAt)}${acc.notes ? ` · ${acc.notes}` : ""}`));
             }))
-          : h("p", { class: "hint" }, "مفيش حسابات مواقع محفوظة لسه.")));
+          : h("p", { class: "hint" }, accQuery ? "مفيش نتائج مطابقة للبحث." : "مفيش حسابات مواقع محفوظة لسه.")));
   };
   root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "الحسابات ومكتبة الإيميلات"), box));
   api("vault").then(draw).catch((e) => box.replaceChildren(h("p", {}, e.message)));

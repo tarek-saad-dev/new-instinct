@@ -19,9 +19,11 @@ import path from "node:path";
 import { Type } from "typebox";
 import { defineTool, textResult, type RegisteredTool, type StateDir } from "@open-instinct/core";
 import type { DurableStore } from "./durable-store.js";
+import { fetchGmailImapMessages, normalizeAppPassword, verifyGmailImap, type ImapVerifyResult } from "./gmail-imap.js";
 
 export type MailboxProvider = "mail.tm" | "maildrop" | "guerrillamail" | "tempmail.lol" | "owner";
 export type SiteAuthMethod = "google_sso" | "email_otp" | "email_password";
+export type MailboxReadiness = "ready_full" | "ready_imap" | "ready_chrome" | "ready_temp" | "error" | "unverified";
 
 export interface MailboxRecord {
   id: string;
@@ -30,6 +32,14 @@ export interface MailboxRecord {
   businessId: string;
   status: "active" | "expired";
   notes: string;
+  hasAppPassword: boolean;
+  chromeVerified: boolean;
+  imapVerified: boolean;
+  isPrimary: boolean;
+  lastVerifiedAt: string;
+  lastError: string;
+  authUserIndex: number;
+  readiness: MailboxReadiness;
   createdAt: string;
   lastUsedAt: string;
 }
@@ -159,9 +169,12 @@ export function autonomousAuthGuidance(): string {
   return [
     "## Autonomous Sign-In & Account Library",
     "This section overrides any earlier generic instruction to call request_takeover immediately on ordinary sign-in/sign-up screens. When a website asks you to sign in or sign up (for free AI tools, video/image generators, trials, SaaS apps), DO NOT immediately call request_takeover. Follow this autonomous ladder first:",
-    "1. **Check Saved Library**: Call `account_lookup` with the site's domain first. If an account is already saved for that site, sign in with it (and use `mailbox_wait_otp` if it asks for an email code).",
-    "2. **Try Existing Google SSO First**: If the login modal offers 'Join with Google', 'Continue with Google', or 'Sign in with Google', click it first — Chrome often already has an active Google session. If an account chooser or 'Continue' button appears, click it, then call `account_save` with `authMethod: \"google_sso\"`.",
-    "3. **Autonomous Email + OTP / Password Sign-Up**: If Google SSO is unavailable, not signed in, or blocked:",
+    "1. **Check Saved Library & Gmail Pool**: Call `account_lookup` with the site's domain first. It returns `savedAccounts`, `gmailPool` (real owner Gmail accounts with `chromeVerified` and `imapVerified` flags), and `reusableMailboxes` (temp-mail). If an account is already saved for that site, sign in with it (and use `mailbox_wait_otp` if it asks for an email code).",
+    "2. **Prefer Real Verified Gmail Accounts First (Never Blocked by Sites)**:",
+    "   - **Google SSO**: If the login modal offers 'Join with Google', 'Continue with Google', or 'Sign in with Google', click it first — pick a `chromeVerified: true` Gmail from `gmailPool` (or the active Google session). When signed in, call `account_save` with `authMethod: \"google_sso\"`.",
+    "   - **Email + OTP / Password with Real Gmail**: If `gmailPool` has a Gmail with `imapVerified: true` or `hasAppPassword: true`, USE THAT REAL GMAIL FIRST instead of disposable temp-mail (sites like Meta, Muse, SaaS never reject `@gmail.com`). Submit it, then call `mailbox_wait_otp(email)` — Instinct reads the real Gmail inbox directly over IMAP in <1s without leaving the page!",
+    "   - **Gmail Web Fallback**: If a Gmail has `chromeVerified: true` (but no IMAP App Password), you can also open `https://mail.google.com/mail/?authuser=<email>` in a new tab (`browser_open` with `new_tab: true`) to read the OTP directly from Gmail Web, then switch back.",
+    "3. **Autonomous Temp-Mail + OTP Sign-Up (Fallback or Fresh Extra Account)**: If no real Gmail is available or the user specifically wants a brand-new separate account and existing Gmails are already used on that site:",
     "   - Call `mailbox_create` (it creates a real inbox in <1s and saves it to the Mailbox Library, plus returns a strong `suggestedPassword`).",
     "   - Prefer 'Verification Code' / 'Continue with Email' / 'Sign up with Email' tabs. Fill the email (and `suggestedPassword` if required), accept terms if needed, and click Sign up / Send code.",
     "   - Call `mailbox_wait_otp` with that email to automatically fetch the 4–8 digit OTP code or verification link (waits up to 45s).",
@@ -217,6 +230,26 @@ export class AccountVault {
 
       CREATE INDEX IF NOT EXISTS idx_accounts_domain ON site_accounts(domain, business_id);
     `);
+    this.ensureMailboxColumns();
+  }
+
+  private ensureMailboxColumns(): void {
+    const cols = new Set(
+      (this.store.db.prepare("PRAGMA table_info(agent_mailboxes)").all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    const additions: Array<[string, string]> = [
+      ["chrome_verified", "INTEGER NOT NULL DEFAULT 0"],
+      ["imap_verified", "INTEGER NOT NULL DEFAULT 0"],
+      ["is_primary", "INTEGER NOT NULL DEFAULT 0"],
+      ["last_verified_at", "TEXT NOT NULL DEFAULT ''"],
+      ["last_error", "TEXT NOT NULL DEFAULT ''"],
+      ["auth_user_index", "INTEGER NOT NULL DEFAULT -1"],
+    ];
+    for (const [col, def] of additions) {
+      if (!cols.has(col)) {
+        this.store.db.exec(`ALTER TABLE agent_mailboxes ADD COLUMN ${col} ${def}`);
+      }
+    }
   }
 
   private loadOrCreateKey(): Buffer {
@@ -262,16 +295,55 @@ export class AccountVault {
   }
 
   private mapMailbox(r: Record<string, any>): MailboxRecord {
+    const provider = String(r.provider) as MailboxProvider;
+    const secretObj = this.decodeSecret(String(r.secret_enc ?? ""));
+    const hasAppPassword = provider === "owner" && Boolean(secretObj.appPassword);
+    const chromeVerified = Boolean(r.chrome_verified);
+    const imapVerified = Boolean(r.imap_verified);
+    const isPrimary = Boolean(r.is_primary);
+    const lastError = String(r.last_error ?? "");
+    let readiness: MailboxReadiness;
+    if (provider !== "owner") {
+      readiness = r.status === "expired" ? "error" : "ready_temp";
+    } else if (chromeVerified && imapVerified) {
+      readiness = "ready_full";
+    } else if (imapVerified) {
+      readiness = "ready_imap";
+    } else if (chromeVerified) {
+      readiness = "ready_chrome";
+    } else if (lastError) {
+      readiness = "error";
+    } else {
+      readiness = "unverified";
+    }
     return {
       id: String(r.id),
       email: String(r.email),
-      provider: String(r.provider) as MailboxProvider,
+      provider,
       businessId: String(r.business_id),
       status: r.status === "expired" ? "expired" : "active",
       notes: String(r.notes ?? ""),
+      hasAppPassword,
+      chromeVerified,
+      imapVerified,
+      isPrimary,
+      lastVerifiedAt: String(r.last_verified_at ?? ""),
+      lastError,
+      authUserIndex: Number.isFinite(Number(r.auth_user_index)) ? Number(r.auth_user_index) : -1,
+      readiness,
       createdAt: String(r.created_at),
       lastUsedAt: String(r.last_used_at),
     };
+  }
+
+  private decodeSecret(enc: string): Record<string, any> {
+    if (!enc) return {};
+    try {
+      const raw = this.decrypt(enc);
+      return raw ? (JSON.parse(raw) as Record<string, any>) : {};
+    } catch {
+      return {};
+    }
   }
 
   private mapAccount(r: Record<string, any>): SiteAccountRecord {
@@ -345,28 +417,205 @@ export class AccountVault {
     return Number(r.changes) > 0;
   }
 
-  /** Registers an owner-owned email (e.g. dedicated Gmail) into the Mailbox Library. */
-  registerOwnerMailbox(input: { email: string; businessId?: string; notes?: string }): MailboxRecord {
+  /** Registers or updates an owner-owned email (e.g. dedicated Gmail) with optional encrypted App Password. */
+  registerOwnerMailbox(input: {
+    email: string;
+    appPassword?: string;
+    businessId?: string;
+    notes?: string;
+    isPrimary?: boolean;
+  }): MailboxRecord {
     const email = input.email.trim().toLowerCase();
     if (!email.includes("@")) throw new Error("valid email is required");
     const now = new Date().toISOString();
+    const cleanPass = input.appPassword ? normalizeAppPassword(input.appPassword) : "";
     const existing = this.store.db.prepare("SELECT * FROM agent_mailboxes WHERE email = ?").get(email) as
       | Record<string, any>
       | undefined;
+
+    if (input.isPrimary) {
+      this.store.db.prepare("UPDATE agent_mailboxes SET is_primary = 0 WHERE provider = 'owner'").run();
+    }
+
     if (existing) {
+      const prevSecret = this.decodeSecret(String(existing.secret_enc ?? ""));
+      const nextSecret = cleanPass ? this.encrypt(JSON.stringify({ ...prevSecret, appPassword: cleanPass })) : String(existing.secret_enc ?? "");
       this.store.db
-        .prepare("UPDATE agent_mailboxes SET notes = ?, last_used_at = ?, status = 'active' WHERE id = ?")
-        .run(input.notes ?? existing.notes ?? "", now, existing.id);
+        .prepare(
+          `UPDATE agent_mailboxes
+           SET notes = ?,
+               secret_enc = ?,
+               is_primary = CASE WHEN ? THEN 1 ELSE is_primary END,
+               imap_verified = CASE WHEN ? THEN 0 ELSE imap_verified END,
+               last_error = CASE WHEN ? THEN '' ELSE last_error END,
+               last_used_at = ?,
+               status = 'active'
+           WHERE id = ?`,
+        )
+        .run(
+          input.notes !== undefined ? input.notes.slice(0, 240) : existing.notes ?? "",
+          nextSecret,
+          input.isPrimary ? 1 : 0,
+          cleanPass ? 1 : 0,
+          cleanPass ? 1 : 0,
+          now,
+          existing.id,
+        );
       return this.mapMailbox(this.store.db.prepare("SELECT * FROM agent_mailboxes WHERE id = ?").get(existing.id) as Record<string, any>);
     }
+
     const id = `mb_${randomBytes(5).toString("hex")}`;
+    const secretEnc = cleanPass ? this.encrypt(JSON.stringify({ appPassword: cleanPass })) : "";
     this.store.db
       .prepare(
-        `INSERT INTO agent_mailboxes (id, email, provider, business_id, secret_enc, status, notes, created_at, last_used_at)
-         VALUES (?, ?, 'owner', ?, '', 'active', ?, ?, ?)`,
+        `INSERT INTO agent_mailboxes (
+          id, email, provider, business_id, secret_enc, status, notes, is_primary, created_at, last_used_at
+        ) VALUES (?, ?, 'owner', ?, ?, 'active', ?, ?, ?, ?)`,
       )
-      .run(id, email, input.businessId?.trim() || "default", (input.notes ?? "Owner Gmail / Primary").slice(0, 240), now, now);
+      .run(
+        id,
+        email,
+        input.businessId?.trim() || "default",
+        secretEnc,
+        (input.notes ?? "Owner Gmail").slice(0, 240),
+        input.isPrimary ? 1 : 0,
+        now,
+        now,
+      );
     return this.mapMailbox(this.store.db.prepare("SELECT * FROM agent_mailboxes WHERE id = ?").get(id) as Record<string, any>);
+  }
+
+  /** Bulk-registers multiple owner Gmail accounts. Accepts lines of "email" or "email:appPassword" or "email, appPassword". */
+  registerBulkOwnerMailboxes(rawText: string, businessId = "default"): MailboxRecord[] {
+    const lines = rawText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const added: MailboxRecord[] = [];
+    for (const line of lines) {
+      const m = /^([^\s,:;|]+@[^\s,:;|]+)(?:[\s,:;|]+(.+))?$/.exec(line);
+      if (!m) continue;
+      const email = m[1]!;
+      const rest = (m[2] ?? "").trim();
+      const looksLikeAppPass = rest && normalizeAppPassword(rest).length === 16 && /^[a-zA-Z0-9\s]+$/.test(rest);
+      added.push(
+        this.registerOwnerMailbox({
+          email,
+          ...(looksLikeAppPass ? { appPassword: rest } : {}),
+          ...(!looksLikeAppPass && rest ? { notes: rest } : {}),
+          businessId,
+        }),
+      );
+    }
+    return added;
+  }
+
+  /** Updates metadata, App Password, primary flag, or live verification status for a mailbox. */
+  updateMailbox(
+    id: string,
+    patch: {
+      appPassword?: string;
+      clearAppPassword?: boolean;
+      notes?: string;
+      businessId?: string;
+      isPrimary?: boolean;
+      chromeVerified?: boolean;
+      imapVerified?: boolean;
+      authUserIndex?: number;
+      lastVerifiedAt?: string;
+      lastError?: string;
+    },
+  ): MailboxRecord | undefined {
+    const existing = this.store.db.prepare("SELECT * FROM agent_mailboxes WHERE id = ?").get(id) as Record<string, any> | undefined;
+    if (!existing) return undefined;
+    if (patch.isPrimary) {
+      this.store.db.prepare("UPDATE agent_mailboxes SET is_primary = 0 WHERE provider = 'owner'").run();
+    }
+    let nextSecret = String(existing.secret_enc ?? "");
+    if (patch.clearAppPassword) {
+      const prev = this.decodeSecret(nextSecret);
+      delete prev.appPassword;
+      nextSecret = Object.keys(prev).length ? this.encrypt(JSON.stringify(prev)) : "";
+    } else if (patch.appPassword !== undefined && patch.appPassword.trim()) {
+      const prev = this.decodeSecret(nextSecret);
+      nextSecret = this.encrypt(JSON.stringify({ ...prev, appPassword: normalizeAppPassword(patch.appPassword) }));
+    }
+    this.store.db
+      .prepare(
+        `UPDATE agent_mailboxes
+         SET secret_enc = ?,
+             notes = ?,
+             business_id = ?,
+             is_primary = ?,
+             chrome_verified = ?,
+             imap_verified = ?,
+             auth_user_index = ?,
+             last_verified_at = ?,
+             last_error = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextSecret,
+        patch.notes !== undefined ? patch.notes.slice(0, 240) : String(existing.notes ?? ""),
+        patch.businessId !== undefined ? patch.businessId.trim() || "default" : String(existing.business_id ?? "default"),
+        patch.isPrimary !== undefined ? (patch.isPrimary ? 1 : 0) : Number(existing.is_primary ?? 0),
+        patch.chromeVerified !== undefined ? (patch.chromeVerified ? 1 : 0) : Number(existing.chrome_verified ?? 0),
+        patch.imapVerified !== undefined ? (patch.imapVerified ? 1 : 0) : Number(existing.imap_verified ?? 0),
+        patch.authUserIndex !== undefined ? patch.authUserIndex : Number(existing.auth_user_index ?? -1),
+        patch.lastVerifiedAt !== undefined ? patch.lastVerifiedAt : String(existing.last_verified_at ?? ""),
+        patch.lastError !== undefined ? patch.lastError.slice(0, 240) : String(existing.last_error ?? ""),
+        id,
+      );
+    return this.mapMailbox(this.store.db.prepare("SELECT * FROM agent_mailboxes WHERE id = ?").get(id) as Record<string, any>);
+  }
+
+  /** Live-tests Gmail IMAP connectivity using the mailbox's encrypted App Password and updates verification state. */
+  async verifyMailboxImap(
+    idOrEmail: string,
+    verifier: (email: string, appPassword: string) => Promise<ImapVerifyResult> = verifyGmailImap,
+  ): Promise<ImapVerifyResult & { mailbox?: MailboxRecord }> {
+    const row = this.store.db
+      .prepare("SELECT * FROM agent_mailboxes WHERE id = ? OR lower(email) = ? LIMIT 1")
+      .get(idOrEmail.trim(), idOrEmail.trim().toLowerCase()) as Record<string, any> | undefined;
+    if (!row) {
+      return { ok: false, latencyMs: 0, error: "الإيميل غير موجود في المكتبة." };
+    }
+    const secret = this.decodeSecret(String(row.secret_enc ?? ""));
+    const appPass = String(secret.appPassword ?? "");
+    if (!appPass) {
+      const updated = this.updateMailbox(String(row.id), {
+        imapVerified: false,
+        lastError: "لا يوجد App Password محفوظ لهذا الجيميل.",
+      });
+      return { ok: false, latencyMs: 0, error: "أضف App Password أولاً (16 حرف من إعدادات جوجل) لتفعيل قراءة الـ OTP تلقائياً.", mailbox: updated };
+    }
+    const res = await verifier(String(row.email), appPass);
+    const now = new Date().toISOString();
+    const updated = this.updateMailbox(String(row.id), {
+      imapVerified: res.ok,
+      lastVerifiedAt: now,
+      lastError: res.ok ? "" : (res.error ?? "فشل الاتصال بـ Gmail IMAP"),
+    });
+    return { ...res, mailbox: updated };
+  }
+
+  /** Batch-verifies all owner Gmail mailboxes that have an App Password configured. */
+  async verifyAllOwnerMailboxesImap(): Promise<Array<{ id: string; email: string; ok: boolean; error?: string; inboxCount?: number; latencyMs: number }>> {
+    const owners = this.listMailboxes().filter((m) => m.provider === "owner" && m.hasAppPassword);
+    const results = await Promise.all(
+      owners.map(async (m) => {
+        const r = await this.verifyMailboxImap(m.id);
+        return {
+          id: m.id,
+          email: m.email,
+          ok: r.ok,
+          ...(r.error ? { error: r.error } : {}),
+          ...(r.inboxCount !== undefined ? { inboxCount: r.inboxCount } : {}),
+          latencyMs: r.latencyMs,
+        };
+      }),
+    );
+    return results;
   }
 
   /**
@@ -510,7 +759,31 @@ export class AccountVault {
     this.store.db.prepare("UPDATE agent_mailboxes SET last_used_at = ? WHERE id = ?").run(now, row.id);
 
     if (provider === "owner") {
-      return [];
+      const appPass = String(secret.appPassword ?? "");
+      if (!appPass) return [];
+      try {
+        const rawMsgs = await fetchGmailImapMessages(String(row.email), appPass, 8);
+        this.store.db
+          .prepare("UPDATE agent_mailboxes SET imap_verified = 1, last_verified_at = ?, last_error = '' WHERE id = ?")
+          .run(now, row.id);
+        return rawMsgs.map((m) => {
+          const parsed = extractVerificationFromEmail(m.subject, m.body);
+          return {
+            id: m.uid,
+            from: m.from,
+            subject: m.subject,
+            date: m.date || now,
+            text: parsed.cleanText,
+            otpCodes: parsed.otpCodes,
+            verifyLinks: parsed.verifyLinks,
+          };
+        });
+      } catch (err) {
+        this.store.db
+          .prepare("UPDATE agent_mailboxes SET imap_verified = 0, last_error = ? WHERE id = ?")
+          .run((err instanceof Error ? err.message : String(err)).slice(0, 240), row.id);
+        throw err;
+      }
     }
 
     if (provider === "mail.tm") {
@@ -775,9 +1048,21 @@ export class AccountVault {
             ...a,
             ...(a.hasPassword ? { password: this.getAccountPassword(a.id) } : {}),
           }));
-          const mailboxes = this.listMailboxes(businessId).slice(0, 8);
+          const allMailboxes = this.listMailboxes(businessId);
+          const rank: Record<MailboxReadiness, number> = {
+            ready_full: 0,
+            ready_imap: 1,
+            ready_chrome: 2,
+            ready_temp: 3,
+            unverified: 4,
+            error: 5,
+          };
+          const gmailPool = allMailboxes
+            .filter((m) => m.provider === "owner")
+            .sort((a, b) => (b.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0) || rank[a.readiness] - rank[b.readiness]);
+          const reusableMailboxes = allMailboxes.filter((m) => m.provider !== "owner").slice(0, 6);
           return textResult(
-            JSON.stringify({ domain: dom, savedAccounts: accounts, reusableMailboxes: mailboxes }, null, 2),
+            JSON.stringify({ domain: dom, savedAccounts: accounts, gmailPool, reusableMailboxes }, null, 2),
           );
         },
       }),

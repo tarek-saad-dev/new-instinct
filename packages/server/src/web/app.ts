@@ -1497,15 +1497,32 @@ export function createWebApp(deps: WebDeps) {
           });
         case "POST vault": {
           const [, kind, id, action] = parts;
+          if (kind === "verify-all") {
+            const results = await vault.verifyAllOwnerMailboxesImap();
+            return json(res, 200, { ok: true, results, mailboxes: vault.listMailboxes() });
+          }
           if (kind === "mailbox") {
             if (!id) {
+              if (str(body.bulkOwnerEmails)) {
+                const added = vault.registerBulkOwnerMailboxes(str(body.bulkOwnerEmails), str(body.businessId) || "default");
+                return json(res, 200, { ok: true, added, count: added.length });
+              }
               if (str(body.ownerEmail)) {
-                const mb = vault.registerOwnerMailbox({
+                const appPassword = typeof body.appPassword === "string" ? body.appPassword.trim() : "";
+                let mb = vault.registerOwnerMailbox({
                   email: str(body.ownerEmail),
+                  ...(appPassword ? { appPassword } : {}),
                   businessId: str(body.businessId) || "default",
                   notes: str(body.notes) || "Owner Gmail",
+                  ...(body.isPrimary === true ? { isPrimary: true } : {}),
                 });
-                return json(res, 200, { ok: true, mailbox: mb });
+                let imapCheck: Record<string, unknown> | undefined;
+                if (appPassword && body.autoVerify !== false) {
+                  const r = await vault.verifyMailboxImap(mb.id);
+                  if (r.mailbox) mb = r.mailbox;
+                  imapCheck = { ok: r.ok, inboxCount: r.inboxCount, unseenCount: r.unseenCount, latencyMs: r.latencyMs, error: r.error };
+                }
+                return json(res, 200, { ok: true, mailbox: mb, ...(imapCheck ? { imapCheck } : {}) });
               }
               const created = await vault.createMailbox({
                 businessId: str(body.businessId) || "default",
@@ -1514,9 +1531,94 @@ export function createWebApp(deps: WebDeps) {
               });
               return json(res, 200, { ok: true, ...created });
             }
+            if (action === "update") {
+              const appPassword = typeof body.appPassword === "string" ? body.appPassword.trim() : undefined;
+              let mb = vault.updateMailbox(id, {
+                ...(appPassword ? { appPassword } : {}),
+                ...(body.clearAppPassword === true ? { clearAppPassword: true, imapVerified: false } : {}),
+                ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
+                ...(typeof body.businessId === "string" ? { businessId: body.businessId } : {}),
+                ...(typeof body.isPrimary === "boolean" ? { isPrimary: body.isPrimary } : {}),
+                ...(typeof body.chromeVerified === "boolean" ? { chromeVerified: body.chromeVerified, lastVerifiedAt: new Date().toISOString() } : {}),
+              });
+              if (!mb) return json(res, 404, { error: "mailbox not found" });
+              let imapCheck: Record<string, unknown> | undefined;
+              if (appPassword && body.autoVerify !== false) {
+                const r = await vault.verifyMailboxImap(mb.id);
+                if (r.mailbox) mb = r.mailbox;
+                imapCheck = { ok: r.ok, inboxCount: r.inboxCount, unseenCount: r.unseenCount, latencyMs: r.latencyMs, error: r.error };
+              }
+              return json(res, 200, { ok: true, mailbox: mb, ...(imapCheck ? { imapCheck } : {}) });
+            }
+            if (action === "verify-imap") {
+              const r = await vault.verifyMailboxImap(id);
+              return json(res, 200, { ...r });
+            }
+            if (action === "open-chrome") {
+              const mb = vault.findMailbox(id);
+              if (!mb) return json(res, 404, { error: "mailbox not found" });
+              if (!desktop) return json(res, 503, { error: "المتصفح غير متاح حالياً على السيرفر." });
+              const mode = str(body.mode);
+              const targetUrl =
+                mode === "inbox"
+                  ? `https://mail.google.com/mail/?authuser=${encodeURIComponent(mb.email)}`
+                  : `https://accounts.google.com/AddSession?Email=${encodeURIComponent(mb.email)}&continue=${encodeURIComponent("https://mail.google.com/mail/")}`;
+              // Release takeover briefly if needed so page_open works, then hand Chrome directly to owner
+              if (takeover) {
+                setTakeover(undefined);
+                await desktop.client.finishTakeover(true, "").catch(() => {});
+              }
+              await desktop.client.action({ action: "page_open", url: targetUrl, new_tab: true });
+              setTakeover({ at: Date.now(), reason: `تسجيل دخول Gmail: ${mb.email}` });
+              await desktop.client.takeover(`Sign in Gmail: ${mb.email}`);
+              return json(res, 200, { ok: true, url: targetUrl, email: mb.email });
+            }
+            if (action === "verify-chrome") {
+              const mb = vault.findMailbox(id);
+              if (!mb) return json(res, 404, { error: "mailbox not found" });
+              if (!desktop) return json(res, 503, { error: "المتصفح غير متاح حالياً على السيرفر." });
+              if (takeover) {
+                setTakeover(undefined);
+                await desktop.client.finishTakeover(true, "").catch(() => {});
+              }
+              const targetUrl = `https://mail.google.com/mail/?authuser=${encodeURIComponent(mb.email)}`;
+              const r = await desktop.client.action({ action: "page_open", url: targetUrl, new_tab: true });
+              const text = String(r.output ?? r.text ?? "");
+              const addrMatch = /Address:\s*(\S+)/i.exec(text);
+              const detectedUrl = addrMatch?.[1] ?? "";
+              const isMailHost = /^https:\/\/mail\.google\.com\/mail\/u\/(\d+)/i.exec(detectedUrl);
+              const isLoginRedirect = /accounts\.google\.com|servicelogin|signin|choose an account|تسجيل الدخول/i.test(detectedUrl + "\n" + text.slice(0, 600));
+              const emailPresent = text.toLowerCase().includes(mb.email.toLowerCase());
+              const inboxMarkers = /compose|inbox|starred|sent|البريد الوارد|إنشاء/i.test(text);
+              const signedIn = Boolean(isMailHost && !isLoginRedirect && (emailPresent || inboxMarkers));
+              const authUserIndex = isMailHost ? Number(isMailHost[1]) : -1;
+              const now = new Date().toISOString();
+              const updated = vault.updateMailbox(mb.id, {
+                chromeVerified: signedIn,
+                ...(authUserIndex >= 0 ? { authUserIndex } : {}),
+                lastVerifiedAt: now,
+                lastError: signedIn
+                  ? ""
+                  : `الحساب غير مفتوح في Chrome (${detectedUrl || "لم يتم تحميل Gmail Inbox"}). اضغط «افتح في المتصفح» وسجّل الدخول مرة واحدة.`,
+              });
+              return json(res, 200, {
+                ok: signedIn,
+                chromeVerified: signedIn,
+                authUserIndex,
+                detectedUrl,
+                mailbox: updated,
+                hint: signedIn
+                  ? `تم التأكد: ${mb.email} مفتوح وشغال في Chrome (u/${authUserIndex})!`
+                  : `الحساب غير مسجّل دخول في Chrome بعد — اضغط «افتح في المتصفح» وسجّل الدخول مرة واحدة.`,
+              });
+            }
             if (action === "inbox") {
-              const messages = await vault.fetchMessages(id);
-              return json(res, 200, { ok: true, messages });
+              try {
+                const messages = await vault.fetchMessages(id);
+                return json(res, 200, { ok: true, messages });
+              } catch (err) {
+                return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+              }
             }
             if (action === "delete") {
               return json(res, 200, { ok: vault.deleteMailbox(id) });
