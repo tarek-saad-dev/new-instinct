@@ -73,9 +73,15 @@ export function companyView(root,{h,api,toast,projects,current}){
     if(["blocked","review","approved"].includes(o.state)&&!o.task)bar.append(action("إرفاق نتيجة خارجية",()=>ask("handoff","أضف نتيجة أو رابط عمل من Muse أو ElevenLabs أو أدوات التطوير للمراجعة")));
     if(o.state==="review"){
       const draft=h("textarea",{value:o.draft,rows:5,maxlength:4000,"aria-label":"مسودة التسليم"});
-      card.append(draft);bar.append(action("اعتماد النص",()=>send("approve",draft.value),true));
+      const files=h("select",{"aria-label":"ملف معتمد من المشروع"},el("option","بدون مرفق"),
+        ...d.files.map(f=>h("option",{value:f.revision},f.label)));
+      card.append(draft);
+      if(o.client)card.append(el("small","ملف معتمد حتى 16 MB · مع الملف اختصر النص إلى 1000 حرف"),files);
+      bar.append(action("اعتماد التسليم",()=>post({op:"approve",id:o.id,version:o.version,text:draft.value,
+        revisionId:files.selectedIndex>0?files.value:undefined}),true));
     }
-    if(o.state==="approved"&&o.client)bar.append(action("إرسال على واتساب",()=>confirm("إرسال النص التالي إلى "+o.client+"؟\n"+o.draft)&&send("send",o.draft),true));
+    if(o.file)card.append(el("p","المرفق · "+o.file.label));
+    if(o.state==="approved"&&o.client)bar.append(action("إرسال على واتساب",()=>confirm("إرسال إلى "+o.client+"؟\n"+(o.file?.label||"بدون مرفق")+"\n"+o.draft)&&send("send",o.draft),true));
     if(o.state==="approved"&&!o.client&&!o.task)bar.append(action("تكليف Instinct بالتنفيذ",()=>ask("dispatch","اكتب أمر التنفيذ المعتمد بنفسك. ستجده في تبويب المهام."),true));
     if(o.state==="uncertain")bar.append(action("توثيق نتيجة الفحص",()=>ask("reconcile","تحقق من المحادثة وسجّل النتيجة لإغلاق الطلب")));
     if(!["closed","sending","uncertain"].includes(o.state))bar.append(action("إغلاق",()=>confirm("إغلاق الطلب؟ أي مهمة Instinct منفصلة تظل في تبويب المهام.")&&send("close")));
@@ -91,12 +97,19 @@ export function companyView(root,{h,api,toast,projects,current}){
           if(pick.value!==x.project){pick.value=x.project;pick.onchange();}
         },pick.value===x.project)));
       if(force||!config.firstChild)settings(d);
-      const key=JSON.stringify(d.orders.map(o=>[o.id,o.version,o.taskState]));
+      const key=JSON.stringify([d.files,d.orders.map(o=>[o.id,o.version,o.taskState])]);
       if(key!==prev){
         const old=new Map([...board.children].map(c=>[c.dataset.key,c]));
         const cards=d.orders.map(o=>{
           const k=o.id+":"+o.version+":"+o.taskState;
-          const c=old.get(k)||card(o,d);c.dataset.key=k;return c;
+          const c=old.get(k)||card(o,d);c.dataset.key=k;
+          const selector=c.querySelector("select");
+          if(selector&&JSON.stringify(d.files)!==selector.dataset.files){
+            const selected=selector.selectedIndex>0?selector.value:"";
+            selector.replaceChildren(el("option","بدون مرفق"),...d.files.map(f=>h("option",{value:f.revision,selected:f.revision===selected},f.label)));
+            selector.dataset.files=JSON.stringify(d.files);
+          }
+          return c;
         });
         if(!force&&board.contains(document.activeElement))return;
         board.replaceChildren(...(cards.length?cards:[el("p","مفيش طلبات هنا لسه. ابدأ بأول تكليف للفريق.")]));

@@ -80,7 +80,7 @@ export function webGuidance(): string {
 }
 
 export interface WebDeps {
-  sendTeamReply?: (phone: string, text: string) => Promise<void>;
+  sendTeamReply?: (phone: string, text: string,file?:{document:Buffer;fileName:string;mimetype:string}) => Promise<void>;
   env: NodeJS.ProcessEnv;
   state: StateDir;
   config: InstinctConfig;
@@ -531,6 +531,28 @@ export function createWebApp(deps: WebDeps) {
     task: (id) => tasks.get(id),
     dispatch: (projectId, prompt) => tasks.create({projectId, businessId:projects.getProject(projectId)!.businessId, prompt}).id,
     send: env.INSTINCT_NO_LOGIN === "1" ? undefined : deps.sendTeamReply,
+    files: projectId=>assetVault.listAssets({projectId,businessId:projects.getProject(projectId)!.businessId,
+      includeShared:false,approvedOnly:true,limit:100}).flatMap(a=>{
+        const v=a.approvedRevision;
+        return a.projectId===projectId&&v&&v.assetId===a.id&&v.sizeBytes<=16*1024*1024?
+          [{asset:a.id,revision:v.id,label:a.name+" · v"+v.versionNum}]:[];
+      }),
+    load: async(projectId,file)=>{
+      const checkFile=()=>{
+        const a=assetVault.getAsset(file.asset);
+        const v=assetVault.getRevision(file.revision);
+        if(!a||a.projectId!==projectId||a.businessId!==projects.getProject(projectId)?.businessId||
+           a.archivedAt||a.trashedAt||a.approvedRevisionId!==file.revision||!v||v.assetId!==a.id||
+           v.sizeBytes>16*1024*1024||file.label!==a.name+" · v"+v.versionNum)throw Error("راجع إصدار الملف المعتمد");
+        return {a,v};
+      };
+      const {v}=checkFile();
+      if(!assetVault.getBackend(v.backendId).exists(v.storageKey)&&v.remoteFileId)await gdrive.hydrateRevisionToLocal(v);
+      const {a}=checkFile();
+      const result=assetVault.readAssetBytes(a.id,{revisionId:v.id,businessId:a.businessId});
+      if(!result?.checksumValid||result.data.length!==v.sizeBytes)throw Error("تعذر التحقق من المرفق");
+      return {document:result.data,fileName:path.basename(a.name),mimetype:v.mimeType};
+    },
     models: () => [...new Set([modelSpec, ...ownModels().filter(m=>!m.off).map(m=>m.spec),
       ...PROVIDERS.filter(p=>deps.apiKeyFor(p.id)).flatMap(p=>modelChoices(p).map(m=>m.spec))])],
     ask: async (spec, system, text, signal) => {

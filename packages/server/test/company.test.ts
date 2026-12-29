@@ -24,6 +24,25 @@ const plan='{"plan":{"marketing":"plan","content":"write"}}';
 const pass='{"pass":true,"notes":"ok"}';
 const happy=[plan,"campaign","final copy",pass,"delivery","digest"];
 describe("team",()=>{
+ it("pins an approved revision, rejects out-of-scope files and never sends after load failure",async()=>{
+   const h=setup([...happy]);let available=false;const documents:string[]=[];
+   Object.assign(h.opt,{
+     files:(p:string)=>p==="cut"?[{asset:"a",revision:"v1",label:"CUT"}]:[],
+     load:async(_p:string,f:{revision:string})=>{
+       if(!available||f.revision!=="v1")throw Error("changed");
+       return {document:Buffer.from("v1"),fileName:"cut.pdf",mimetype:"application/pdf"};
+     },
+     send:async(_to:string,_text:string,file:{document:Buffer})=>documents.push(file.document.toString())
+   });
+   await h.cmd("bind",{phone});h.team.inbound(phone,"a","request");
+   await h.cmd("start",h.current());await h.run();
+   await expect(h.cmd("approve",{...h.current(),text:"ok",revisionId:"foreign"})).rejects.toThrow();
+   await h.cmd("approve",{...h.current(),text:"ok",revisionId:"v1"});
+   await expect(h.cmd("send",{...h.current(),text:"ok"})).rejects.toThrow();
+   expect(documents).toEqual([]);available=true;
+   await h.cmd("send",{...h.current(),text:"ok",revisionId:"foreign"});
+   expect(documents).toEqual(["v1"]);h.team.stop();h.db.close();
+ });
  it("delegates and shares results then dispatches only explicit owner instructions", async()=>{
    const h=setup([...happy]);await h.cmd("route",{role:"content",spec:"claude"});
    await h.cmd("new",{text:"brief"});await h.run();

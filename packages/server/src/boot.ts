@@ -467,7 +467,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
   let runtime: AgentRuntime;
   if (settings) {
     web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log, streamFn: callModel, apiKeyFor: keyFor,
-      sendTeamReply: whatsapp ? (to,text) => whatsapp.send({channel:"whatsapp",to,text}) : undefined });
+      sendTeamReply: whatsapp ? (to,text,file) => whatsapp.sendDelivery(to,text,file) : undefined });
     registry.registerMany(web.tasks.tools());
     registry.registerMany(web.vault.tools());
     registry.registerMany(siteVerifierTools({ ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) }));
