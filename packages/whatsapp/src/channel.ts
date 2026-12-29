@@ -85,6 +85,14 @@ export class WhatsAppChannel implements Outbox {
     this.state = "closed";
   }
 
+  async sendDelivery(to:string,text:string,file?:{document:Buffer;fileName:string;mimetype:string}):Promise<void>{
+    const jid=jidFromPhone(to);
+    if(!jid)throw Error("Invalid delivery number");
+    const sock=await this.openSocket();
+    const receipt=await sock.sendMessage(jid,file?{...file,caption:text}:{text});
+    if(!receipt?.key.id)throw Error("Delivery not confirmed");
+  }
+
   async send(msg: OutboundMessage): Promise<void> {
     const jid = jidFromConversationKey(msg.conversationKey) ?? (typeof msg.to === "string" ? jidFromPhone(msg.to) : undefined);
     if (!jid) throw new Error("WhatsApp send needs a whatsapp: conversation or a phone number");

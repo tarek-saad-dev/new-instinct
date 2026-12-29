@@ -466,7 +466,8 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
   // eslint-disable-next-line prefer-const
   let runtime: AgentRuntime;
   if (settings) {
-    web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log, streamFn: callModel, apiKeyFor: keyFor });
+    web = createWebApp({ env, state, config, settings, approvals, audit, scheduler, registry, desktop, phone, runtime: () => runtime, modelSpec, memory, log, streamFn: callModel, apiKeyFor: keyFor,
+      sendTeamReply: whatsapp ? (to,text,file) => whatsapp.sendDelivery(to,text,file) : undefined });
     registry.registerMany(web.tasks.tools());
     registry.registerMany(web.vault.tools());
     registry.registerMany(siteVerifierTools({ ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) }));
@@ -577,6 +578,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     whatsappInbox = new DurableInbox<InboundMessage>({
       file: state.path("whatsapp-inbox.json"),
       handle: async (message) => {
+        if (web?.company.inbound(message.from,message.id,message.text)) return;
         await runtime.handleInbound(message, { waitForCompletion: true });
       },
       onError: (id, status) => log(`WhatsApp message ${id}: ${status}`),
