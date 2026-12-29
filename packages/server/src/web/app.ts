@@ -45,6 +45,15 @@ import { buildIdentityAnchor, ScopedMemoryStore } from "./scoped-memory.js";
 import { SubtaskStore } from "./long-task-scheduler.js";
 import { describeToolAction, LiveActivityTracker } from "./live-activity.js";
 import { AccountVault, autonomousAuthGuidance, type MailboxProvider, type SiteAuthMethod } from "./account-vault.js";
+import {
+  createEmptyEvidence,
+  extractGoalContract,
+  recordToolEvidence,
+  renderGoalContractPrompt,
+  verifyGoalCompletion,
+  type GoalContract,
+  type GoalExecutionEvidence,
+} from "./goal-contract.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -221,6 +230,8 @@ export function createWebApp(deps: WebDeps) {
     },
   };
   const taskLevels = new Map<string, TaskClassification>();
+  const goalContracts = new Map<string, GoalContract>();
+  const goalEvidence = new Map<string, GoalExecutionEvidence>();
   const classifyAndTrack = (key: string, order: string): TaskClassification => {
     const t0 = performance.now();
     const cls = classifyTask(order);
@@ -228,6 +239,14 @@ export function createWebApp(deps: WebDeps) {
     profiler.record({ stage: "classify", ms, label: `${cls.level}:${cls.risk}`, ok: true });
     taskLevels.set(key, cls);
     if (taskLevels.size > 100) taskLevels.delete(taskLevels.keys().next().value!);
+    const contract = extractGoalContract(order);
+    goalContracts.set(key, contract);
+    goalEvidence.set(key, createEmptyEvidence());
+    if (goalContracts.size > 100) {
+      const oldest = goalContracts.keys().next().value!;
+      goalContracts.delete(oldest);
+      goalEvidence.delete(oldest);
+    }
     live.startRun(key, "بيحلل الطلب ويجهّز الخطوات…", cls.level);
     loopGuard.beginTurn(key, { level: cls.level, kind: key.startsWith("task:") ? "task" : "chat" });
     live.addStep(key, {
@@ -246,6 +265,22 @@ export function createWebApp(deps: WebDeps) {
   const adaptiveReview = async (key: string, said: string, declared?: string) => {
     // NEVER force another turn if LoopGuard has already exhausted or hard-stopped this turn!
     if (loopGuard.isBudgetExhausted(key)) return { kind: "accept" as const };
+    // Independent Goal Contract Integrity Check (Phase B / Phase H):
+    const contract = goalContracts.get(key);
+    const evidence = goalEvidence.get(key);
+    if (contract && evidence) {
+      const integrity = verifyGoalCompletion(contract, evidence, said);
+      if (!integrity.ok && integrity.correctivePrompt) {
+        live.addStep(key, {
+          kind: "guard",
+          status: "error",
+          title: "تحقق عقد الهدف (Goal Contract)",
+          detail: integrity.missing.join(", "),
+          durationMs: 0,
+        });
+        return { kind: "go" as const, text: integrity.correctivePrompt, why: `goal_contract:${integrity.missing.join(",")}` };
+      }
+    }
     const cls = taskLevels.get(key);
     const asks = /[?؟]/.test(said);
     if (!hasExplicitThinker()) {
@@ -364,6 +399,18 @@ export function createWebApp(deps: WebDeps) {
       });
       return loopBlock;
     }
+    // Phase H — Task-Specific Tool Permission & Anti-Fabrication Guard:
+    const activeContract = goalContracts.get(key);
+    if (
+      activeContract &&
+      !activeContract.allowShell &&
+      tool === "bash" &&
+      (activeContract.intent === "media_generation" || activeContract.intent === "media_export")
+    ) {
+      const msg = `[GoalContract Guard] Shell/bash execution is blocked during "${activeContract.intent}" for "${activeContract.requiredPlatform ?? "web platform"}". Do NOT synthesize local placeholder videos/images with Python/PIL/ffmpeg; complete the task on the requested platform or report the exact blocker.`;
+      live.addStep(key, { kind: "guard", status: "error", title: "منع اختلاق نتائج محلية (GoalContract)", detail: msg.slice(0, 150), durationMs: 0 });
+      return msg;
+    }
     // Pre-Execution Action Ledger Guard (Phase 2B.4 / 2B.5):
     // Enforces SHA-256 idempotency BEFORE side-effecting external actions execute, preventing
     // duplicate sends/bookings/deploys on retries or crash recovery!
@@ -415,6 +462,14 @@ export function createWebApp(deps: WebDeps) {
       phoneConnected,
       autonomous: autoApprove(),
     });
+  const goalContractGuidance = (key: string): string => {
+    const c = goalContracts.get(key);
+    return c ? renderGoalContractPrompt(c) : "";
+  };
+  const recordGoalTool = (key: string, tool: string, args: unknown, resultText: string, isError: boolean): void => {
+    const ev = goalEvidence.get(key);
+    if (ev) recordToolEvidence(ev, tool, args, resultText, isError);
+  };
   const identityGuidance = (key: string): string => {
     const id = taskIdOf(key);
     const biz = (id ? tasks.get(id)?.businessId : undefined) || "default";
@@ -2241,7 +2296,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, goalContractGuidance, recordGoalTool, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });

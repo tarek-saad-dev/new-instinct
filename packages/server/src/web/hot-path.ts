@@ -19,10 +19,11 @@ import fs from "node:fs";
 import type { StateDir } from "@open-instinct/core";
 import { resolveInsideWorkspace } from "../file-tools.js";
 import type { LatencyProfiler } from "./profiler.js";
+import { extractExplicitBrowserSearch } from "./goal-contract.js";
 
 export type SkillRisk = "low" | "medium" | "high";
 export type SkillStatus = "draft" | "candidate" | "verified" | "active";
-export type HotPathSkillKind = "http_get" | "file_read" | "memory_read" | "task_status" | "browser_open";
+export type HotPathSkillKind = "http_get" | "file_read" | "memory_read" | "task_status" | "browser_open" | "browser_search";
 
 export interface HotPathSkill {
   id: string;
@@ -103,7 +104,27 @@ function matchBuiltinReflex(order: string): HotPathSkill | null {
     };
   }
 
-  // 3. Direct safe website open (with optional URL/title verification only — no extra actions!)
+  // 3. Explicit deterministic browser search (e.g. "اكتب على جوجل ...", "search google for ...")
+  // Runs directly via CDP search URL so the browser opens & shows real results in <1.5s without LLM lecturing.
+  const searchHit = extractExplicitBrowserSearch(t);
+  if (searchHit) {
+    const searchUrl =
+      searchHit.engine === "youtube"
+        ? `https://www.youtube.com/results?search_query=${encodeURIComponent(searchHit.query)}`
+        : `https://www.google.com/search?q=${encodeURIComponent(searchHit.query)}`;
+    return {
+      id: `auto-search-${searchHit.engine}`,
+      businessId: "*",
+      title: `Search ${searchHit.engine === "youtube" ? "YouTube" : "Google"}: ${searchHit.query.slice(0, 60)}`,
+      matchPattern: ".*",
+      status: "active",
+      risk: "low",
+      kind: "browser_search",
+      url: searchUrl,
+    };
+  }
+
+  // 4. Direct safe website open (with optional URL/title verification only — no extra actions!)
   if (EXTRA_ACTION_RE.test(t)) return null;
 
   // Explicit http(s) URL open: e.g. "افتح موقع https://example.com في المتصفح الداخلي وقولي الرابط النهائي وعنوان الصفحة"
@@ -288,7 +309,7 @@ export class HotPathEngine {
         outputText = tasks.length
           ? tasks.slice(-10).reverse().map((t) => `[${t.status}] ${t.title} (${t.id})`).join("\n")
           : "(no tasks on the board)";
-      } else if (candidate.kind === "browser_open") {
+      } else if (candidate.kind === "browser_open" || candidate.kind === "browser_search") {
         if (this.executors.canUseBrowser && !this.executors.canUseBrowser()) {
           this.profiler?.record({ stage: "stateValidation", ms: performance.now() - tVal, label: candidate.id, ok: false });
           return { matched: false, skillId: candidate.id, blockedReason: "browser_held_by_human", totalMs: Math.round(performance.now() - t0) };
@@ -307,9 +328,12 @@ export class HotPathEngine {
         const pageLines = (r.text || "").split(/\r?\n/);
         const titleLine = pageLines.find((l) => l.startsWith("Page: "))?.slice(6).trim();
         const addrLine = r.final_url || pageLines.find((l) => l.startsWith("Address: "))?.slice(9).trim() || parsedUrl.href;
-        outputText = titleLine
-          ? `Page: ${titleLine}\nAddress: ${addrLine}`
-          : `Address: ${addrLine}`;
+        outputText =
+          candidate.kind === "browser_search"
+            ? `تم تنفيذ البحث وفتح صفحة النتائج في المتصفح (الصفحة مفتوحة أمامك الآن):\n${titleLine ? `Page: ${titleLine}\n` : ""}Address: ${addrLine}`
+            : titleLine
+              ? `Page: ${titleLine}\nAddress: ${addrLine}`
+              : `Address: ${addrLine}`;
       } else {
         return { matched: false, skillId: candidate.id, blockedReason: "unsupported_kind", totalMs: Math.round(performance.now() - t0) };
       }
