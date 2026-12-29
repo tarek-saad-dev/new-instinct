@@ -18,6 +18,10 @@ export interface MemoryScope {
   userId?: string;
   projectId?: string;
   conversationKey?: string;
+  /** W7 Workforce scopes (strictly isolated via canonical userId namespaces). */
+  departmentId?: string;
+  employeeId?: string;
+  customerId?: string;
 }
 
 export interface ScopedMemoryEntry {
@@ -139,12 +143,54 @@ export class ScopedMemoryStore {
   private normScope(scope: MemoryScope) {
     const businessId = scope.businessId.trim();
     if (!businessId) throw new Error("businessId is required for scoped memory");
+    let userId = scope.userId?.trim() || "owner";
+    if (scope.customerId?.trim()) userId = `customer:${scope.customerId.trim()}`;
+    else if (scope.employeeId?.trim()) userId = `employee:${scope.employeeId.trim()}`;
+    else if (scope.departmentId?.trim()) userId = `department:${scope.departmentId.trim()}`;
     return {
       businessId,
-      userId: scope.userId?.trim() || "owner",
+      userId,
       projectId: scope.projectId?.trim() || "default",
       conversationKey: scope.conversationKey?.trim() || "*",
     };
+  }
+
+  /**
+   * W7 — Authorized Workforce & Customer Memory Retrieval.
+   * Strictly enforces tenant and customer boundaries:
+   * - External customer context ONLY sees that customer's own records inside that businessId.
+   * - Employee context sees business + department + employee + project knowledge inside that businessId.
+   */
+  listAuthorizedContext(input: {
+    businessId: string;
+    departmentId?: string;
+    employeeId?: string;
+    projectId?: string;
+    customerId?: string;
+  }): ScopedMemoryEntry[] {
+    if (input.customerId?.trim()) {
+      // Strict isolation: external customer NEVER receives owner/department/employee/other-customer memory!
+      return this.listActive({
+        businessId: input.businessId,
+        customerId: input.customerId.trim(),
+        ...(input.projectId ? { projectId: input.projectId } : {}),
+      });
+    }
+    const out: ScopedMemoryEntry[] = [];
+    const seen = new Set<number>();
+    const pushAll = (entries: ScopedMemoryEntry[]) => {
+      for (const e of entries) {
+        if (!seen.has(e.id)) {
+          seen.add(e.id);
+          out.push(e);
+        }
+      }
+    };
+    pushAll(this.listActive({ businessId: input.businessId }));
+    if (input.departmentId) pushAll(this.listActive({ businessId: input.businessId, departmentId: input.departmentId }));
+    if (input.employeeId) pushAll(this.listActive({ businessId: input.businessId, employeeId: input.employeeId }));
+    if (input.projectId) pushAll(this.listActive({ businessId: input.businessId, projectId: input.projectId }));
+    return out;
   }
 
   private mapRow(r: Record<string, any>): ScopedMemoryEntry {
