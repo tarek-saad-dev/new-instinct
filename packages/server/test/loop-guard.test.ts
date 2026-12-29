@@ -187,4 +187,38 @@ describe("LoopGuard (Repetition, Visual-Stagnation & Runaway Circuit Breaker)", 
     // Using `pc` UI automation itself remains completely open!
     expect(guard.checkBeforeTool(key, "pc", { action: "screenshot" })).toBeUndefined();
   });
+
+  it("excludes paused wait time (owner hold / mailbox_wait_otp) from maxWallMs and exposes isBudgetExhausted()", () => {
+    let clock = 5_000_000;
+    const guard = new LoopGuard(undefined, { now: () => clock });
+    const key = "chat:wait-pause";
+    guard.beginTurn(key, { softToolCalls: 20, maxToolCalls: 25, softWallMs: 30_000, maxWallMs: 60_000 });
+
+    // 10s of active work
+    clock += 10_000;
+    expect(guard.isBudgetExhausted(key)).toBe(false);
+    expect(guard.checkBeforeTool(key, "browser_open", { url: "https://muse.ai" })).toBeUndefined();
+
+    // 120s of owner wait (would exceed 60s maxWallMs if not paused!)
+    guard.pauseTimer(key);
+    clock += 120_000;
+    guard.resumeTimer(key);
+    expect(guard.isBudgetExhausted(key)).toBe(false);
+    expect(guard.checkBeforeTool(key, "browser_read", {})).toBeUndefined();
+
+    // 45s of automatic mailbox_wait_otp wait (auto-paused by checkBeforeTool, auto-resumed by inspectAfterTool)
+    expect(guard.checkBeforeTool(key, "mailbox_wait_otp", { email: "test@sharklasers.com" })).toBeUndefined();
+    clock += 45_000;
+    guard.inspectAfterTool(key, "mailbox_wait_otp", { email: "test@sharklasers.com" }, false, [
+      { type: "text", text: '{"found":false,"failedProvider":"guerrillamail"}' },
+    ]);
+    // Effective active time is still only ~10s, well below 60s maxWallMs!
+    expect(guard.isBudgetExhausted(key)).toBe(false);
+    expect(guard.checkBeforeTool(key, "mailbox_create", { excludeProviders: ["guerrillamail"] })).toBeUndefined();
+
+    // Once active time actually crosses 60s, isBudgetExhausted flips to true so Brain review accepts instead of deadlocking
+    clock += 55_000;
+    expect(guard.isBudgetExhausted(key)).toBe(true);
+    expect(guard.checkBeforeTool(key, "browser_read", {})).toContain("[LoopGuard HARD STOP]");
+  });
 });

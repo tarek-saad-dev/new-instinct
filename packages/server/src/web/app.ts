@@ -244,6 +244,8 @@ export function createWebApp(deps: WebDeps) {
     return Boolean(t && t !== "off");
   };
   const adaptiveReview = async (key: string, said: string, declared?: string) => {
+    // NEVER force another turn if LoopGuard has already exhausted or hard-stopped this turn!
+    if (loopGuard.isBudgetExhausted(key)) return { kind: "accept" as const };
     const cls = taskLevels.get(key);
     const asks = /[?؟]/.test(said);
     if (!hasExplicitThinker()) {
@@ -651,7 +653,13 @@ export function createWebApp(deps: WebDeps) {
     const answer = waits.wait(key, info, Math.min(waitMs, Number.isFinite(expires) ? Math.max(1000, expires) : waitMs), signal);
     if (id) tasks.pause(id, info.kind, text);
     else chat.add("agent", text);
-    const o = await answer;
+    loopGuard.pauseTimer(key);
+    let o: Outcome;
+    try {
+      o = await answer;
+    } finally {
+      loopGuard.resumeTimer(key);
+    }
     clearInterval(keep);
     if (id && o.kind !== "timeout" && o.kind !== "aborted") tasks.unpause(id, o.kind === "message" ? o.text : o.kind === "done" ? "✓" : o.kind === "failed" ? "✗" : undefined);
     return o;
