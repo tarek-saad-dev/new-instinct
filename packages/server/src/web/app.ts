@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import type { Duplex } from "node:stream";
+import { Readable, type Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { DesktopLease, Handoff, Phone, SelfHostedDesktop } from "@open-instinct/computer";
 import { desktopdToolResult } from "@open-instinct/computer";
@@ -856,6 +856,40 @@ export function createWebApp(deps: WebDeps) {
     const signedIn = auth.authenticated(req);
     if (method === "GET" && p === "/api/me") return json(res, 200, { setup: !auth.configured(), signedIn, open: env.INSTINCT_NO_LOGIN === "1", name: deps.config.agent.name });
 
+    // Streaming binary asset upload (O(1) RAM for large media 5MB–1GB; bypasses JSON BODY_LIMIT)
+    if (signedIn && method === "POST" && p === "/api/assets/upload") {
+      if (req.headers["x-instinct-web"] !== "1") return json(res, 403, { error: "missing header" });
+      try {
+        const rawName = decodeURIComponent(String(req.headers["x-asset-name"] || url.searchParams.get("name") || "upload.bin"));
+        const projectId = String(req.headers["x-project-id"] || url.searchParams.get("projectId") || chat.projectId || "general");
+        const pr = projects.getProject(projectId);
+        const businessId = String(req.headers["x-business-id"] || url.searchParams.get("businessId") || pr?.businessId || chat.businessId || "personal");
+        const folderPath = decodeURIComponent(String(req.headers["x-folder-path"] || url.searchParams.get("folderPath") || "/"));
+        const assetClass = (String(req.headers["x-asset-class"] || url.searchParams.get("assetClass") || "deliverable") as AssetClass);
+        const approve = String(req.headers["x-asset-approve"] || url.searchParams.get("approve") || "") === "true";
+        const expectedBytes = Number(req.headers["content-length"] || 0) || undefined;
+        const mimeType = String(req.headers["content-type"] || "") || undefined;
+        const saved = await assetVault.saveAssetFromStream({
+          businessId,
+          projectId,
+          name: rawName,
+          folderPath,
+          mimeType,
+          assetClass,
+          backendId: pr?.defaultBackendId || "local-vault",
+          stream: req,
+          expectedBytes,
+          approve,
+          createdBy: "owner",
+        });
+        projects.recordEvent(projectId, "asset_saved", `تم رفع ملف: ${saved.asset.name} (v${saved.revision.versionNum})`, { assetId: saved.asset.id, revisionId: saved.revision.id }, "owner");
+        gdrive.enqueueRevision(saved.revision.id);
+        return json(res, 200, { ok: true, ...saved });
+      } catch (err) {
+        return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
     let body: Record<string, any> = {};
     if (method !== "GET") {
       // A custom header cannot be sent cross-site without a preflight, which is never answered.
@@ -1020,15 +1054,35 @@ export function createWebApp(deps: WebDeps) {
             if (!revId) return json(res, 404, { error: "revision not found" });
             const rev = assetVault.getRevision(revId);
             if (!rev) return json(res, 404, { error: "revision not found" });
-            // Transparent Cold -> Hot hydration from Google Drive if blob was evicted from local cache
+            const rangeHeader = req.headers.range;
+            // Smart Streaming: if cold on Drive AND client sent HTTP Range, proxy Range straight from Drive (0 full download!)
             if (!assetVault.getBackend(rev.backendId).exists(rev.storageKey) && rev.remoteFileId) {
+              if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+                try {
+                  const upstream = await gdrive.proxyRemoteRange(rev, rangeHeader);
+                  if (upstream.ok && upstream.body) {
+                    res.writeHead(upstream.status, {
+                      "content-type": rev.mimeType,
+                      ...(upstream.headers.get("content-length") ? { "content-length": upstream.headers.get("content-length")! } : {}),
+                      ...(upstream.headers.get("content-range") ? { "content-range": upstream.headers.get("content-range")! } : {}),
+                      "accept-ranges": "bytes",
+                      "etag": `"${rev.sha256}"`,
+                      "x-instinct-cache": "cold-range-stream",
+                      "x-content-type-options": "nosniff",
+                    });
+                    Readable.fromWeb(upstream.body as any).pipe(res);
+                    return true;
+                  }
+                } catch {
+                  /* fallback to local streaming hydration */
+                }
+              }
               try {
-                await gdrive.hydrateRevision(rev);
+                await gdrive.hydrateRevisionToLocal(rev);
               } catch (err) {
                 return json(res, 502, { error: err instanceof Error ? err.message : "Drive hydration failed" });
               }
             }
-            const rangeHeader = req.headers.range;
             if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
               const [sStr, eStr] = rangeHeader.replace("bytes=", "").split("-");
               const start = sStr ? Number(sStr) : 0;
@@ -1579,12 +1633,25 @@ export function createWebApp(deps: WebDeps) {
               verify: body.verify !== false,
               ...(str(body.label) ? { label: str(body.label) } : {}),
             });
-            return json(res, 200, result);
+            let remoteBackup: Record<string, unknown> | null = null;
+            if (body.uploadToDrive !== false && gdrive.getDefaultAccount()) {
+              try {
+                remoteBackup = await gdrive.uploadBackupToDrive(result.path, result.filename);
+              } catch (err) {
+                remoteBackup = { ok: false, error: err instanceof Error ? err.message : String(err) };
+              }
+            }
+            return json(res, 200, { ...result, remoteBackup });
           }
           if (parts[1] === "backups" && parts[2] && parts[3] === "verify") {
             const fullPath = backups.resolveBackupPath(decodeURIComponent(parts[2]));
             if (!fullPath) return json(res, 404, { error: "backup not found" });
             return json(res, 200, backups.verifyBackup(fullPath));
+          }
+          if (parts[1] === "backups" && parts[2] && parts[3] === "verify-remote") {
+            const fname = decodeURIComponent(parts[2]);
+            const vRes = await gdrive.verifyRemoteBackupRestore(fname, backups);
+            return json(res, vRes.ok ? 200 : 400, vRes);
           }
           return json(res, 404, { error: "not found" });
         }

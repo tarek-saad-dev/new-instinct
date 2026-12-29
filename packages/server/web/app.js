@@ -731,16 +731,22 @@ function drawLibrary() {
   const upFile = h("input", { type: "file", hidden: true, onchange: async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const b64 = String(reader.result || "").split(",")[1] || "";
-        await api("assets", { name: f.name, base64: b64, mimeType: f.type || undefined, projectId: S.chat.projectId, approve: true });
-        toast(`اتحفظ الملف: ${f.name}`);
-        await loadLibraryData(); drawLibrary();
-      } catch (err) { toast(`فشل الرفع: ${err.message}`); }
-    };
-    reader.readAsDataURL(f);
+    try {
+      toast(`جاري رفع ${f.name} (${fmtBytes(f.size)})…`);
+      const res = await fetch(`/api/assets/upload?name=${encodeURIComponent(f.name)}&projectId=${encodeURIComponent(S.chat.projectId || "general")}&approve=true`, {
+        method: "POST",
+        headers: {
+          "x-instinct-web": "1",
+          "content-type": f.type || "application/octet-stream",
+        },
+        body: f,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      toast(`✅ اتحفظ الملف: ${f.name} (${fmtBytes(f.size)})`);
+      await loadLibraryData(); drawLibrary();
+    } catch (err) { toast(`فشل الرفع: ${err.message}`); }
+    e.target.value = "";
   } });
 
   const syncBadge = (s) => s === "synced" ? "🟢 متزامن" : s === "pending_upload" ? "🟡 جاري الرفع" : s === "sync_failed" ? "🔴 فشل الرفع" : "💾 محلي";
@@ -752,11 +758,12 @@ function drawLibrary() {
         h("h3", { style: "margin:0" }, "لوحة التخزين (Storage Dashboard)"),
         h("span", { class: "space" }),
         h("button", { type: "button", class: "quiet", onclick: async () => { await loadLibraryData(); drawLibrary(); toast("تم التحديث"); } }, "تحديث"),
-        h("button", { type: "button", class: "quiet", onclick: act(async () => { const r = await api("storage/cleanup", { maxAgeHours: 24 }); toast(`اتنظف ${r.removedAssets} ملف مؤقت (${fmtBytes(r.freedBytes)})`); await loadLibraryData(); drawLibrary(); }) }, "تنظيف المؤقت الآمن")),
+        h("button", { type: "button", class: "quiet", onclick: act(async () => { const r = await api("storage/cleanup", { maxAgeHours: 24 }); toast(`اتنظف ${r.removedAssets} ملف مؤقت (${fmtBytes(r.freedBytes)})`); await loadLibraryData(); drawLibrary(); }) }, "تنظيف المؤقت الآمن"),
+        h("button", { type: "button", class: "quiet", onclick: act(async () => { const r = await api("gdrive/evict-cache", { targetMaxBytes: 0 }); toast(`☁️ تم تفريغ ${r.evictedBlobs} ملف متزامن من الكاش (${fmtBytes(r.freedBytes)})`); await loadLibraryData(); drawLibrary(); }) }, "تفريغ الكاش المتزامن")),
       h("div", { class: "row", style: "margin-top:10px;gap:10px;flex-wrap:wrap" },
         disk && h("span", { class: `chip${disk.pressure !== "ok" ? " warn" : ""}` }, `💿 VPS Disk: ${fmtBytes(disk.freeBytes)} فاضي (${disk.usedPct}% مستخدم)`),
-        h("span", { class: "chip" }, `📦 الملفات: ${st.totalAssets || 0} (${st.totalRevisions || 0} إصدار)`),
-        h("span", { class: "chip" }, `💾 الكاش المحلي: ${fmtBytes(st.physicalBytes || 0)} (توفير Dedup: ${fmtBytes(st.dedupSavedBytes || 0)})`),
+        h("span", { class: "chip" }, `📦 الملفات: ${st.totalAssets || 0} (${st.verifiedRemoteAssets || 0} على Drive · ${st.unsyncedAssets || 0} غير متزامن)`),
+        h("span", { class: "chip" }, `💾 الكاش المحلي: ${fmtBytes(st.physicalBytes || 0)} (قابل للتحرير: ${fmtBytes(gd.cache?.evictableBytes || 0)})`),
         h("span", { class: "chip" }, `☁️ طابور الرفع: ${gd.queue.pending} معلق · ${gd.queue.failed} فاشل · ${gd.queue.done} مكتمل`))),
 
     // 2. Google Drive 5TB Connection Panel
@@ -781,6 +788,7 @@ function drawLibrary() {
             h("span", { class: "chip", dir: "ltr" }, `${fmtBytes(a.quotaUsedBytes)} / ${fmtBytes(a.quotaTotalBytes)}`),
             h("span", { class: "space" }),
             h("button", { type: "button", class: "quiet", onclick: act(async () => { await api("gdrive/sync", {}); await loadLibraryData(); drawLibrary(); }, "تمت المزامنة") }, "مزامنة الآن"),
+            h("button", { type: "button", class: "quiet", onclick: act(async () => { const r = await api(`gdrive/accounts/${a.id}/poll-changes`, {}); toast(`🔍 تم فحص Drive: ${r.processed} تغيير (${r.renamed} إعادة تسمية · ${r.conflicts} تعارض)`); await loadLibraryData(); drawLibrary(); }) }, "فحص تغييرات Drive"),
             gd.queue.failed > 0 && h("button", { type: "button", class: "quiet", onclick: act(async () => { await api("gdrive/retry-failed", {}); await loadLibraryData(); drawLibrary(); }, "جاري إعادة المحاولة") }, "إعادة الفاشل"),
             h("button", { type: "button", class: "quiet bad", onclick: act(async () => { await api(`gdrive/accounts/${a.id}/disconnect`, {}); await loadLibraryData(); drawLibrary(); }, "تم الفصل") }, "فصل")))
         : [h("p", { class: "hint", style: "margin:8px 0" }, "اربط حساب Google Drive (5TB) عشان الملفات والصور والفيديوهات تترفع تلقائيًا في الخلفية داخل مجلد Instinct Workspace.")]),
@@ -812,11 +820,16 @@ function drawLibrary() {
           }),
         }, "إنشاء نسخة مشفرة + تحقق استعادة")),
       bks.length
-        ? h("ul", { class: "list", style: "margin-top:8px" }, bks.slice(0, 5).map((b) => h("li", { class: "row", style: "padding:6px 0" },
-            h("code", { dir: "ltr" }, b.filename),
-            h("span", { class: "chip" }, fmtBytes(b.sizeBytes)),
-            h("span", { class: "space" }),
-            h("a", { class: "btn", href: `/api/durable/backups/${encodeURIComponent(b.filename)}`, download: b.filename }, "تنزيل لجهازك"))))
+        ? h("ul", { class: "list", style: "margin-top:8px" }, bks.slice(0, 5).map((b) => {
+            const rb = (gd.remoteBackups || []).find((x) => x.filename === b.filename);
+            return h("li", { class: "row", style: "padding:6px 0;gap:6px;flex-wrap:wrap" },
+              h("code", { dir: "ltr" }, b.filename),
+              h("span", { class: "chip" }, fmtBytes(b.sizeBytes)),
+              rb && h("span", { class: "tag done" }, rb.lastRestoreOk ? "☁️ Drive + Restore ✓" : "☁️ مرفوع على Drive"),
+              h("span", { class: "space" }),
+              rb && h("button", { type: "button", class: "quiet", onclick: act(async () => { const r = await api(`durable/backups/${encodeURIComponent(b.filename)}/verify-remote`, {}); toast(r.ok ? `✅ تم تنزيل النسخة من Drive والتحقق من استعادتها (integrity=${r.integrityCheck}, fk=${r.foreignKeyErrors})` : `❌ فشل التحقق: ${r.error || "failed"}`, 8000); await loadLibraryData(); drawLibrary(); }) }, "تحقق الاستعادة من Drive"),
+              h("a", { class: "btn", href: `/api/durable/backups/${encodeURIComponent(b.filename)}`, download: b.filename }, "تنزيل لجهازك"));
+          }))
         : h("p", { class: "hint", style: "margin-top:8px" }, "مفيش نسخ احتياطية محفوظة لسه. دوس «إنشاء نسخة مشفرة + تحقق استعادة».")),
 
     // 4. Asset Library Explorer

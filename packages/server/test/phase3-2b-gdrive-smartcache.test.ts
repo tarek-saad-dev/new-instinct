@@ -3,9 +3,11 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { StateDir } from "@open-instinct/core";
 import { DurableStore } from "../src/web/durable-store.js";
+import { BackupManager } from "../src/web/backup-manager.js";
 import { AssetVault } from "../src/web/asset-vault.js";
 import { GoogleDriveManager } from "../src/web/gdrive-storage.js";
 
@@ -107,20 +109,24 @@ async function startMockDriveServer() {
       if (!sess) return jsonOut(404, { error: "session not found" });
       const cr = String(req.headers["content-range"] || "");
       const m = /bytes (\d+)-(\d+)\/(\d+)/.exec(cr);
-      if (!m) return jsonOut(400, { error: "missing content-range" });
-      const start = Number(m[1]);
-      const end = Number(m[2]);
-      const total = Number(m[3]);
-      if (failOnceOnSecondChunk && start > 0) {
-        failOnceOnSecondChunk = false;
-        return jsonOut(503, { error: "simulated network interruption" });
-      }
-      sess.chunks.push(bodyBuf);
-      sess.received = end + 1;
-      if (sess.received < total) {
-        res.writeHead(308, { range: `bytes=0-${end}` });
-        res.end();
-        return;
+      if (m) {
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const total = Number(m[3]);
+        if (failOnceOnSecondChunk && start > 0) {
+          failOnceOnSecondChunk = false;
+          return jsonOut(503, { error: "simulated network interruption" });
+        }
+        sess.chunks.push(bodyBuf);
+        sess.received = end + 1;
+        if (sess.received < total) {
+          res.writeHead(308, { range: `bytes=0-${end}` });
+          res.end();
+          return;
+        }
+      } else {
+        sess.chunks.push(bodyBuf);
+        sess.received = bodyBuf.length;
       }
       const full = Buffer.concat(sess.chunks);
       const md5 = crypto.createHash("md5").update(full).digest("hex");
@@ -132,6 +138,20 @@ async function startMockDriveServer() {
       const fid = url.pathname.split("/").pop()!;
       const f = files.get(fid);
       if (!f) return jsonOut(404, { error: "file not found" });
+      const range = String(req.headers.range || "");
+      const rm = /bytes=(\d+)-(\d*)/.exec(range);
+      if (rm) {
+        const start = Number(rm[1]);
+        const end = rm[2] ? Math.min(f.data.length - 1, Number(rm[2])) : f.data.length - 1;
+        const slice = f.data.subarray(start, end + 1);
+        res.writeHead(206, {
+          "content-type": "application/octet-stream",
+          "content-length": String(slice.length),
+          "content-range": `bytes ${start}-${end}/${f.data.length}`,
+        });
+        res.end(slice);
+        return;
+      }
       res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(f.data.length) });
       res.end(f.data);
       return;
@@ -271,4 +291,71 @@ describe("Phase 3.2B — Google Drive 5TB Adapter, Resumable Uploads, Smart Cach
       durable.close();
     }
   });
+
+  it("streams a 6MB file in bounded RAM, proxies cold Range requests from Drive, and verifies encrypted Drive backup restore", async () => {
+    const mock = await startMockDriveServer();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "instinct-p32c-"));
+    tempDirs.push(dir);
+    const state = new StateDir(dir);
+    const durable = new DurableStore(state);
+    const backups = new BackupManager(durable, dir, { passphrase: "p32c-backup-passphrase-strong!!" });
+    const vault = new AssetVault(durable, dir);
+    const drive = new GoogleDriveManager(durable, vault, dir, {
+      endpoints: { ...mock.endpoints, chunkBytes: 1024 * 1024 },
+    });
+
+    try {
+      drive.saveOAuthConfig({ clientId: "c", clientSecret: "s", redirectUri: "http://localhost/cb" });
+      const { state: st } = drive.buildAuthUrl();
+      await drive.completeOAuthCallback("code-1", st);
+
+      // 1. Stream 6MB binary file into vault (O(1) RAM)
+      const bigBuf = crypto.randomBytes(6 * 1024 * 1024);
+      const bigSha = crypto.createHash("sha256").update(bigBuf).digest("hex");
+      const saved = await vault.saveAssetFromStream({
+        businessId: "cut",
+        projectId: "cut-marketing",
+        name: "promo-6mb.mp4",
+        mimeType: "video/mp4",
+        stream: Readable.from([bigBuf]),
+        expectedBytes: bigBuf.length,
+        approve: true,
+      });
+      expect(saved.revision.sha256).toBe(bigSha);
+      expect(saved.revision.sizeBytes).toBe(6 * 1024 * 1024);
+
+      // 2. Upload to Drive in 1MB chunks & evict local copy
+      drive.enqueueRevision(saved.revision.id);
+      const syncRes = await drive.processSyncQueue(5);
+      expect(syncRes.succeeded).toBe(1);
+      const syncedRev = vault.getRevision(saved.revision.id)!;
+      const ev = drive.evictLocalCache(0);
+      expect(ev.evictedBlobs).toBe(1);
+      expect(vault.getBackend("local-vault").exists(syncedRev.storageKey)).toBe(false);
+
+      // 3. Smart Streaming: proxy 1KB Range directly from Drive WITHOUT hydrating the 6MB file!
+      const rangeRes = await drive.proxyRemoteRange(syncedRev, "bytes=1024-2047");
+      expect(rangeRes.status).toBe(206);
+      const slice = Buffer.from(await rangeRes.arrayBuffer());
+      expect(slice.equals(bigBuf.subarray(1024, 2048))).toBe(true);
+      expect(vault.getBackend("local-vault").exists(syncedRev.storageKey)).toBe(false);
+
+      // 4. Encrypted backup -> upload to Instinct Workspace/Backups -> download & isolated restore verify!
+      const bkp = backups.createBackup({ verify: true, label: "p32c-drive" });
+      const upBkp = await drive.uploadBackupToDrive(bkp.path, bkp.filename);
+      expect(upBkp?.ok).toBe(true);
+      expect(upBkp?.remoteFileId).toBeTruthy();
+
+      const remoteVerify = await drive.verifyRemoteBackupRestore(bkp.filename, backups);
+      expect(remoteVerify.ok).toBe(true);
+      expect(remoteVerify.integrityCheck).toBe("ok");
+      expect(remoteVerify.foreignKeyErrors).toBe(0);
+      expect(remoteVerify.parityMatch).toBe(true);
+      expect(drive.summary().remoteBackups[0]?.lastRestoreOk).toBe(true);
+    } finally {
+      drive.stop();
+      backups.close();
+      durable.close();
+    }
+  }, 15_000);
 });
