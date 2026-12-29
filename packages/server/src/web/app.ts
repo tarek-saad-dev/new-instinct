@@ -56,6 +56,8 @@ import {
 } from "./goal-contract.js";
 import { WorkforceRegistry, type AutonomyLevel, type EmployeeAvailability } from "./workforce-registry.js";
 import { WorkforceOrchestrator } from "./workforce-orchestrator.js";
+import { WorkforceComms, type WorkforceMessageType } from "./workforce-comms.js";
+import { CapabilityRouter } from "./capability-router.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -143,10 +145,26 @@ export function createWebApp(deps: WebDeps) {
   const subtasks = new SubtaskStore(durable);
   const vault = new AccountVault(state, durable);
   const workforceRegistry = new WorkforceRegistry(durable);
+  const workforceComms = new WorkforceComms(durable, workforceRegistry);
+  const capabilityRouter = new CapabilityRouter();
   const workforceOrchestrator = new WorkforceOrchestrator({
     store: durable,
     registry: workforceRegistry,
     assetVault,
+    onEvent: (ev) => {
+      workforceComms.postMessage({
+        messageType: ev.type,
+        fromEmployeeId: ev.fromEmployeeId,
+        toEmployeeId: ev.toEmployeeId ?? null,
+        departmentId: ev.departmentId,
+        projectId: ev.projectId,
+        businessId: ev.businessId,
+        runId: ev.runId,
+        taskId: ev.taskId ?? null,
+        body: ev.body,
+        assetIds: ev.assetIds,
+      });
+    },
   });
   const live = new LiveActivityTracker();
   const loopGuard = new LoopGuard(profiler, {
@@ -1746,6 +1764,43 @@ export function createWebApp(deps: WebDeps) {
               runs: workforceOrchestrator.listRuns({ ...(businessId ? { businessId } : {}), ...(projectId ? { projectId } : {}), limit: 30 }),
             });
           }
+          if (sub === "channels") {
+            return json(res, 200, {
+              channels: workforceComms.listChannels({ ...(businessId ? { businessId } : {}), ...(projectId ? { projectId } : {}) }),
+            });
+          }
+          if (sub === "messages") {
+            return json(res, 200, {
+              messages: workforceComms.listMessages({
+                ...(url.searchParams.get("channelId") ? { channelId: url.searchParams.get("channelId")! } : {}),
+                ...(url.searchParams.get("employeeId") ? { employeeId: url.searchParams.get("employeeId")! } : {}),
+                ...(url.searchParams.get("taskId") ? { taskId: url.searchParams.get("taskId")! } : {}),
+                ...(url.searchParams.get("runId") ? { runId: url.searchParams.get("runId")! } : {}),
+                limit: Number(url.searchParams.get("limit") || 80),
+              }),
+            });
+          }
+          if (sub === "resources") {
+            const gd = gdrive.summary();
+            const activeDrive = gd.accounts.find((a) => a.status === "connected");
+            const gmails = vault.listMailboxes().filter((m) => m.provider === "owner");
+            const audit = capabilityRouter.auditAll({
+              env,
+              hubModelCount: hub.models().length,
+              hubModelNames: hub.models().map((m) => m.name),
+              googleDriveConnected: Boolean(activeDrive),
+              googleDriveQuotaText:
+                activeDrive?.quotaTotalBytes
+                  ? `${(Number(activeDrive.quotaUsedBytes || 0) / (1024 ** 3)).toFixed(2)} GB / ${(Number(activeDrive.quotaTotalBytes) / (1024 ** 4)).toFixed(2)} TB`
+                  : undefined,
+              desktopAvailable: Boolean(desktop),
+              gmailPoolCount: gmails.length,
+              gmailVerifiedCount: gmails.filter((g) => g.chromeVerified || g.imapVerified).length,
+              mcpConnectedCount: mcp.list().filter((s) => s.status === "connected").length,
+              whatsappConnected: Boolean(env.WHATSAPP_ENABLED === "1"),
+            });
+            return json(res, 200, { connectors: audit });
+          }
           return json(res, 404, { error: "not found" });
         }
         case "POST workforce": {
@@ -1824,6 +1879,27 @@ export function createWebApp(deps: WebDeps) {
               const updated = workforceOrchestrator.requestRevision(id, fb, "owner");
               return updated ? json(res, 200, { ok: true, task: updated }) : json(res, 404, { error: "task not found" });
             }
+          }
+          if (sub === "messages") {
+            if (id && action === "read") {
+              workforceComms.markRead(id, str(body.readerId) || "owner");
+              return json(res, 200, { ok: true });
+            }
+            const resMsg = workforceComms.postMessage({
+              channelId: str(body.channelId) || undefined,
+              departmentId: str(body.departmentId) || undefined,
+              projectId: str(body.projectId) || undefined,
+              messageType: (str(body.messageType) || "announcement") as WorkforceMessageType,
+              fromEmployeeId: str(body.fromEmployeeId) || "owner",
+              toEmployeeId: str(body.toEmployeeId) || null,
+              businessId: str(body.businessId) || "default",
+              runId: str(body.runId) || null,
+              taskId: str(body.taskId) || null,
+              body: str(body.body),
+              assetIds: Array.isArray(body.assetIds) ? body.assetIds.map(String) : [],
+              mentions: Array.isArray(body.mentions) ? body.mentions.map(String) : [],
+            });
+            return json(res, 200, { ok: resMsg.sent, ...resMsg });
           }
           return json(res, 404, { error: "not found" });
         }
@@ -2421,7 +2497,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, workforceRegistry, workforceOrchestrator, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, goalContractGuidance, recordGoalTool, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, workforceRegistry, workforceComms, capabilityRouter, workforceOrchestrator, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, goalContractGuidance, recordGoalTool, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });
