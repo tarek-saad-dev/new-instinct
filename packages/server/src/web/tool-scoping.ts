@@ -9,6 +9,7 @@
  *    DOM text is already present and the user's intent does not require visual inspection.
  */
 import type { StreamFn } from "@earendil-works/pi-agent-core";
+import { extractGoalContract } from "./goal-contract.js";
 
 export type ToolScopeDomain =
   | "text_only"
@@ -152,8 +153,8 @@ export function scopeSystemPrompt(promptText: string, domains: readonly ToolScop
     if (idx === 0) return true; // ALWAYS keep preamble (identity, core security, safety boundaries)
     const header = section.trimStart().split(/\r?\n/, 1)[0] || "";
 
-    // ALWAYS keep critical safety, timing, plan, location, identity, scoped memory, and approval headings
-    if (/^#{1,2}\s+(Now|Plan|Where to work|Autonomous Multi-Surface|Confirmations are off|The dashboard|Approvals|Security|Trust|Policy|Rules|Canonical Identity|Scoped Memory)/i.test(header)) {
+    // ALWAYS keep critical safety, timing, plan, goal contract, location, identity, scoped memory, and approval headings
+    if (/^#{1,2}\s+(Now|Plan|Goal Contract|Where to work|Autonomous Multi-Surface|Confirmations are off|The dashboard|Approvals|Security|Trust|Policy|Rules|Canonical Identity|Scoped Memory)/i.test(header)) {
       return true;
     }
     if (/^#{1,2}\s+Autonomous Sign-In/i.test(header)) return has("browser");
@@ -399,14 +400,25 @@ export function selectScopedTools<T extends { name: string }>(
   const cleanIntent = recentIntent.replace(/\[This is background task[\s\S]*?\]/g, "");
   const pcIsOpenInPrompt = /Autonomous Multi-Surface Problem Solving|the owner's own computer \([^)]*ONLINE\)/i.test(systemText) && !/Closed tools:[^\n]*\bpc\b/i.test(systemText);
 
+  const goalContract = extractGoalContract(cleanIntent);
+  const blockShellOnBrowserTask =
+    !goalContract.allowShell &&
+    (goalContract.intent === "media_generation" ||
+      goalContract.intent === "media_export" ||
+      goalContract.intent === "browser_search" ||
+      goalContract.intent === "account_auth");
+
   if (tools.length <= 8 || BROAD_RE.test(cleanIntent)) {
+    const allowed = blockShellOnBrowserTask
+      ? tools.filter((t) => t.name !== "bash" && t.name !== "write" && t.name !== "edit")
+      : [...tools];
     return {
-      tools: [...tools],
+      tools: allowed,
       decision: {
         domains: ["broad"],
         originalCount: tools.length,
-        scopedCount: tools.length,
-        keptNames: tools.map((t) => t.name),
+        scopedCount: allowed.length,
+        keptNames: allowed.map((t) => t.name),
         visionRequirement: "VISION_NONE",
         visionReason: "no_image",
       },
@@ -447,6 +459,9 @@ export function selectScopedTools<T extends { name: string }>(
   }
 
   const kept = tools.filter((t) => {
+    if (blockShellOnBrowserTask && (t.name === "bash" || t.name === "write" || t.name === "edit")) {
+      return false;
+    }
     if (CORE_ALWAYS.has(t.name) || usedInHistory.has(t.name)) return true;
     if (isBackgroundTask && TASK_ONLY_TOOLS.has(t.name)) return true;
     for (const d of DOMAIN_PATTERNS) {

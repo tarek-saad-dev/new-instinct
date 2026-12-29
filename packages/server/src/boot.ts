@@ -539,6 +539,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
                 });
               }
             }
+            web!.recordGoalTool(key, tool, args, summaryText, isError);
             const guardHint = web!.loopGuard.inspectAfterTool(key, tool, args, isError, content);
             web!.live.finishTool(key, tool, args, isError, summaryText);
             if (guardHint) {
@@ -558,7 +559,7 @@ export async function boot(baseEnv: NodeJS.ProcessEnv, opts: BootOptions = {}): 
     getApiKey: keyFor,
     // Core cannot import the network package; the server bridges OIP and the network guidance.
     describeData: describeDataPart,
-    promptExtra: (principal, channel, key) => [...promptExtraFor(principal, channel), ...(web && principal.tier === "owner" ? [...[web.brain.section(key)].filter((p): p is string => Boolean(p)), web.identityGuidance(key), web.whereToWork(key), web.authGuidance(), web.modelGuidance(), ...web.autoGuidance()] : [])],
+    promptExtra: (principal, channel, key) => [...promptExtraFor(principal, channel), ...(web && principal.tier === "owner" ? [...[web.brain.section(key), web.goalContractGuidance(key)].filter((p): p is string => Boolean(p)), web.identityGuidance(key), web.whereToWork(key), web.authGuidance(), web.modelGuidance(), ...web.autoGuidance()] : [])],
     setupSummary: () =>
       setupSummaryFor({
         inkbox: inkbox ? { handle: inkbox.handle } : undefined,
