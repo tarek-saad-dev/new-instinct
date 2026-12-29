@@ -728,15 +728,20 @@ export class GoogleDriveManager {
 
   /**
    * Processes due items in the durable sync queue using Google Drive's official
-   * resumable upload protocol (`uploadType=resumable`), preserving byte offset across interruptions.
+   * upload protocols (`uploadType=multipart` for <= chunkBytes, `uploadType=resumable` for larger files).
    */
-  async processSyncQueue(maxItems = 5): Promise<{ processed: number; succeeded: number; failed: number }> {
+  async processSyncQueue(maxItems = 5, opts: { force?: boolean } = {}): Promise<{ processed: number; succeeded: number; failed: number }> {
     if (this.syncing) return { processed: 0, succeeded: 0, failed: 0 };
     this.syncing = true;
     let processed = 0;
     let succeeded = 0;
     let failed = 0;
     try {
+      if (opts.force) {
+        this.durable.db
+          .prepare("UPDATE gdrive_sync_queue SET next_retry_at = NULL, resumable_uri = NULL, bytes_uploaded = 0 WHERE status = 'pending'")
+          .run();
+      }
       const nowIso = new Date().toISOString();
       const due = this.durable.db
         .prepare(`
@@ -757,7 +762,8 @@ export class GoogleDriveManager {
           succeeded += 1;
         } catch (err) {
           failed += 1;
-          const msg = err instanceof Error ? err.message : String(err);
+          const cause = err instanceof Error && (err as any).cause ? ` [cause: ${String((err as any).cause?.code || (err as any).cause?.message || (err as any).cause)}]` : "";
+          const msg = `${err instanceof Error ? err.message : String(err)}${cause}`;
           const nextRetry = item.retryCount + 1;
           const isPermanent = nextRetry >= item.maxRetries;
           const backoffMs = Math.min(30 * 60_000, Math.pow(2, nextRetry) * 5_000);
@@ -770,7 +776,7 @@ export class GoogleDriveManager {
             .run(
               isPermanent ? "failed" : "pending",
               nextRetry,
-              msg.slice(0, 300),
+              msg.slice(0, 400),
               isPermanent ? null : new Date(Date.now() + backoffMs).toISOString(),
               new Date().toISOString(),
               item.id,
@@ -842,19 +848,21 @@ export class GoogleDriveManager {
         .run(sessionUri, new Date().toISOString(), item.id);
     }
 
-    // 2. Upload chunks with exact Content-Range
+    // 2. Upload chunks cleanly (omit manual content-length so Node 22 Undici computes exact length safely)
     let remoteMeta: { id?: string; size?: string; md5Checksum?: string } | null = null;
     while (offset < data.length) {
       const end = Math.min(data.length, offset + this.chunkBytes);
-      const chunk = data.subarray(offset, end);
-      const putRes = await this.authedFetch(item.accountId, sessionUri, {
+      const chunk = Buffer.from(data.subarray(offset, end));
+      const putHeaders: Record<string, string> = {
+        "content-type": rev.mimeType,
+      };
+      if (data.length > this.chunkBytes || offset > 0) {
+        putHeaders["content-range"] = `bytes ${offset}-${end - 1}/${data.length}`;
+      }
+      const putRes = await this.fetchImpl(sessionUri, {
         method: "PUT",
-        headers: {
-          "content-type": rev.mimeType,
-          "content-length": String(chunk.length),
-          "content-range": `bytes ${offset}-${end - 1}/${data.length}`,
-        },
-        body: new Uint8Array(chunk),
+        headers: putHeaders,
+        body: chunk,
       });
 
       if (putRes.status === 308) {
@@ -872,6 +880,12 @@ export class GoogleDriveManager {
         remoteMeta = (await putRes.json()) as { id?: string; size?: string; md5Checksum?: string };
         offset = data.length;
         break;
+      }
+
+      if (putRes.status === 404 || putRes.status === 410) {
+        this.durable.db
+          .prepare("UPDATE gdrive_sync_queue SET resumable_uri = NULL, bytes_uploaded = 0, updated_at = ? WHERE id = ?")
+          .run(new Date().toISOString(), item.id);
       }
 
       throw new Error(`Chunk upload failed at offset ${offset} (${putRes.status}): ${await putRes.text()}`);
