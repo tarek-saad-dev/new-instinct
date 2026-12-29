@@ -54,6 +54,8 @@ import {
   type GoalContract,
   type GoalExecutionEvidence,
 } from "./goal-contract.js";
+import { WorkforceRegistry, type AutonomyLevel, type EmployeeAvailability } from "./workforce-registry.js";
+import { WorkforceOrchestrator } from "./workforce-orchestrator.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -140,6 +142,12 @@ export function createWebApp(deps: WebDeps) {
   const scopedMemory = new ScopedMemoryStore(durable);
   const subtasks = new SubtaskStore(durable);
   const vault = new AccountVault(state, durable);
+  const workforceRegistry = new WorkforceRegistry(durable);
+  const workforceOrchestrator = new WorkforceOrchestrator({
+    store: durable,
+    registry: workforceRegistry,
+    assetVault,
+  });
   const live = new LiveActivityTracker();
   const loopGuard = new LoopGuard(profiler, {
     onHardAbort: (key, reason) => {
@@ -1702,6 +1710,123 @@ export function createWebApp(deps: WebDeps) {
           }
           return json(res, 404, { error: "not found" });
         }
+        case "GET workforce": {
+          const sub = parts[1] || "overview";
+          const businessId = url.searchParams.get("businessId") || undefined;
+          const projectId = url.searchParams.get("projectId") || undefined;
+          const departmentId = url.searchParams.get("departmentId") || undefined;
+          if (sub === "overview") {
+            return json(res, 200, {
+              summary: workforceRegistry.orgSummary(),
+              departments: workforceRegistry.listDepartments(),
+              employees: workforceRegistry.listEmployees({ ...(businessId ? { businessId } : {}), ...(departmentId ? { departmentId } : {}) }),
+              runs: workforceOrchestrator.listRuns({ ...(businessId ? { businessId } : {}), ...(projectId ? { projectId } : {}), limit: 20 }),
+              templates: workforceRegistry.listTemplates(),
+            });
+          }
+          if (sub === "employees") {
+            return json(res, 200, {
+              employees: workforceRegistry.listEmployees({
+                ...(businessId ? { businessId } : {}),
+                ...(projectId ? { projectId } : {}),
+                ...(departmentId ? { departmentId } : {}),
+              }),
+              templates: workforceRegistry.listTemplates(),
+            });
+          }
+          if (sub === "departments") {
+            return json(res, 200, { departments: workforceRegistry.listDepartments(), summary: workforceRegistry.orgSummary() });
+          }
+          if (sub === "runs") {
+            if (parts[2]) {
+              const detail = workforceOrchestrator.getRun(parts[2]);
+              return detail ? json(res, 200, detail) : json(res, 404, { error: "run not found" });
+            }
+            return json(res, 200, {
+              runs: workforceOrchestrator.listRuns({ ...(businessId ? { businessId } : {}), ...(projectId ? { projectId } : {}), limit: 30 }),
+            });
+          }
+          return json(res, 404, { error: "not found" });
+        }
+        case "POST workforce": {
+          const sub = parts[1];
+          const id = parts[2];
+          const action = parts[3];
+          if (sub === "employees") {
+            if (!id) {
+              const created = workforceRegistry.createEmployee({
+                displayName: str(body.displayName) || "AI Specialist",
+                displayNameAr: str(body.displayNameAr) || undefined,
+                templateId: str(body.templateId) || undefined,
+                departmentId: str(body.departmentId) || undefined,
+                managerId: typeof body.managerId === "string" ? body.managerId || null : undefined,
+                jobTitle: str(body.jobTitle) || undefined,
+                jobTitleAr: str(body.jobTitleAr) || undefined,
+                jobDescription: str(body.jobDescription) || undefined,
+                instructions: str(body.instructions) || undefined,
+                autonomyLevel: (str(body.autonomyLevel) || undefined) as AutonomyLevel | undefined,
+                ...(Number.isFinite(Number(body.budgetUsd)) ? { budgetUsd: Number(body.budgetUsd) } : {}),
+                ...(Array.isArray(body.businessIds) ? { businessIds: body.businessIds.map(String) } : {}),
+              });
+              return json(res, 200, { ok: true, employee: created });
+            }
+            if (action === "update" || action === "pause" || action === "resume") {
+              const patch: Record<string, unknown> = {};
+              if (action === "pause") patch.availability = "paused";
+              else if (action === "resume") patch.availability = "available";
+              else {
+                if (typeof body.displayName === "string") patch.displayName = body.displayName;
+                if (typeof body.displayNameAr === "string") patch.displayNameAr = body.displayNameAr;
+                if (typeof body.instructions === "string") patch.instructions = body.instructions;
+                if (typeof body.availability === "string") patch.availability = body.availability as EmployeeAvailability;
+                if (typeof body.autonomyLevel === "string") patch.autonomyLevel = body.autonomyLevel as AutonomyLevel;
+                if (Number.isFinite(Number(body.budgetUsd))) patch.budgetUsd = Number(body.budgetUsd);
+                if (Array.isArray(body.businessIds)) patch.businessIds = body.businessIds.map(String);
+                if (Array.isArray(body.preferredModels)) patch.preferredModels = body.preferredModels.map(String);
+              }
+              const updated = workforceRegistry.updateEmployee(id, patch);
+              return updated ? json(res, 200, { ok: true, employee: updated }) : json(res, 404, { error: "employee not found" });
+            }
+          }
+          if (sub === "runs") {
+            if (!id) {
+              const objective = str(body.objective) || str(body.ownerObjective);
+              if (!objective) return json(res, 400, { error: "objective is required" });
+              const planned = workforceOrchestrator.planObjective({
+                ownerObjective: objective,
+                businessId: str(body.businessId) || "default",
+                projectId: str(body.projectId) || "general",
+                initiatorEmployeeId: str(body.initiatorEmployeeId) || "emp-exec-director",
+                ...(Number.isFinite(Number(body.budgetUsd)) ? { budgetUsd: Number(body.budgetUsd) } : {}),
+                ...(Number.isFinite(Number(body.maxConcurrentWorkers)) ? { maxConcurrentWorkers: Number(body.maxConcurrentWorkers) } : {}),
+              });
+              if (body.autoExecute !== false) {
+                const executed = await workforceOrchestrator.executeRun(planned.run.id);
+                return json(res, 200, { ok: true, ...executed });
+              }
+              return json(res, 200, { ok: true, ...planned });
+            }
+            if (action === "execute" || action === "resume") {
+              const executed = await workforceOrchestrator.executeRun(id);
+              return json(res, 200, { ok: true, ...executed });
+            }
+            if (action === "pause") return json(res, 200, { ok: workforceOrchestrator.pauseRun(id) });
+            if (action === "cancel") return json(res, 200, { ok: workforceOrchestrator.cancelRun(id) });
+          }
+          if (sub === "tasks" && id) {
+            if (action === "reassign") {
+              const empId = str(body.employeeId);
+              const updated = empId ? workforceOrchestrator.reassignTask(id, empId, str(body.reason)) : undefined;
+              return updated ? json(res, 200, { ok: true, task: updated }) : json(res, 404, { error: "task or employee not found" });
+            }
+            if (action === "revise") {
+              const fb = str(body.feedback) || "يرجى تحسين الجودة ومراجعة معايير القبول.";
+              const updated = workforceOrchestrator.requestRevision(id, fb, "owner");
+              return updated ? json(res, 200, { ok: true, task: updated }) : json(res, 404, { error: "task not found" });
+            }
+          }
+          return json(res, 404, { error: "not found" });
+        }
         case "GET leases":
           return json(res, 200, leases.snapshot());
         case "GET ledger": {
@@ -2296,7 +2421,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, goalContractGuidance, recordGoalTool, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, workforceRegistry, workforceOrchestrator, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, goalContractGuidance, recordGoalTool, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });
