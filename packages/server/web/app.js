@@ -1,5 +1,5 @@
 const $app = document.getElementById("app");
-const VIEWS = [["projects", "المشاريع"], ["chat", "الشات"], ["library", "المكتبة والتخزين"], ["tasks", "المهام"], ["browser", "المتصفح"], ["accounts", "الحسابات"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
+const VIEWS = [["workforce", "مركز القيادة"], ["projects", "المشاريع"], ["chat", "الشات"], ["library", "المكتبة والتخزين"], ["tasks", "المهام"], ["browser", "المتصفح"], ["accounts", "الحسابات"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
 const STATUS = { queued: "في الطابور", running: "شغال", waiting: "مستنيك", paused: "متوقف مؤقتًا", done: "خلص", partial_success: "خلص جزئيًا", blocked: "متوقف على شرط", failed: "فشل", cancelled: "اتلغى", interrupted: "اتقطع" };
 const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", pc: "محتاجك على جهازك", answer: "مستني ردك", external: "مستني خدمة خارجية" };
 const KIND_AR = { classify: "تصنيف", hot_path: "فوري ⚡", llm: "موديل AI", tool: "أداة", brain: "تفكير", guard: "حماية", error: "خطأ" };
@@ -395,7 +395,7 @@ function paint() {
       ...(held && view !== "phone" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على الموبايل: "), h("bdi", {}, held)), h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"), h("button", { onclick: act(() => phoneCall("release", { success: true }), "بيكمّل") }, "خلصت، كمّل"))] : []),
       ...(pcHeld ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على جهازك: "), h("bdi", {}, pcHeld)), h("button", { class: "main", onclick: act(() => api("pc/release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), h("button", { onclick: act(() => api("pc/release", { success: false })) }, "ماينفعش"))] : []));
   });
-  ({ projects: projectsView, chat: chatView, library: libraryView, tasks: tasksView, browser: browserView, accounts: accountsView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
+  ({ workforce: workforceView, projects: projectsView, chat: chatView, library: libraryView, tasks: tasksView, browser: browserView, accounts: accountsView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
 }
 
 /** Photos from a phone are far larger than ChatGPT needs; send them at a size that still reads well. */
@@ -1189,6 +1189,283 @@ function phoneBar() {
 async function loadApps() {
   const box = document.getElementById("papps");
   try { const r = await phoneCall("apps"); checklist(box, (r.apps || []).map((a) => ({ id: a.package, access: a.access })), (id, on) => phoneCall("allow", { package: id, allowed: on }), "دور على تطبيق", r.all, async (on) => { await phoneCall("allow-all", { allowed: on }); await loadApps(); }); } catch (e) { box.textContent = e.message; }
+}
+
+const WF_TABS = [
+  ["command", "🏛️ مركز القيادة"],
+  ["employees", "🤖 الموظفون"],
+  ["departments", "🏢 الأقسام"],
+  ["channels", "💬 قنوات الفريق"],
+  ["resources", "🔌 الموارد والموصلات"],
+  ["customers", "📥 صندوق العملاء"],
+  ["approvals", "✅ الموافقات"],
+];
+let wfTab = "command", wfRunId = null, wfChannelId = "ch-dept-marketing";
+function workforceView(root) {
+  root.className = "view";
+  if (root.dataset.view === "workforce" && root.firstChild) return;
+  root.dataset.view = "workforce";
+  const body = h("div", { id: "wf-body" }, h("p", { class: "hint" }, "بيحمّل مركز قيادة القوى العاملة…"));
+  const tabBar = h("div", { class: "row", style: "gap:6px;flex-wrap:wrap;margin-bottom:14px" });
+
+  const renderTabBar = () => {
+    tabBar.replaceChildren(
+      ...WF_TABS.map(([id, label]) =>
+        h("button", {
+          class: wfTab === id ? "main" : "",
+          onclick: () => { wfTab = id; renderTabBar(); loadTab(); },
+        }, label)),
+      h("span", { class: "space" }),
+      h("button", { class: "quiet", onclick: () => loadTab() }, "🔄 تحديث"));
+  };
+
+  const loadTab = async () => {
+    try {
+      if (wfTab === "command") {
+        const [ov, met] = await Promise.all([api("workforce/overview"), api("workforce/metrics")]);
+        const sum = ov.summary || {};
+        const wm = met.workforce || {};
+        const sys = met.system || {};
+        const objIn = h("textarea", { rows: 3, placeholder: "اكتب هدف تنفيذي للمدير التنفيذي (مثال: جهز حملة إطلاق لخدمة Advanced Cut تشمل دراسة المنافسين و5 أفكار إعلانية و3 سكريبتات Reels وتصميم إعلاني وتعليق صوتي وخطة نشر)…" });
+        const bizSel = h("select", { style: "width:auto" }, ...(S?.businesses || [{ id: "default", name: "الافتراضي" }]).map((b) => h("option", { value: b.id }, `${b.icon || "🏢"} ${b.name}`)));
+        const projSel = h("select", { style: "width:auto" }, ...(S?.projects || [{ id: "general", name: "عام" }]).map((p) => h("option", { value: p.id }, `${p.icon || "📁"} ${p.name}`)));
+        const runDetailBox = h("div", { style: "margin-top:12px" });
+
+        const showRunDetail = async (rid) => {
+          wfRunId = rid;
+          const d = await api(`workforce/runs/${rid}`);
+          const empMap = Object.fromEntries((ov.employees || []).map((e) => [e.id, e]));
+          runDetailBox.replaceChildren(
+            h("div", { class: "panel", style: "border-color:var(--accent)" },
+              h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
+                h("strong", {}, `تشغيل تنفيذي: ${d.run.id}`),
+                h("span", { class: `tag ${d.run.status === "completed" ? "done" : d.run.status === "running" ? "running" : "waiting"}` }, d.run.status),
+                h("span", { class: "space" }),
+                ["planned", "paused", "partial_success"].includes(d.run.status) && h("button", { class: "main", onclick: act(async () => { await api(`workforce/runs/${rid}/execute`, {}); await loadTab(); }) }, "▶ تشغيل / استكمال"),
+                d.run.status === "running" && h("button", { onclick: act(async () => { await api(`workforce/runs/${rid}/pause`, {}); await loadTab(); }) }, "⏸ إيقاف مؤقت"),
+                h("button", { class: "quiet bad", onclick: act(async () => { await api(`workforce/runs/${rid}/cancel`, {}); await loadTab(); }) }, "إلغاء")),
+              h("p", { class: "hint" }, d.run.ownerObjective),
+              h("h4", { style: "margin:10px 0 6px" }, `المهام المفوّضة (${d.tasks.length}) · التسليمات (Handoffs): ${d.handoffs.length}`),
+              h("ul", { class: "list" }, d.tasks.map((t) => {
+                const emp = empMap[t.assignedEmployeeId];
+                return h("li", { class: "item" },
+                  h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
+                    h("span", { class: "t" }, `${emp?.avatar || "🤖"} ${t.title}`),
+                    h("span", { class: "chip" }, emp?.displayNameAr || t.assignedEmployeeId),
+                    h("span", { class: `tag ${t.status === "done" ? "done" : t.status === "blocked" ? "waiting" : t.status === "failed" ? "error" : "running"}` }, t.status),
+                    t.outputAssetIds?.length > 0 && h("span", { class: "chip ok" }, `📎 ${t.outputAssetIds.length} ملف`),
+                    t.revisionCount > 0 && h("span", { class: "chip" }, `🔁 ${t.revisionCount} تعديل`),
+                    t.recoveryCount > 0 && h("span", { class: "chip" }, `🛟 ${t.recoveryCount} تعافي`),
+                    h("span", { class: "space" }),
+                    h("button", { class: "quiet", onclick: act(async () => { const fb = prompt("اكتب ملاحظات التعديل المطلوبة:"); if (!fb) return; await api(`workforce/tasks/${t.id}/revise`, { feedback: fb }); await api(`workforce/runs/${rid}/execute`, {}); await loadTab(); }, "تم طلب التعديل وإعادة التنفيذ") }, "✏️ طلب تعديل")),
+                  t.outputSummary && h("div", { class: "hint", style: "margin-top:4px" }, t.outputSummary),
+                  t.unavailableConnector && h("div", { class: "hint", style: "color:var(--bad);margin-top:4px" }, `⚠️ موصل غير متاح: ${t.unavailableConnector} — ${t.blockerReason}`));
+              })),
+              d.run.consolidatedReport && h("details", { open: true, style: "margin-top:10px" },
+                h("summary", { style: "cursor:pointer;font-weight:600" }, "📄 التقرير التنفيذي المجمع"),
+                h("pre", { style: "white-space:pre-wrap;font-size:13px;background:var(--soft);padding:10px;border-radius:8px;margin-top:6px" }, d.run.consolidatedReport))));
+        };
+
+        body.replaceChildren(
+          h("div", { class: "panel" },
+            h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
+              h("span", { class: "chip" }, `🤖 إجمالي الموظفين: ${sum.totalEmployees || 0}`),
+              h("span", { class: "chip ok" }, `⚡ نشط: ${sum.activeWorking || 0}`),
+              h("span", { class: "chip" }, `🟢 متاح: ${sum.idle || 0}`),
+              h("span", { class: "chip" }, `🟡 متوقف على شرط: ${sum.blocked || 0}`),
+              h("span", { class: "chip" }, `✅ إنجاز موثق: ${wm.verifiedCompletionRatePct ?? 0}% (${wm.doneTasks ?? 0}/${wm.totalTasks ?? 0})`),
+              h("span", { class: "chip" }, `🔁 نسبة التعديل: ${wm.revisionRatePct ?? 0}%`),
+              h("span", { class: "chip" }, `🛟 تعافي: ${wm.recoveryRatePct ?? 0}%`),
+              h("span", { class: "chip" }, `💾 DB: ${((sys.dbSizeBytes || 0) / 1024).toFixed(0)} KB · RAM: ${sys.ramUsedPct ?? 0}%`))),
+          h("form", {
+            class: "panel",
+            onsubmit: act(async (e) => {
+              e.preventDefault();
+              if (!objIn.value.trim()) return;
+              toast("المدير التنفيذي يخطط ويفوّض المهام للفرق…");
+              const r = await api("workforce/runs", { objective: objIn.value, businessId: bizSel.value, projectId: projSel.value, autoExecute: true });
+              objIn.value = "";
+              wfRunId = r.run?.id || null;
+              toast(`اكتمل التشغيل (${r.run?.status}) — ${r.tasks?.filter((t) => t.status === "done").length}/${r.tasks?.length} مهام`);
+              await loadTab();
+            }),
+          },
+            h("h3", { style: "margin-top:0" }, "👔 إرسال هدف جديد للمدير التنفيذي (Executive Director)"),
+            objIn,
+            h("div", { class: "row", style: "gap:8px;margin-top:8px;flex-wrap:wrap" },
+              bizSel, projSel, h("span", { class: "space" }), h("button", { class: "main" }, "🚀 تخطيط وتفويض وتنفيذ"))),
+          h("div", { class: "panel" },
+            h("h3", { style: "margin-top:0" }, `التشغيلات التنفيذية (${(ov.runs || []).length})`),
+            (ov.runs || []).length
+              ? h("ul", { class: "list" }, ov.runs.map((r) => h("li", { class: "item" },
+                  h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
+                    h("span", { class: "t" }, r.ownerObjective.slice(0, 90)),
+                    h("span", { class: `tag ${r.status === "completed" ? "done" : r.status === "running" ? "running" : "waiting"}` }, r.status),
+                    h("span", { class: "chip" }, `${r.businessId} / ${r.projectId}`),
+                    h("span", { class: "space" }),
+                    h("button", { onclick: () => showRunDetail(r.id) }, "عرض التفاصيل والمخرجات")))))
+              : h("p", { class: "hint" }, "مفيش تشغيلات تنفيذية لسه — اكتب أول هدف فوق عشان المدير التنفيذي يوزّعه على الموظفين.")),
+          runDetailBox);
+        if (wfRunId && (ov.runs || []).some((r) => r.id === wfRunId)) showRunDetail(wfRunId);
+      } else if (wfTab === "employees") {
+        const { employees = [], templates = [] } = await api("workforce/employees");
+        const tplSel = h("select", { style: "width:auto" }, ...templates.map((t) => h("option", { value: t.id }, `${t.avatar} ${t.jobTitleAr} (${t.departmentId})`)));
+        const nameIn = h("input", { placeholder: "اسم الموظف الجديد (مثال: كاتب محتوى CUT)", required: true });
+        body.replaceChildren(
+          h("form", {
+            class: "panel row",
+            style: "gap:8px;flex-wrap:wrap",
+            onsubmit: act(async (e) => {
+              e.preventDefault();
+              await api("workforce/employees", { templateId: tplSel.value, displayName: nameIn.value, displayNameAr: nameIn.value });
+              nameIn.value = "";
+              toast("تم إضافة الموظف بنجاح ✅");
+              await loadTab();
+            }),
+          }, tplSel, nameIn, h("button", { class: "main" }, "+ إضافة موظف من قالب")),
+          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:10px" },
+            employees.map((e) =>
+              h("div", { class: "panel", style: "margin:0" },
+                h("div", { class: "row", style: "gap:6px" },
+                  h("strong", {}, `${e.avatar} ${e.displayNameAr}`),
+                  h("span", { class: `tag ${e.availability === "paused" ? "off" : e.status === "working" ? "running" : e.status === "blocked" ? "error" : "done"}` },
+                    e.availability === "paused" ? "متوقف" : e.status),
+                  h("span", { class: "space" }),
+                  h("span", { class: "chip" }, e.departmentId)),
+                h("div", { class: "hint", style: "margin-top:4px" }, `${e.jobTitle} · ميزانية: $${e.spentUsd.toFixed(3)} / $${e.budgetUsd}`),
+                h("div", { class: "hint", style: "margin-top:4px" }, `مهام منجزة: ${e.metrics.tasksCompleted} · تعديلات: ${e.metrics.revisionsRequested} · تعافي: ${e.metrics.recoveries}`),
+                e.currentResource && h("div", { class: "hint", dir: "ltr" }, `Resource: ${e.currentResource}`),
+                e.currentBlocker && h("div", { class: "hint", style: "color:var(--bad)" }, `⚠️ ${e.currentBlocker}`),
+                e.lastCompletedSummary && h("div", { class: "hint" }, `آخر إنجاز: ${e.lastCompletedSummary}`),
+                h("div", { class: "row", style: "gap:6px;margin-top:8px;flex-wrap:wrap" },
+                  e.availability === "paused"
+                    ? h("button", { class: "main", onclick: act(async () => { await api(`workforce/employees/${e.id}/resume`, {}); await loadTab(); }) }, "▶ تشغيل")
+                    : h("button", { onclick: act(async () => { await api(`workforce/employees/${e.id}/pause`, {}); await loadTab(); }) }, "⏸ إيقاف مؤقت"),
+                  h("button", { onclick: act(async () => { const msg = prompt(`ابعت رسالة مباشرة لـ ${e.displayNameAr}:`); if (!msg) return; await api("workforce/messages", { messageType: "decision", toEmployeeId: e.id, body: msg }); toast("تم إرسال الرسالة لصندوق الموظف ✅"); }) }, "💬 مراسلة"))))));
+      } else if (wfTab === "departments") {
+        const { summary } = await api("workforce/departments");
+        body.replaceChildren(
+          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px" },
+            (summary?.departments || []).map((d) =>
+              h("div", { class: "panel", style: "margin:0" },
+                h("h3", { style: "margin:0 0 6px" }, `${d.icon} ${d.nameAr}`),
+                h("p", { class: "hint" }, d.description),
+                h("div", { class: "row", style: "gap:6px" },
+                  h("span", { class: "chip" }, `👥 ${d.employeeCount} موظفين`),
+                  h("span", { class: "chip ok" }, `⚡ ${d.workingCount} شغال`),
+                  d.blockedCount > 0 && h("span", { class: "chip" }, `🟡 ${d.blockedCount} متوقف`))))));
+      } else if (wfTab === "channels") {
+        const [{ channels = [] }, { messages = [] }] = await Promise.all([
+          api("workforce/channels"),
+          api(`workforce/messages?channelId=${encodeURIComponent(wfChannelId)}&limit=80`),
+        ]);
+        const msgIn = h("input", { placeholder: "اكتب إعلان أو توجيه من المالك في القناة…", required: true });
+        body.replaceChildren(
+          h("div", { class: "row", style: "gap:6px;flex-wrap:wrap;margin-bottom:10px" },
+            channels.map((c) => h("button", { class: wfChannelId === c.id ? "main" : "", onclick: () => { wfChannelId = c.id; loadTab(); } }, c.nameAr))),
+          h("form", {
+            class: "panel row",
+            style: "gap:8px;flex-wrap:nowrap",
+            onsubmit: act(async (e) => {
+              e.preventDefault();
+              await api("workforce/messages", { channelId: wfChannelId, messageType: "announcement", fromEmployeeId: "owner", body: msgIn.value });
+              msgIn.value = "";
+              await loadTab();
+            }, "تم النشر في القناة"),
+          }, msgIn, h("button", { class: "main" }, "إرسال")),
+          h("div", { class: "panel" },
+            messages.length
+              ? h("ul", { class: "list" }, messages.map((m) =>
+                  h("li", { class: "item" },
+                    h("div", { class: "row", style: "gap:6px" },
+                      h("strong", {}, m.fromEmployeeId),
+                      m.toEmployeeId && h("span", { class: "hint", style: "margin:0" }, `→ ${m.toEmployeeId}`),
+                      h("span", { class: "chip prov" }, m.messageType),
+                      m.assetIds?.length > 0 && h("span", { class: "chip ok" }, `📎 ${m.assetIds.length}`),
+                      h("span", { class: "space" }),
+                      h("span", { class: "hint", style: "margin:0" }, when(m.createdAt))),
+                    h("div", { style: "margin-top:4px" }, m.body))))
+              : h("p", { class: "hint" }, "مفيش رسائل في القناة دي لسه.")));
+      } else if (wfTab === "resources") {
+        const { connectors = [] } = await api("workforce/resources");
+        const stCls = (st) => st === "READY" ? "done" : st === "UNSUPPORTED" ? "error" : "waiting";
+        body.replaceChildren(
+          h("div", { class: "panel" },
+            h("h3", { style: "margin-top:0" }, `تدقيق الموارد والموصلات (${connectors.length})`),
+            h("p", { class: "hint" }, "تقييم حقيقي لحالة كل موصل بدون ادعاء جاهزية مزيفة وبدون استهلاك رصيد مدفوع بدون تفويض."),
+            h("ul", { class: "list" }, connectors.map((c) =>
+              h("li", { class: "item" },
+                h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
+                  h("strong", {}, c.nameAr),
+                  h("span", { class: `tag ${stCls(c.status)}`, dir: "ltr" }, c.status),
+                  h("span", { class: "chip", dir: "ltr" }, c.estimatedCostTier),
+                  h("span", { class: "space" }),
+                  h("span", { class: "hint", dir: "ltr", style: "margin:0" }, c.capabilities.join(", "))),
+                h("div", { class: "hint", style: "margin-top:4px" }, c.details),
+                c.actionRequired && h("div", { class: "hint", style: "color:var(--warn);margin-top:2px" }, `💡 ${c.actionRequired}`))))));
+      } else if (wfTab === "customers") {
+        const { threads = [], pendingDrafts = [] } = await api("customers/threads");
+        const cName = h("input", { placeholder: "اسم العميل (اختبار معزول)", required: true });
+        const cMsg = h("input", { placeholder: "رسالة العميل الواردة (تُعامل كبيانات خارجية غير موثوقة)…", required: true });
+        body.replaceChildren(
+          h("div", { class: "panel" },
+            h("h3", { style: "margin-top:0" }, "📥 صندوق العملاء المعزول (Draft-Only Outbound)"),
+            h("p", { class: "hint" }, "العملاء الخارجيون معزولون تماماً عن أدوات المالك وذاكرة الشركات الأخرى — كل الردود تُحفظ كمسودات (Drafts) للموافقة قبل الإرسال."),
+            h("form", {
+              class: "row",
+              style: "gap:8px;flex-wrap:nowrap",
+              onsubmit: act(async (e) => {
+                e.preventDefault();
+                await api("customers/inbound", { businessId: S?.chat?.businessId || "default", channel: "whatsapp", customerExternalId: `sim_${Date.now()}`, customerName: cName.value, body: cMsg.value });
+                cName.value = ""; cMsg.value = "";
+                toast("تم تسجيل رسالة العميل وإنشاء مسودة رد للمراجعة ✅");
+                await loadTab();
+              }),
+            }, cName, cMsg, h("button", { class: "main" }, "+ محاكاة رسالة عميل"))),
+          h("div", { class: "panel" },
+            h("h3", { style: "margin-top:0" }, `محادثات العملاء (${threads.length}) · مسودات بانتظار الموافقة: ${pendingDrafts.length}`),
+            threads.length
+              ? h("ul", { class: "list" }, threads.map((t) =>
+                  h("li", { class: "item" },
+                    h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
+                      h("strong", {}, `👤 ${t.customerName}`),
+                      h("span", { class: "chip prov" }, t.channel),
+                      h("span", { class: `tag ${t.status === "delivered" ? "done" : "waiting"}` }, t.status),
+                      t.humanTakeover && h("span", { class: "chip hot" }, "✋ تحكم بشري"),
+                      h("span", { class: "space" }),
+                      h("button", { onclick: act(async () => { await api(`customers/threads/${t.id}/escalate`, { autoExecute: true }); toast("تم إنشاء مهمة داخلية للفريق ✅"); await loadTab(); }) }, "🚀 تحويل لفريق العمل"),
+                      h("button", { onclick: act(async () => { await api(`customers/threads/${t.id}/takeover`, { active: !t.humanTakeover }); await loadTab(); }) }, t.humanTakeover ? "إرجاع للوكيل" : "✋ استلام يدوي")),
+                    h("div", { class: "hint", style: "margin-top:4px" }, t.lastMessagePreview))))
+              : h("p", { class: "hint" }, "مفيش رسائل عملاء حالياً.")));
+      } else if (wfTab === "approvals") {
+        const { drafts = [] } = await api("customers/drafts");
+        const ownerApprovals = S?.approvals || [];
+        body.replaceChildren(
+          h("div", { class: "panel" },
+            h("h3", { style: "margin-top:0" }, `موافقات المالك المعلقة (${ownerApprovals.length})`),
+            ownerApprovals.length
+              ? h("ul", { class: "list" }, ownerApprovals.map((a) => h("li", { class: "item row" }, h("span", {}, a.summary), h("span", { class: "space" }),
+                  h("button", { class: "main", onclick: act(() => api(`approvals/${a.token}`, { approved: true }), "تمت الموافقة") }, "موافق"),
+                  h("button", { onclick: act(() => api(`approvals/${a.token}`, { approved: false }), "اترفض") }, "ارفض"))))
+              : h("p", { class: "hint" }, "مفيش موافقات معلقة.")),
+          h("div", { class: "panel" },
+            h("h3", { style: "margin-top:0" }, `مسودات ردود العملاء بانتظار الاعتماد (${drafts.length})`),
+            drafts.length
+              ? h("ul", { class: "list" }, drafts.map((d) => h("li", { class: "item" },
+                  h("div", {}, d.body),
+                  h("div", { class: "row", style: "gap:6px;margin-top:6px" },
+                    h("button", { class: "main", onclick: act(async () => { await api(`customers/drafts/${d.id}/approve`, {}); await loadTab(); }, "تم اعتماد المسودة (Draft-Only)") }, "✅ اعتماد المسودة"),
+                    h("button", { class: "quiet bad", onclick: act(async () => { await api(`customers/drafts/${d.id}/reject`, {}); await loadTab(); }, "تم رفض المسودة") }, "رفض")))))
+              : h("p", { class: "hint" }, "مفيش مسودات ردود عملاء معلقة.")));
+      }
+    } catch (err) {
+      body.replaceChildren(h("p", { class: "hint", style: "color:var(--bad)" }, `خطأ: ${err.message}`));
+    }
+  };
+
+  renderTabBar();
+  root.replaceChildren(h("div", { class: "inner" }, h("h2", {}, "مركز قيادة القوى العاملة (AI Workforce)"), tabBar, body));
+  loadTab();
 }
 
 const AUTH_AR = { google_sso: "Google SSO", email_otp: "Email + OTP", email_password: "Email + Pass" };

@@ -58,6 +58,7 @@ import { WorkforceRegistry, type AutonomyLevel, type EmployeeAvailability } from
 import { WorkforceOrchestrator } from "./workforce-orchestrator.js";
 import { WorkforceComms, type WorkforceMessageType } from "./workforce-comms.js";
 import { CapabilityRouter } from "./capability-router.js";
+import { CustomerInbox, type CustomerChannel } from "./customer-inbox.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
 export function ownerPolicyForWeb(policy: Policy): Policy {
@@ -166,6 +167,7 @@ export function createWebApp(deps: WebDeps) {
       });
     },
   });
+  const customerInbox = new CustomerInbox(durable, workforceOrchestrator);
   const live = new LiveActivityTracker();
   const loopGuard = new LoopGuard(profiler, {
     onHardAbort: (key, reason) => {
@@ -1801,6 +1803,114 @@ export function createWebApp(deps: WebDeps) {
             });
             return json(res, 200, { connectors: audit });
           }
+          if (sub === "metrics") {
+            const emps = workforceRegistry.listEmployees();
+            const runs = workforceOrchestrator.listRuns({ limit: 100 });
+            const taskRows = durable.db
+              .prepare("SELECT status, revision_count, recovery_count, active_ms, wait_ms, spent_usd FROM ai_delegated_tasks")
+              .all() as Array<Record<string, any>>;
+            const totalTasks = taskRows.length;
+            const doneTasks = taskRows.filter((r) => r.status === "done").length;
+            const blockedTasks = taskRows.filter((r) => r.status === "blocked").length;
+            const failedTasks = taskRows.filter((r) => r.status === "failed").length;
+            const totalRevisions = taskRows.reduce((s, r) => s + Number(r.revision_count || 0), 0);
+            const totalRecoveries = taskRows.reduce((s, r) => s + Number(r.recovery_count || 0), 0);
+            const totalActiveMs = taskRows.reduce((s, r) => s + Number(r.active_ms || 0), 0);
+            const totalWaitMs = taskRows.reduce((s, r) => s + Number(r.wait_ms || 0), 0);
+            const totalCostUsd = Number(taskRows.reduce((s, r) => s + Number(r.spent_usd || 0), 0).toFixed(6));
+            const verifiedCompletions = emps.reduce((s, e) => s + e.metrics.verifiedCompletions, 0);
+            const falseCompletions = emps.reduce((s, e) => s + e.metrics.falseCompletions, 0);
+            const totalMem = os.totalmem();
+            const usedMem = totalMem - os.freemem();
+            return json(res, 200, {
+              workforce: {
+                totalRuns: runs.length,
+                totalTasks,
+                doneTasks,
+                blockedTasks,
+                failedTasks,
+                verifiedCompletionRatePct: totalTasks > 0 ? Number(((doneTasks / totalTasks) * 100).toFixed(1)) : 0,
+                revisionRatePct: totalTasks > 0 ? Number(((totalRevisions / totalTasks) * 100).toFixed(1)) : 0,
+                recoveryRatePct: totalTasks > 0 ? Number(((totalRecoveries / totalTasks) * 100).toFixed(1)) : 0,
+                falseCompletionRatePct: verifiedCompletions + falseCompletions > 0
+                  ? Number(((falseCompletions / (verifiedCompletions + falseCompletions)) * 100).toFixed(1))
+                  : 0,
+                avgDeliveryMs: doneTasks > 0 ? Math.round(totalActiveMs / doneTasks) : 0,
+                totalActiveMs,
+                totalWaitMs,
+                totalCostUsd,
+                costPerVerifiedResultUsd: verifiedCompletions > 0 ? Number((totalCostUsd / verifiedCompletions).toFixed(6)) : 0,
+              },
+              system: {
+                cpuLoad1m: process.platform === "linux" ? Number((os.loadavg()[0] ?? 0).toFixed(2)) : 0,
+                ramUsedPct: totalMem > 0 ? Number(((usedMem / totalMem) * 100).toFixed(1)) : 0,
+                dbSizeBytes: durable.health().sizeBytes,
+                pendingCustomerDrafts: customerInbox.listPendingDrafts().length,
+                pendingOwnerApprovals: approvals.pending().length,
+              },
+            });
+          }
+          return json(res, 404, { error: "not found" });
+        }
+        case "GET customers": {
+          const sub = parts[1] || "threads";
+          const businessId = url.searchParams.get("businessId") || undefined;
+          if (sub === "threads") {
+            if (parts[2]) {
+              const d = customerInbox.getThread(parts[2]);
+              return d ? json(res, 200, d) : json(res, 404, { error: "thread not found" });
+            }
+            return json(res, 200, {
+              threads: customerInbox.listThreads(businessId),
+              pendingDrafts: customerInbox.listPendingDrafts(businessId),
+            });
+          }
+          if (sub === "drafts") {
+            return json(res, 200, { drafts: customerInbox.listPendingDrafts(businessId) });
+          }
+          return json(res, 404, { error: "not found" });
+        }
+        case "POST customers": {
+          const sub = parts[1];
+          const id = parts[2];
+          const action = parts[3];
+          if (sub === "inbound") {
+            const resIn = customerInbox.ingestInboundMessage({
+              businessId: str(body.businessId) || "default",
+              channel: (str(body.channel) || "whatsapp") as CustomerChannel,
+              customerExternalId: str(body.customerExternalId) || `ext_${Date.now()}`,
+              customerName: str(body.customerName) || undefined,
+              body: str(body.body),
+              attachments: Array.isArray(body.attachments) ? body.attachments.map(String) : [],
+            });
+            return json(res, 200, { ok: true, ...resIn });
+          }
+          if (sub === "threads" && id) {
+            if (action === "takeover") {
+              const t = customerInbox.setHumanTakeover(id, body.active !== false);
+              return t ? json(res, 200, { ok: true, thread: t }) : json(res, 404, { error: "thread not found" });
+            }
+            if (action === "draft") {
+              const d = customerInbox.createDraft(id, str(body.body), Array.isArray(body.assetIds) ? body.assetIds.map(String) : []);
+              return json(res, 200, { ok: true, draft: d });
+            }
+            if (action === "escalate") {
+              const out = await customerInbox.createInternalWorkforceTask(id, {
+                projectId: str(body.projectId) || undefined,
+                objectiveSummary: str(body.objectiveSummary) || undefined,
+                autoExecute: body.autoExecute === true,
+              });
+              return json(res, 200, { ok: true, ...out });
+            }
+            if (action === "revision") {
+              const t = customerInbox.recordRevision(id, str(body.feedback));
+              return t ? json(res, 200, { ok: true, thread: t }) : json(res, 404, { error: "thread not found" });
+            }
+          }
+          if (sub === "drafts" && id && (action === "approve" || action === "reject")) {
+            const d = customerInbox.reviewDraft(id, action === "approve" ? "approved" : "rejected", "owner");
+            return d ? json(res, 200, { ok: true, draft: d }) : json(res, 404, { error: "draft not found" });
+          }
           return json(res, 404, { error: "not found" });
         }
         case "POST workforce": {
@@ -2497,7 +2607,7 @@ export function createWebApp(deps: WebDeps) {
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, workforceRegistry, workforceComms, capabilityRouter, workforceOrchestrator, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, goalContractGuidance, recordGoalTool, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, workforceRegistry, workforceComms, capabilityRouter, workforceOrchestrator, customerInbox, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, goalContractGuidance, recordGoalTool, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });
