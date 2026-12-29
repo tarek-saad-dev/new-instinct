@@ -11,7 +11,6 @@ import { Type, type Static, type TSchema, type TUnsafe } from "typebox";
 
 export const ACTION_ENUM = [
   "screenshot",
-  "som_screenshot",
   "left_click",
   "right_click",
   "middle_click",

@@ -26,7 +26,7 @@ describe("schemas", () => {
     expect(schema.properties.region).toMatchObject({ type: "array", minItems: 4, maxItems: 4 });
     expect(schema.properties.scroll_direction?.enum).toEqual(["up", "down", "left", "right"]);
     expect(Object.keys(schema.properties).sort()).toEqual(
-      ["action", "coordinate", "duration", "key", "modifier", "no_screenshot", "region", "repeat", "scroll_amount", "scroll_direction", "start_coordinate", "text"].sort(),
+      ["action", "coordinate", "coordinate_space", "duration", "key", "modifier", "no_screenshot", "region", "repeat", "scroll_amount", "scroll_direction", "start_coordinate", "text"].sort(),
     );
   });
 
