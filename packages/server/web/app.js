@@ -1,5 +1,6 @@
+import { companyView } from "./company.js";
 const $app = document.getElementById("app");
-const VIEWS = [["projects", "المشاريع"], ["chat", "الشات"], ["library", "المكتبة والتخزين"], ["tasks", "المهام"], ["browser", "المتصفح"], ["accounts", "الحسابات"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
+const VIEWS = [["company", "فريق العمل"], ["projects", "المشاريع"], ["chat", "الشات"], ["library", "المكتبة والتخزين"], ["tasks", "المهام"], ["browser", "المتصفح"], ["accounts", "الحسابات"], ["pc", "الكمبيوتر"], ["phone", "الموبايل"], ["mcp", "الموصلات"], ["settings", "الإعدادات"]];
 const STATUS = { queued: "في الطابور", running: "شغال", waiting: "مستنيك", paused: "متوقف مؤقتًا", done: "خلص", partial_success: "خلص جزئيًا", blocked: "متوقف على شرط", failed: "فشل", cancelled: "اتلغى", interrupted: "اتقطع" };
 const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", pc: "محتاجك على جهازك", answer: "مستني ردك", external: "مستني خدمة خارجية" };
 const KIND_AR = { classify: "تصنيف", hot_path: "فوري ⚡", llm: "موديل AI", tool: "أداة", brain: "تفكير", guard: "حماية", error: "خطأ" };
@@ -395,7 +396,7 @@ function paint() {
       ...(held && view !== "phone" ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على الموبايل: "), h("bdi", {}, held)), h("button", { class: "main", onclick: () => go("phone") }, "افتح الموبايل"), h("button", { onclick: act(() => phoneCall("release", { success: true }), "بيكمّل") }, "خلصت، كمّل"))] : []),
       ...(pcHeld ? [h("div", { class: "banner" }, h("div", { class: "what" }, h("b", {}, "محتاجك على جهازك: "), h("bdi", {}, pcHeld)), h("button", { class: "main", onclick: act(() => api("pc/release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), h("button", { onclick: act(() => api("pc/release", { success: false })) }, "ماينفعش"))] : []));
   });
-  ({ projects: projectsView, chat: chatView, library: libraryView, tasks: tasksView, browser: browserView, accounts: accountsView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
+  ({ company: root => companyView(root,{h,api,toast,projects:S.projects,current:S.chat.projectId}), projects: projectsView, chat: chatView, library: libraryView, tasks: tasksView, browser: browserView, accounts: accountsView, pc: pcView, phone: phoneView, mcp: mcpView, settings: settingsView })[view](document.getElementById("view"));
 }
 
 /** Photos from a phone are far larger than ChatGPT needs; send them at a size that still reads well. */

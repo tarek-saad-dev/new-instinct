@@ -1,5 +1,6 @@
 /** The dashboard: login, chat, task board, approvals, live browser, connectors and settings. */
 import { randomBytes } from "node:crypto";
+import { Company } from "./company.js";
 import fs from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
@@ -79,6 +80,7 @@ export function webGuidance(): string {
 }
 
 export interface WebDeps {
+  sendTeamReply?: (phone: string, text: string) => Promise<void>;
   env: NodeJS.ProcessEnv;
   state: StateDir;
   config: InstinctConfig;
@@ -523,6 +525,20 @@ export function createWebApp(deps: WebDeps) {
     return `## Models\nYou run on ${modelSpec}. A task can run on another one (task_create, model). Ready now:\n${ready.map((m) => `- ${m.spec}: ${m.name}, $${m.in}/$${m.out} per million tokens${m.vision ? ", sees pictures" : ", text only"}${"slow" in m && m.slow ? ", about 30 seconds per step" : ""}`).join("\n")}`;
   };
   const providerOf = (spec: string) => PROVIDERS.find((p) => spec.startsWith(`${p.id}/`));
+  const company = new Company(durable.db, {
+    announce: (projectId,orderId,text) => { projects.recordEvent(projectId,"team_update",text.slice(0,500),{orderId}); },
+    project: (id) => projects.getProject(id),
+    task: (id) => tasks.get(id),
+    dispatch: (projectId, prompt) => tasks.create({projectId, businessId:projects.getProject(projectId)!.businessId, prompt}).id,
+    send: env.INSTINCT_NO_LOGIN === "1" ? undefined : deps.sendTeamReply,
+    models: () => [...new Set([modelSpec, ...ownModels().filter(m=>!m.off).map(m=>m.spec),
+      ...PROVIDERS.filter(p=>deps.apiKeyFor(p.id)).flatMap(p=>modelChoices(p).map(m=>m.spec))])],
+    ask: async (spec, system, text, signal) => {
+      if(budget.today().usd >= settings.get().dailyBudgetUsd) throw Error("budget");
+      const model = usable(spec || modelSpec);
+      return askModel(profiler.wrapStreamFn(budget.wrap(deps.streamFn)), model, deps.apiKeyFor(model.provider), system, {text}, signal);
+    },
+  });
   const chatgpt = new ChatGpt(env.INSTINCT_CHATGPT_URL?.trim() || undefined, fetch, () => settings.overlay(env)[HUB_KEY]);
   const waitMs = (Number(env.INSTINCT_OWNER_WAIT_MIN) || 180) * 60_000;
   let takeover: Held | undefined = leases.reconcileLegacyHeld(
@@ -990,6 +1006,12 @@ export function createWebApp(deps: WebDeps) {
     const route = `${method} ${parts[0]}`;
     try {
       switch (route) {
+        case "GET company":
+          if(parts[1]==="overview")return json(res,200,{projects:company.overview()});
+          return json(res,200,company.list(url.searchParams.get("project")||"",Number(url.searchParams.get("offset"))));
+        case "POST company":
+          await company.command(body);
+          return json(res,200,{ok:true});
         case "GET state":
           return json(res, 200, await snapshot());
         case "GET gdrive": {
@@ -2297,6 +2319,7 @@ export function createWebApp(deps: WebDeps) {
 
   return {
     handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, goalContractGuidance, recordGoalTool, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
+    company,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });
@@ -2319,12 +2342,14 @@ export function createWebApp(deps: WebDeps) {
     },
     async start(): Promise<void> {
       tasks.start();
+      company.start();
       hub.start();
       gdrive.startBackgroundWorker();
       // A slow connector must not hold the dashboard back.
       void mcp.startAll();
     },
     async close(): Promise<void> {
+      company.stop();
       gdrive.stop();
       live.close();
       profiler.flush();
