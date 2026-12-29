@@ -22,7 +22,7 @@ Direct inspection of `new-instinct` and production traces (`muse.ai` video gener
 
 | Milestone | Scope | Status | PR / Commit |
 |---|---|---|---|
-| **PR #42** | **Phases A, B, H** — Goal Contract Engine, Deterministic Google/YouTube Search Hot Path, Anti-Fabrication Shell Lock, Independent Completion Verifier (`16/16` unit tests pass) | ✅ Ready / CI | PR #42 |
-| **PR #43** | **Phases C, F** — Explicit Coordinate-Space Contract, Set-of-Marks Visual Grounding, Icon/Video DOM Upgrade, `browser_hover` / `browser_media` | ⏳ Pending | — |
+| **PR #42** | **Phases A, B, H** — Goal Contract Engine, Deterministic Google/YouTube Search Hot Path, Anti-Fabrication Shell Lock, Independent Completion Verifier (`16/16` unit tests pass) | ✅ Merged (`f3e64d9`) | PR #42 |
+| **PR #43** | **Phases C, F** — Explicit Coordinate-Space Contract (`frame`/`normalized_1000`/`display`), Set-of-Marks (`browser_som`), Icon/Video DOM Upgrade, `browser_hover` & `browser_media` | ✅ Ready / CI | PR #43 |
 | **PR #44** | **Phases D, E** — Adaptive Strategy Engine, Quality-Aware Model Routing, Escalation Policy, Strict Vision Context Pruning | ⏳ Pending | — |
 | **PR #45** | **Phases G, I, J, K** — Authorized Media-to-Drive Export Pipeline, Procedural Skill Memory, 300-Case Intelligence Benchmark | ⏳ Pending | — |

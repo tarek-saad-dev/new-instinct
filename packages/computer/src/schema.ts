@@ -55,8 +55,15 @@ export const ComputerActionSchema = Type.Object({
   }),
   coordinate: Type.Optional(
     coordinate(
-      `[x, y] pixel coordinate in the frame of the LAST screenshot (its reported width x height; default ${MODEL_FRAME.width}x${MODEL_FRAME.height})`,
+      `[x, y] coordinate in the declared coordinate_space (default 'frame' = ${MODEL_FRAME.width}x${MODEL_FRAME.height}; or pass coordinate_space='normalized_1000' for 0..1000)`,
     ),
+  ),
+  coordinate_space: Type.Optional(
+    Type.Unsafe<"frame" | "normalized_1000" | "display">({
+      type: "string",
+      enum: ["frame", "normalized_1000", "display"],
+      description: "Coordinate space of [x, y]: 'frame' (1200x750 default), 'normalized_1000' (0..1000), or 'display' (1280x800).",
+    }),
   ),
   start_coordinate: Type.Optional(coordinate("left_click_drag start [x, y]")),
   text: Type.Optional(

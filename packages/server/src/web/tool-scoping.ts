@@ -57,7 +57,7 @@ const DOMAIN_PATTERNS: Array<{ domain: ToolScopeDomain; intentRe: RegExp; toolRe
     domain: "browser",
     intentRe:
       /\b(browser|web|site|url|http|https|google|gemini|youtube|facebook|instagram|tiktok|chatgpt|whatsapp|telegram|messenger|discord|slack|login|click|open|page|screenshot|image|photo|wikipedia|hacker news|download|message|send)\b|متصفح|موقع|رابط|افتح|جوجل|جيميناي|صورة|صور|يوتيوب|صفحة|انستجرام|فيسبوك|دخول|واتساب|واتس|تليجرام|ماسنجر|رساله|رسالة|ابعت/i,
-    toolRe: /^(browser_open|browser_read|browser_click|browser_fill|browser_dialog|browser_key|computer|computer_batch|request_takeover|account_lookup|mailbox_create|mailbox_wait_otp|account_save|verify_deployed_site)$/,
+    toolRe: /^(browser_open|browser_read|browser_click|browser_hover|browser_fill|browser_dialog|browser_key|browser_som|browser_media|computer|computer_batch|request_takeover|account_lookup|mailbox_create|mailbox_wait_otp|account_save|asset_save|asset_list|verify_deployed_site)$/,
   },
   {
     domain: "files",

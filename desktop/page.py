@@ -3,7 +3,8 @@
 A screenshot is useless to a model that cannot see, and guessing pixels is the usual mistake of one that
 can. This talks to the browser's own debugging port, which listens on this container's loopback only.
 """
-import base64, http.client, json, os, socket, struct, time
+import base64, hashlib, http.client, json, os, socket, struct, time
+from pathlib import Path
 from urllib.parse import quote, urlparse
 
 PORT = int(os.environ.get("BROWSER_DEBUG_PORT", "9222"))
@@ -20,10 +21,11 @@ READ = r"""(() => {
   const ROLES = /^(button|link|tab|menuitem|menuitemcheckbox|menuitemradio|option|checkbox|radio|switch|combobox|textbox|searchbox|slider|spinbutton)$/;
   const clean = (s, n = 120) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
   const byId = (el, a) => (el.getAttribute(a) || '').split(/\s+/).map((i) => i && el.getRootNode().getElementById?.(i)?.innerText).filter(Boolean).join(' ');
-  const name = (el) => clean(byId(el, 'aria-labelledby') || el.getAttribute('aria-label') || [...(el.labels || [])].map((l) => l.innerText).join(' ') || (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) ? (/^(submit|button|reset)$/.test(el.type) ? el.value : el.placeholder) : el.innerText) || el.title || el.querySelector?.('img[alt]')?.alt || el.querySelector?.('svg title')?.textContent || el.name || el.id);
+  const name = (el) => clean(byId(el, 'aria-labelledby') || el.getAttribute('aria-label') || [...(el.labels || [])].map((l) => l.innerText).join(' ') || (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) ? (/^(submit|button|reset)$/.test(el.type) ? el.value : el.placeholder) : el.innerText) || el.title || el.getAttribute('data-testid') || el.querySelector?.('img[alt]')?.alt || el.querySelector?.('svg title')?.textContent || el.querySelector?.('svg')?.getAttribute?.('aria-label') || (el.getAttribute('aria-haspopup') ? 'menu (' + el.getAttribute('aria-haspopup') + ')' : '') || el.name || el.id || (el.querySelector?.('svg') ? 'icon' : ''));
   const shown = (el) => { if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: false })) return false; const r = el.getBoundingClientRect(); return r.width > 1 && r.height > 1; };
   const kind = (el) => {
     const t = el.tagName, role = el.getAttribute('role') || '';
+    if (t === 'VIDEO') return 'video';
     if (t === 'INPUT') return el.type === 'hidden' ? '' : { checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button', reset: 'button', image: 'button', file: 'file field', range: 'slider' }[el.type] || (el.type === 'text' ? 'field' : el.type + ' field');
     if (t === 'TEXTAREA') return 'field'; if (t === 'SELECT') return 'list'; if (t === 'BUTTON' || t === 'SUMMARY') return role && ROLES.test(role) ? role : 'button';
     if (ROLES.test(role)) return role === 'textbox' || role === 'searchbox' ? 'field' : role;
@@ -68,6 +70,10 @@ READ = r"""(() => {
   if (!over) for (let e = document.elementFromPoint(innerWidth / 2, innerHeight / 2); e && e !== document.body && e !== document.documentElement; e = e.parentElement) if (getComputedStyle(e).position === 'fixed') over = e;
   let popup = 0; if (over) { walk(over, false); flush(); popup = lines.length; done = over; first = -1; }
   if (document.body) walk(document.body, false); flush();
+  const vids = [...document.querySelectorAll('video')].filter(shown).slice(0, 6);
+  if (vids.length) {
+    lines.push('Media on page: ' + vids.map((v, i) => `video#${i + 1}(${v.videoWidth || 0}x${v.videoHeight || 0}, dur=${isFinite(v.duration) ? Math.round(v.duration) + 's' : '?'}, ready=${v.readyState})`).join(', ') + ' — use browser_media to inspect or save');
+  }
   const h = document.documentElement.scrollHeight, y = Math.round(scrollY + innerHeight);
   return { els, info: JSON.stringify({ title: document.title, url: location.href, loading: document.readyState !== 'complete', popup, first: Math.max(first, popup), lines, scroll: h > innerHeight + 5 ? Math.min(100, Math.round((100 * y) / h)) : 100 }) };
 })()"""
@@ -294,6 +300,123 @@ def click(ref, double=False):
                 return
 
 
+def hover(ref):
+    t, obj = element(ref)
+    p = on(t, obj, PLACE)
+    if t.dialog:
+        return
+    t.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": p["x"], "y": p["y"], "button": "none", "clickCount": 0})
+
+
+def som_boxes():
+    """Return viewport bounding boxes for currently indexed controls (for Set-of-Marks visual grounding)."""
+    if not refs:
+        try:
+            read()
+        except Exception:
+            return []
+    t = current()
+    boxes = []
+    for idx, obj in enumerate(refs[:80], start=1):
+        try:
+            r = t.call(
+                "Runtime.callFunctionOn",
+                {
+                    "objectId": obj,
+                    "functionDeclaration": "function(){if(!this.isConnected)return null;const r=this.getBoundingClientRect();if(r.width<2||r.height<2||r.bottom<0||r.top>innerHeight)return null;return {x:r.left,y:r.top,w:r.width,h:r.height};}",
+                    "returnByValue": True,
+                },
+                1.5,
+            )
+            v = r and r.get("result", {}).get("value")
+            if isinstance(v, dict):
+                boxes.append({"ref": idx, **v})
+        except Exception:
+            continue
+    return boxes
+
+
+MEDIA_JS = r"""(async (downloadIdx) => {
+  const shown = (el) => { const r = el.getBoundingClientRect(); return r.width > 40 && r.height > 40; };
+  const items = [];
+  for (const v of document.querySelectorAll('video')) {
+    if (!shown(v)) continue;
+    const src = v.currentSrc || v.src || v.querySelector('source')?.src || '';
+    items.push({ kind: 'video', src, width: v.videoWidth || Math.round(v.getBoundingClientRect().width), height: v.videoHeight || Math.round(v.getBoundingClientRect().height), duration: isFinite(v.duration) ? Number(v.duration.toFixed(2)) : null, readyState: v.readyState, paused: v.paused });
+  }
+  for (const img of document.querySelectorAll('img')) {
+    const r = img.getBoundingClientRect();
+    if (r.width < 180 || r.height < 180) continue;
+    const src = img.currentSrc || img.src || '';
+    if (!src || src.startsWith('data:image/svg')) continue;
+    items.push({ kind: 'image', src, width: img.naturalWidth || Math.round(r.width), height: img.naturalHeight || Math.round(r.height), alt: (img.alt || '').slice(0, 80) });
+  }
+  const out = { url: location.href, items: items.slice(0, 15) };
+  if (typeof downloadIdx === 'number' && downloadIdx >= 1 && downloadIdx <= out.items.length) {
+    const target = out.items[downloadIdx - 1];
+    if (!target.src) { out.downloadError = 'selected media element has no readable src URL'; return JSON.stringify(out); }
+    try {
+      const resp = await fetch(target.src, { credentials: 'include' });
+      if (!resp.ok) { out.downloadError = 'HTTP ' + resp.status; return JSON.stringify(out); }
+      const blob = await resp.blob();
+      if (blob.size > 25 * 1024 * 1024) { out.downloadError = 'media larger than 25MB limit (' + blob.size + ' bytes)'; return JSON.stringify(out); }
+      const ab = await blob.arrayBuffer();
+      const bytes = new Uint8Array(ab);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      out.downloaded = { kind: target.kind, mime: blob.type || (target.kind === 'video' ? 'video/mp4' : 'image/png'), bytes: blob.size, base64: btoa(bin) };
+    } catch (e) {
+      out.downloadError = String(e && e.message || e);
+    }
+  }
+  return JSON.stringify(out);
+})"""
+
+
+def list_recent_downloads():
+    found = []
+    for folder in (Path("/home/desk/Downloads"), Path("/data/workspace/downloads")):
+        if not folder.exists():
+            continue
+        for p in folder.iterdir():
+            if p.is_file() and not p.name.endswith(".crdownload"):
+                st = p.stat()
+                found.append({"path": str(p), "name": p.name, "bytes": st.st_size, "mtime": round(st.st_mtime)})
+    found.sort(key=lambda x: x["mtime"], reverse=True)
+    return found[:10]
+
+
+def media_info(download_index=None):
+    t = current()
+    arg = str(int(download_index)) if isinstance(download_index, int) and download_index >= 1 else "null"
+    r = t.call("Runtime.evaluate", {"expression": f"({MEDIA_JS})({arg})", "awaitPromise": True, "returnByValue": True}, 25)
+    data = json.loads((r or {}).get("result", {}).get("value") or "{}")
+    saved_file = None
+    if isinstance(data.get("downloaded"), dict) and data["downloaded"].get("base64"):
+        dl = data.pop("downloaded")
+        raw = base64.b64decode(dl["base64"])
+        mime = str(dl.get("mime") or "")
+        ext = "mp4" if "mp4" in mime else "webm" if "webm" in mime else "jpg" if "jpeg" in mime else "webp" if "webp" in mime else ("mp4" if dl.get("kind") == "video" else "png")
+        out_dir = Path("/data/workspace/downloads")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"media_{int(time.time())}.{ext}"
+        out_path.write_bytes(raw)
+        saved_file = {"path": str(out_path), "bytes": len(raw), "mime": mime, "sha256": hashlib.sha256(raw).hexdigest()}
+    return {
+        "ok": True,
+        "text": json.dumps(
+            {
+                "url": data.get("url", ""),
+                "media": data.get("items", []),
+                "recentDownloads": list_recent_downloads(),
+                **({"savedFile": saved_file} if saved_file else {}),
+                **({"downloadError": data["downloadError"]} if data.get("downloadError") else {}),
+            },
+            ensure_ascii=False,
+        ),
+    }
+
+
 def fill(ref, text, submit=False):
     if not isinstance(text, str):
         raise PageError("text is required")
@@ -458,6 +581,10 @@ def do(a):
             open_url(a.get("url"), a.get("new_tab") is True)
         elif name == "page_click":
             click(a.get("ref"), a.get("double") is True)
+        elif name == "page_hover":
+            hover(a.get("ref"))
+        elif name == "page_media":
+            return media_info(a.get("download_index"))
         elif name == "page_fill":
             fill(a.get("ref"), a.get("text"), submit)
         elif name == "page_dialog":

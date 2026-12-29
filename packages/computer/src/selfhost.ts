@@ -98,10 +98,37 @@ export class SelfHostedDesktop {
     const make = (name: string, label: string, description: string, parameters: any, action: (a: any) => Record<string, unknown>, describe: (a: any) => string): RegisteredTool =>
       this.leased(defineTool({ name, label, description, parameters, meta: { capabilities: ["computer.use"], group: "computer", describe }, execute: async (a: any) => this.withPage(await this.client.action(action(a))) }) as RegisteredTool);
     return [
-      make("browser_read", "Read the page", "Read the page in your own browser as text, with a number before every link, button and field. Use from to read a long page further.", Type.Object({ from: Type.Optional(Type.Integer({ minimum: 1, description: "line to start at" })) }), (a) => ({ action: "page_read", ...a }), () => "read the page"),
+      make("browser_read", "Read the page", "Read the page in your own browser as text, with a number before every link, button, icon, video and field. Use from to read a long page further.", Type.Object({ from: Type.Optional(Type.Integer({ minimum: 1, description: "line to start at" })) }), (a) => ({ action: "page_read", ...a }), () => "read the page"),
       make("browser_click", "Click in the page", "Click a control of the page by its number. Returns the page after the click, with new numbers.", Type.Object({ ref, double: Type.Optional(Type.Boolean()) }), (a) => ({ action: "page_click", ...a }), (a) => `click [${a?.ref}]`),
+      make("browser_hover", "Hover over control", "Move the mouse over a control by its number to reveal hover-only buttons (like '...', 'Save', or 'Download') without clicking.", Type.Object({ ref }), (a) => ({ action: "page_hover", ...a }), (a) => `hover [${a?.ref}]`),
       make("browser_fill", "Fill a field", "Put text in a field by its number, replacing what is there, or pick a choice of a list by its text. Dates are YYYY-MM-DD and times HH:MM. submit presses Enter afterwards.", Type.Object({ ref, text: Type.String({ maxLength: 20_000 }), submit: Type.Optional(Type.Boolean()) }), (a) => ({ action: "page_fill", ...a }), (a) => `fill [${a?.ref}] "${String(a?.text ?? "").slice(0, 40)}"`),
       make("browser_dialog", "Answer a message box", "Accept or dismiss the message box the page shows (alert, confirm, prompt).", Type.Object({ accept: Type.Boolean(), text: Type.Optional(Type.String({ maxLength: 2000 })) }), (a) => ({ action: "page_dialog", ...a }), (a) => (a?.accept ? "accept the box" : "dismiss the box")),
+      this.leased(defineTool({
+        name: "browser_som",
+        label: "Set-of-Marks screenshot",
+        description: "Capture a screenshot with numbered red boxes [1]..[N] drawn over every visible interactive control, matching browser_click(ref) numbers so you never guess pixel coordinates.",
+        parameters: Type.Object({}),
+        meta: { capabilities: ["computer.use"], group: "computer", describe: () => "set-of-marks screenshot" },
+        execute: async () => {
+          const r = await this.client.action({ action: "page_read" });
+          const shot = await this.client.action({ action: "som_screenshot" });
+          const failed = isDesktopdError(r) || isDesktopdError(shot);
+          const text = typeof r.text === "string" ? wrapUntrusted(r.text, "web page") : "";
+          return { content: [...(text ? [{ type: "text" as const, text }] : []), ...desktopdResultToContent(shot).filter((c) => c.type === "image" || failed)], isError: failed };
+        },
+      }) as RegisteredTool),
+      this.leased(defineTool({
+        name: "browser_media",
+        label: "Inspect or save page media",
+        description: "List visible <video> and large <img> elements on the current page plus recent Chrome Downloads. Pass download_index (1-based) to save a user-accessible media asset directly to /data/workspace/downloads/ (then call asset_save to upload to Google Drive).",
+        parameters: Type.Object({ download_index: Type.Optional(Type.Integer({ minimum: 1, description: "1-based index from media list to save to /data/workspace/downloads/" })) }),
+        meta: { capabilities: ["computer.use"], group: "computer", describe: (a) => (a as { download_index?: number })?.download_index ? `save media #${(a as { download_index?: number }).download_index}` : "inspect page media" },
+        execute: async ({ download_index }) => {
+          const r = await this.client.action({ action: "page_media", ...(download_index ? { download_index } : {}) });
+          if (isDesktopdError(r)) return desktopdToolResult(r);
+          return textResult(String(r.text || "{}"));
+        },
+      }) as RegisteredTool),
       this.leased(defineTool({
         name: "browser_key", label: "Press a key", description: "Press a key in your own browser: Return, Escape, Tab, Page_Down, End, alt+Left (back), ctrl+w (close the tab), F5.",
         parameters: Type.Object({ key: Type.String({ minLength: 1, maxLength: 40 }) }), meta: { capabilities: ["computer.use"], group: "computer", describe: (a) => `key ${String((a as { key?: string })?.key ?? "")}` },
