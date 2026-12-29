@@ -55,6 +55,8 @@ interface ConvLoopState {
   sameSpotClickStreak: number;
   turnToolCalls: number;
   turnStartedAt: number;
+  pausedWaitMs: number;
+  pausedAt?: number;
   softToolCalls: number;
   maxToolCalls: number;
   softWallMs: number;
@@ -158,10 +160,10 @@ function defaultBudgets(opts: TurnBudgetOptions = {}): {
 } {
   const isDeep = opts.kind === "task" || opts.level === "L3";
   return {
-    softToolCalls: opts.softToolCalls ?? (isDeep ? 34 : 18),
-    maxToolCalls: opts.maxToolCalls ?? (isDeep ? 48 : 26),
-    softWallMs: opts.softWallMs ?? (isDeep ? 420_000 : 120_000),
-    maxWallMs: opts.maxWallMs ?? (isDeep ? 540_000 : 180_000),
+    softToolCalls: opts.softToolCalls ?? (isDeep ? 36 : 26),
+    maxToolCalls: opts.maxToolCalls ?? (isDeep ? 52 : 38),
+    softWallMs: opts.softWallMs ?? (isDeep ? 420_000 : 180_000),
+    maxWallMs: opts.maxWallMs ?? (isDeep ? 540_000 : 300_000),
   };
 }
 
@@ -197,6 +199,7 @@ export class LoopGuard {
         sameSpotClickStreak: 0,
         turnToolCalls: 0,
         turnStartedAt: this.now(),
+        pausedWaitMs: 0,
         ...b,
         turnWarnedSoft: false,
         takeoverFailedCount: 0,
@@ -230,6 +233,7 @@ export class LoopGuard {
       sameSpotClickStreak: 0,
       turnToolCalls: 0,
       turnStartedAt: this.now(),
+      pausedWaitMs: 0,
       ...b,
       turnWarnedSoft: false,
       takeoverFailedCount: 0,
@@ -261,6 +265,38 @@ export class LoopGuard {
     return this.state.get(key)?.repeatedCount ?? 0;
   }
 
+  /** Pauses the wall-clock budget while legitimately waiting for owner input or OTP delivery. */
+  pauseTimer(key: string): void {
+    const conv = this.state.get(key);
+    if (!conv || conv.pausedAt !== undefined) return;
+    conv.pausedAt = this.now();
+  }
+
+  /** Resumes the wall-clock budget after a legitimate wait ends. */
+  resumeTimer(key: string): void {
+    const conv = this.state.get(key);
+    if (!conv || conv.pausedAt === undefined) return;
+    conv.pausedWaitMs += Math.max(0, this.now() - conv.pausedAt);
+    conv.pausedAt = undefined;
+  }
+
+  private effectiveElapsedMs(conv: ConvLoopState): number {
+    const livePause = conv.pausedAt !== undefined ? Math.max(0, this.now() - conv.pausedAt) : 0;
+    return Math.max(0, this.now() - conv.turnStartedAt - conv.pausedWaitMs - livePause);
+  }
+
+  /**
+   * True when the turn has hit (or is 1 call away from) its hard safety cap.
+   * Callers (like Brain post-review) MUST accept the agent's wrap-up reply instead of forcing another loop!
+   */
+  isBudgetExhausted(key: string): boolean {
+    const conv = this.state.get(key);
+    if (!conv) return false;
+    if (conv.hardStopReason) return true;
+    if (conv.turnToolCalls >= conv.maxToolCalls - 1) return true;
+    return this.effectiveElapsedMs(conv) >= conv.maxWallMs;
+  }
+
   /**
    * HARD Circuit Breaker called inside `beforeToolCall` (via `refuseTool`).
    * Returns a block reason string when a runaway loop or turn budget cap is tripped; undefined otherwise.
@@ -271,7 +307,7 @@ export class LoopGuard {
     if (!conv) return undefined;
 
     const a = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
-    const elapsedMs = this.now() - conv.turnStartedAt;
+    const elapsedMs = this.effectiveElapsedMs(conv);
 
     // 1. Hard turn budget (tool-call cap or wall-clock cap) -> force immediate wrap-up!
     if (conv.turnToolCalls >= conv.maxToolCalls || elapsedMs >= conv.maxWallMs) {
@@ -314,6 +350,7 @@ export class LoopGuard {
 
     // Any allowed tool call resets consecutive blocked-attempt counter
     conv.blockedStreak = 0;
+    if (tool === "mailbox_wait_otp") this.pauseTimer(key);
     return undefined;
   }
 
@@ -349,6 +386,7 @@ export class LoopGuard {
     isError: boolean,
     content: unknown,
   ): string | undefined {
+    if (tool === "mailbox_wait_otp") this.resumeTimer(key);
     const conv = this.ensure(key);
     conv.turnToolCalls += 1;
     conv.blockedStreak = 0;

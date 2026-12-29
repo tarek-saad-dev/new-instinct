@@ -165,7 +165,11 @@ export function autonomousAuthGuidance(): string {
     "   - Call `mailbox_create` (it creates a real inbox in <1s and saves it to the Mailbox Library, plus returns a strong `suggestedPassword`).",
     "   - Prefer 'Verification Code' / 'Continue with Email' / 'Sign up with Email' tabs. Fill the email (and `suggestedPassword` if required), accept terms if needed, and click Sign up / Send code.",
     "   - Call `mailbox_wait_otp` with that email to automatically fetch the 4–8 digit OTP code or verification link (waits up to 45s).",
-    "   - Enter the OTP or open the verification link to complete login. If a site rejects a disposable domain, call `mailbox_create` again with `excludeProviders` to get a different domain.",
+    "   - Enter the OTP or open the verification link to complete login. If a site rejects a disposable domain OR OTP does not arrive, DO NOT create another inbox from the SAME provider — call `mailbox_create` with `excludeProviders` containing the failed provider to rotate to a DIFFERENT domain/provider (e.g. `mail.tm`, `maildrop`, `tempmail.lol`), OR pivot to 'Continue with Google' / another saved Gmail.",
+    "   - **Self-Healing Form & Obstacle Rules**:",
+    "     * NEVER restart a sign-up from scratch if you already passed OTP or are halfway through a form! Call `browser_read` to inspect the current screen and finish the remaining fields.",
+    "     * If `browser_fill` fails with `use browser_click on it` (e.g. Month/Day/Year dropdowns), immediately call `browser_click` on that element, read the options, and select. Use a sensible adult default birthdate (e.g. January 15, 1995) unless the owner specified one — do NOT ask the owner for routine signup fields.",
+    "     * If `web_search` returns no results, stop searching and act directly on `browser_read` of the live page.",
     "   - As soon as login succeeds, call `account_save` so the account is permanently saved in the Account Library for future reuse.",
     "4. **Hard Safety Gates (When to call `request_takeover`)**: NEVER attempt to solve or bypass a CAPTCHA / anti-bot puzzle, NEVER enter payment/credit card details, and NEVER bypass SMS phone 2FA. Only call `request_takeover` if you hit a CAPTCHA, SMS 2FA, payment wall, or after trying both Google SSO and Email+OTP without success — and state clearly what you already tried.",
   ].join("\n");
@@ -294,6 +298,15 @@ export class AccountVault {
           .all(businessId) as Array<Record<string, any>>)
       : (this.store.db.prepare("SELECT * FROM agent_mailboxes ORDER BY last_used_at DESC").all() as Array<Record<string, any>>);
     return rows.map((r) => this.mapMailbox(r));
+  }
+
+  findMailbox(emailOrId: string): MailboxRecord | undefined {
+    const needle = emailOrId.trim().toLowerCase();
+    if (!needle) return undefined;
+    const row = this.store.db
+      .prepare("SELECT * FROM agent_mailboxes WHERE id = ? OR lower(email) = ? LIMIT 1")
+      .get(emailOrId.trim(), needle) as Record<string, any> | undefined;
+    return row ? this.mapMailbox(row) : undefined;
   }
 
   listAccounts(filter: { domain?: string; businessId?: string } = {}): SiteAccountRecord[] {
@@ -817,7 +830,20 @@ export class AccountVault {
             ...(timeoutSec ? { timeoutSec } : {}),
           });
           if (!r.found || !r.message) {
-            return textResult(JSON.stringify({ found: false, checkedCount: r.checkedCount, hint: "No verification email received yet. Check if the site asked to resend or rejected the email domain." }));
+            const mb = this.findMailbox(email);
+            const failedProv = mb?.provider ?? "unknown";
+            return textResult(
+              JSON.stringify({
+                found: false,
+                checkedCount: r.checkedCount,
+                failedProvider: failedProv,
+                hint: `No verification email received on ${failedProv} (${email}). Do NOT retry the same provider.`,
+                recoveryAction:
+                  failedProv !== "unknown" && failedProv !== "owner"
+                    ? `Call mailbox_create with excludeProviders: ["${failedProv}"] to rotate to a DIFFERENT email provider/domain, OR pivot to 'Continue with Google' / another saved account.`
+                    : "Check the page with browser_read for a Resend button, domain rejection error, or pivot to 'Continue with Google'.",
+              }),
+            );
           }
           return textResult(
             JSON.stringify(
