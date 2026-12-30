@@ -1,0 +1,39 @@
+# Opt-in isolated CLI Worker sidecar compose overlay (W15.1B)
+# Usage: docker compose -f deploy/compose.yml -f deploy/compose.worker-cli.yml up -d worker-cli
+# One-time official account login (persists across restarts in /var/lib/new-instinct/cli-auth):
+#   docker exec -it new-instinct-worker-cli-1 codex login --device-auth
+#   docker exec -it new-instinct-worker-cli-1 claude auth login
+
+services:
+  worker-cli:
+    image: new-instinct-worker-cli:${RELEASE:-latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker-cli
+    restart: unless-stopped
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      HOME: /home/worker
+      GEMINI_FORCE_FILE_STORAGE: "true"
+      CLI_WORKER_PORT: "5931"
+      CLI_WORKER_TOKEN: "${CLI_WORKER_TOKEN:-}"
+      # Explicitly ensure NO external inference API keys leak into subscription_only worker
+      OPENAI_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      GEMINI_API_KEY: ""
+      GROQ_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+    volumes:
+      - "${STATE_DIR:-/var/lib/new-instinct}/cli-auth:/home/worker"
+      - "${STATE_DIR:-/var/lib/new-instinct}/workspace:/data/workspace"
+    networks: [edge, inner]
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

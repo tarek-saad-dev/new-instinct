@@ -18,6 +18,8 @@ import type {
   WorkerExecutionOutput,
 } from "./workforce-orchestrator.js";
 import type { WorkforceModelCaller } from "./workforce-agent-runner.js";
+import { detectDeliverableIncompleteness } from "./workforce-truncation.js";
+import { SubscriptionResourceUnavailableError } from "./workforce-reasoning-worker.js";
 import { firstJson } from "./brain.js";
 
 export interface IndependentQaDeps {
@@ -68,15 +70,10 @@ export function createIndependentQaReviewer(deps: IndependentQaDeps) {
           continue;
         }
         const text = loaded.data.toString("utf8");
-        if (meta.name.endsWith(".svg") && !/<svg[\s>]/i.test(text)) {
-          deterministicIssues.push(`الملف "${meta.name}" ليس SVG صالحاً.`);
-        }
-        if (meta.name.endsWith(".json")) {
-          try {
-            JSON.parse(text);
-          } catch {
-            deterministicIssues.push(`الملف "${meta.name}" يحتوي على JSON غير صالح.`);
-          }
+        // Mandatory Regression Fixes #2, #4, #5: NEVER approve truncated or incomplete deliverables!
+        const completeness = detectDeliverableIncompleteness(text, { fileName: meta.name });
+        if (completeness.truncated) {
+          deterministicIssues.push(`المخرج "${meta.name}" غير مكتمل/مقطوع: ${completeness.reasons.join("؛ ")}`);
         }
         inspectedExcerpts.push(`### File: ${meta.name} (${loaded.data.length} bytes, id=${aid})\n${text.slice(0, 1800)}`);
       }
@@ -142,8 +139,15 @@ export function createIndependentQaReviewer(deps: IndependentQaDeps) {
           falseCompletionDetected: verdict === "rejected",
         };
       }
-    } catch {
-      // If QA AI model is temporarily unavailable, deterministic file-integrity check already passed
+    } catch (err) {
+      if (err instanceof SubscriptionResourceUnavailableError) {
+        return {
+          approved: false,
+          feedback: `تعذر إتمام مراجعة الجودة المستقلة تحت سياسة subscription_only لعدم وجود عامل CLI مصدّق: ${err.message}`,
+          missingCriteria: ["Independent AI QA blocked under subscription_only"],
+        };
+      }
+      // If QA AI model is temporarily unavailable outside subscription_only, deterministic completeness checks already passed
     }
 
     return {

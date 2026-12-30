@@ -25,6 +25,8 @@ import type {
 import type { AssetVault } from "./asset-vault.js";
 import type { ScopedMemoryStore } from "./scoped-memory.js";
 import type { ConnectorAuditEntry, CapabilityRouter } from "./capability-router.js";
+import { detectDeliverableIncompleteness } from "./workforce-truncation.js";
+import { SubscriptionResourceUnavailableError } from "./workforce-reasoning-worker.js";
 import { firstJson } from "./brain.js";
 
 export interface WorkforceModelCallRequest {
@@ -560,6 +562,27 @@ export class WorkforceAgentRunner {
         }
 
         // Action is "finish" or implicit completion JSON
+        // Mandatory Regression Fixes #2 & #3: detect truncated deliverables and auto-recover within call budget!
+        const candidateArtifacts = Array.isArray(parsed.artifacts)
+          ? (parsed.artifacts as Array<Record<string, unknown>>)
+          : [];
+        const truncIssues: string[] = [];
+        for (const a of candidateArtifacts) {
+          const nm = String(a?.name || "").trim();
+          const ct = String(a?.content || "");
+          if (nm && ct) {
+            const check = detectDeliverableIncompleteness(ct, { fileName: nm });
+            if (check.truncated) {
+              truncIssues.push(`${nm}: ${check.reasons.join("; ")}`);
+            }
+          }
+        }
+        if (truncIssues.length > 0 && modelCalls < this.maxModelCalls) {
+          transcript.push(
+            `[AUTOMATIC COMPLETENESS RECOVERY] Your finish deliverable(s) appeared incomplete or truncated:\n- ${truncIssues.join("\n- ")}\nRegenerate the COMPLETE, untruncated deliverable(s) now and return {"action": "finish", ...}.`,
+          );
+          continue;
+        }
         finalParsed = parsed;
         break;
       }
@@ -624,13 +647,18 @@ export class WorkforceAgentRunner {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isSubUnavailable = err instanceof SubscriptionResourceUnavailableError;
       return {
         ok: false,
-        summary: `فشل تنفيذ "${task.title}" عبر المحرك الذكي: ${msg}`,
-        error: msg,
-        resourceUsed: lastModel ? `${lastProvider}/${lastModel}` : "no_live_model",
+        blocked: isSubUnavailable,
+        unavailableConnector: isSubUnavailable ? "subscription_only (no authenticated CLI worker)" : undefined,
+        summary: isSubUnavailable
+          ? `متوقف تحت سياسة subscription_only لعدم وجود عامل CLI مصدّق: ${msg}`
+          : `فشل تنفيذ "${task.title}" عبر المحرك الذكي: ${msg}`,
+        error: isSubUnavailable ? undefined : msg,
+        resourceUsed: lastModel ? `${lastProvider}/${lastModel}` : "no_eligible_worker",
         costUsd: Number(totalCostUsd.toFixed(6)),
-        executionClassification: "BLOCKED",
+        executionClassification: isSubUnavailable ? "HUMAN_INPUT_REQUIRED" : "BLOCKED",
         executionLayer: lastLayer,
         providerUsed: lastProvider || "none",
         modelUsed: lastModel || "none",
@@ -638,7 +666,9 @@ export class WorkforceAgentRunner {
         modelCalls,
         toolCalls,
         toolEvidence,
-        blockerReason: `تعذر إكمال التنفيذ بالذكاء الاصطناعي بعد ${Date.now() - startedAt}ms: ${msg}`,
+        blockerReason: isSubUnavailable
+          ? msg
+          : `تعذر إكمال التنفيذ بالذكاء الاصطناعي بعد ${Date.now() - startedAt}ms: ${msg}`,
       };
     } finally {
       clearTimeout(timer);

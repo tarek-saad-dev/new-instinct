@@ -901,6 +901,8 @@ export class WorkforceOrchestrator {
     maxConcurrentWorkers?: number;
     deadline?: string | null;
     customTasks?: PlannedSubtaskSpec[];
+    /** If true (subscription_only policy), NEVER silently fall back to deterministic template specs! */
+    forbidTemplateFallback?: boolean;
   }): Promise<{ run: WorkforceRunRecord; tasks: DelegatedTaskRecord[] }> {
     if (input.customTasks?.length || !this.executePlan) {
       return this.planObjective(input);
@@ -923,8 +925,35 @@ export class WorkforceOrchestrator {
           plannerModel: aiPlan.plannerModel,
         });
       }
-    } catch {
-      /* fall through to deterministic fallback with honest provenance */
+    } catch (err) {
+      if (input.forbidTemplateFallback) {
+        // Persist the blocked run durably with exact blocker — ZERO template substitution!
+        const runId = `wfr_${randomBytes(5).toString("hex")}`;
+        const now = new Date().toISOString();
+        const reason = err instanceof Error ? err.message : String(err);
+        this.store.db
+          .prepare(
+            `INSERT INTO ai_workforce_runs (
+              id, business_id, project_id, owner_objective, initiator_employee_id,
+              status, budget_usd, spent_usd, max_concurrent_workers, consolidated_report,
+              plan_provenance, planner_model, created_at, finished_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'blocked', ?, 0, ?, ?, 'HUMAN_INPUT_REQUIRED', 'subscription_only_blocked', ?, ?, ?)`,
+          )
+          .run(
+            runId,
+            businessId,
+            projectId,
+            input.ownerObjective.trim(),
+            input.initiatorEmployeeId?.trim() || "emp-exec-director",
+            budgetUsd,
+            Math.max(1, Math.min(6, Number(input.maxConcurrentWorkers ?? 2))),
+            `# متوقف تحت سياسة subscription_only\n\n${reason}\n\nلم يتم استخدام أي API Key خارجي ولم يتم توليد أي قالب بديل.`,
+            now,
+            now,
+            now,
+          );
+        return { run: this.getRun(runId)!.run, tasks: [] };
+      }
     }
     return this.planObjective({
       ...input,

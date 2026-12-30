@@ -1222,13 +1222,29 @@ function workforceView(root) {
   const loadTab = async () => {
     try {
       if (wfTab === "command") {
-        const [ov, met] = await Promise.all([api("workforce/overview"), api("workforce/metrics")]);
+        const [ov, met, pol] = await Promise.all([
+          api("workforce/overview"),
+          api("workforce/metrics"),
+          api("workforce/policy").catch(() => ({ policy: { mode: "hybrid_free" }, admission: null })),
+        ]);
         const sum = ov.summary || {};
         const wm = met.workforce || {};
         const sys = met.system || {};
+        const activeMode = pol?.policy?.mode || "hybrid_free";
         const objIn = h("textarea", { rows: 3, placeholder: "اكتب هدف تنفيذي للمدير التنفيذي (مثال: جهز حملة إطلاق لخدمة Advanced Cut تشمل دراسة المنافسين و5 أفكار إعلانية و3 سكريبتات Reels وتصميم إعلاني وتعليق صوتي وخطة نشر)…" });
         const bizSel = h("select", { style: "width:auto" }, ...(S?.businesses || [{ id: "default", name: "الافتراضي" }]).map((b) => h("option", { value: b.id }, `${b.icon || "🏢"} ${b.name}`)));
         const projSel = h("select", { style: "width:auto" }, ...(S?.projects || [{ id: "general", name: "عام" }]).map((p) => h("option", { value: p.id }, `${p.icon || "📁"} ${p.name}`)));
+        const modeSel = h("select", {
+          style: "width:auto",
+          onchange: act(async (e) => {
+            await api("workforce/policy", { mode: e.target.value });
+            toast(`تم تفعيل وضع التنفيذ: ${e.target.value}`);
+            await loadTab();
+          }),
+        },
+          h("option", { value: "subscription_only", selected: activeMode === "subscription_only" }, "🔒 Subscription Only (بدون API Keys)"),
+          h("option", { value: "hybrid_free", selected: activeMode === "hybrid_free" }, "⚡ Hybrid Free (CLIs + Free Gateway)"),
+          h("option", { value: "api_enabled", selected: activeMode === "api_enabled" }, "🔑 API Enabled (مصرح به فقط)"));
         const runDetailBox = h("div", { style: "margin-top:12px" });
 
         const showRunDetail = async (rid) => {
@@ -1281,7 +1297,9 @@ function workforceView(root) {
               h("span", { class: "chip ok" }, `🧠 Real AI: ${wm.realAiTasks ?? 0} · ${wm.totalModelCalls ?? 0} AI / ${wm.totalToolCalls ?? 0} tools`),
               h("span", { class: "chip" }, `🔁 نسبة التعديل: ${wm.revisionRatePct ?? 0}%`),
               h("span", { class: "chip" }, `🛟 تعافي: ${wm.recoveryRatePct ?? 0}%`),
-              h("span", { class: "chip" }, `💾 DB: ${((sys.dbSizeBytes || 0) / 1024).toFixed(0)} KB · RAM: ${sys.ramUsedPct ?? 0}%`))),
+              h("span", { class: "chip" }, `💾 DB: ${((sys.dbSizeBytes || 0) / 1024).toFixed(0)} KB · RAM: ${sys.ramUsedPct ?? 0}%`),
+              h("span", { class: "space" }),
+              modeSel)),
           h("form", {
             class: "panel",
             onsubmit: act(async (e) => {
@@ -1412,10 +1430,16 @@ function workforceView(root) {
               h("h3", { style: "margin:0" }, "⚡ بنية العمال الثلاثية على الـ VPS (Zero-API Workers)"),
               h("span", { class: "space" }),
               h("button", { class: "main", onclick: () => { location.hash = "#browser"; } }, "🖥️ فتح المتصفح (noVNC Takeover)")),
-            h("h4", { style: "margin:10px 0 6px" }, `Layer 1 — Headless CLIs (${(workersSnap.layer1CliWorkers || []).filter((c) => c.installed).length}/${(workersSnap.layer1CliWorkers || []).length} مثبت)`),
+            h("h4", { style: "margin:10px 0 6px" }, `Layer 1 — Native CLI Workers (8-State Audit: ${(workersSnap.nativeCliWorkers || []).filter((c) => c.state === "EXECUTION_VERIFIED" || c.state === "AUTHENTICATED").length}/${(workersSnap.nativeCliWorkers || []).length} جاهز)`),
             h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
-              (workersSnap.layer1CliWorkers || []).map((c) =>
-                h("span", { class: `chip ${c.installed ? "ok" : ""}`, dir: "ltr", title: c.note }, `${c.installed ? "✅" : "⚪"} ${c.id}${c.version ? ` (${c.version})` : ""}`))),
+              (workersSnap.nativeCliWorkers || workersSnap.layer1CliWorkers || []).map((c) =>
+                h("span", {
+                  class: `chip ${c.state === "EXECUTION_VERIFIED" ? "ok" : c.state === "AUTHENTICATED" ? "prov" : ""}`,
+                  dir: "ltr",
+                  title: c.signInGuidance || c.note || "",
+                }, `${c.state === "EXECUTION_VERIFIED" ? "✅" : c.state === "AUTHENTICATED" ? "🔑" : c.state === "NEEDS_LOGIN" ? "🟡" : "⚪"} ${c.id}: ${c.state || (c.installed ? "INSTALLED" : "NOT_INSTALLED")}${c.version ? ` (${c.version})` : ""}`))),
+            workersSnap.admission && h("div", { class: "hint", style: "margin-top:6px", dir: "ltr" },
+              `Admission (${workersSnap.admission.pressure.level}): CLI ${workersSnap.admission.activeUsage.cliJobs}/${workersSnap.admission.effectiveLimits.maxConcurrentCliJobs} · Browser ${workersSnap.admission.activeUsage.browserTasks}/${workersSnap.admission.effectiveLimits.maxActiveBrowserTasks} · Desktop ${workersSnap.admission.activeUsage.interactiveDesktops}/${workersSnap.admission.effectiveLimits.maxInteractiveDesktops} · Free RAM ${workersSnap.admission.pressure.freeRamMb} MB`),
             h("h4", { style: "margin:12px 0 6px" }, `Layer 2 — Shared Browser Profiles (${(workersSnap.layer2BrowserProfiles || []).length})`),
             h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
               (workersSnap.layer2BrowserProfiles || []).map((p) =>

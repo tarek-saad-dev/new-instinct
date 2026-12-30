@@ -57,9 +57,18 @@ import {
 import { WorkforceRegistry, type AutonomyLevel, type EmployeeAvailability } from "./workforce-registry.js";
 import { WorkforceOrchestrator } from "./workforce-orchestrator.js";
 import { WorkforceAgentRunner, type WorkforceModelCaller } from "./workforce-agent-runner.js";
-import { buildCollaborationTools } from "./workforce-collab-tools.js";
+import { buildCollaborationTools, listCollabRequests } from "./workforce-collab-tools.js";
 import { createIndependentQaReviewer } from "./workforce-qa-reviewer.js";
 import { planObjectiveWithAI } from "./workforce-planner.js";
+import {
+  AdaptiveAdmissionController,
+  WorkforcePolicyStore,
+  type PolicyEvidence,
+  type WorkforceExecutionMode,
+} from "./workforce-policy.js";
+import { NativeCliWorkerRuntime, type NativeCliWorkerId } from "./native-cli-runtime.js";
+import { WorkforceReasoningWorker } from "./workforce-reasoning-worker.js";
+import { formatAssetContentType } from "./workforce-truncation.js";
 import { WorkforceComms, type WorkforceMessageType } from "./workforce-comms.js";
 import { CapabilityRouter } from "./capability-router.js";
 import { VpsWorkerManager } from "./vps-worker-manager.js";
@@ -154,6 +163,30 @@ export function createWebApp(deps: WebDeps) {
   const workforceComms = new WorkforceComms(durable, workforceRegistry);
   const capabilityRouter = new CapabilityRouter();
   const vpsWorkers = new VpsWorkerManager(durable, env);
+  const workforcePolicyStore = new WorkforcePolicyStore(
+    durable,
+    env.INSTINCT_WORKFORCE_MODE === "subscription_only" ? "subscription_only" : "hybrid_free",
+  );
+  const admissionController = new AdaptiveAdmissionController();
+  const nativeCliRuntime = new NativeCliWorkerRuntime({
+    store: durable,
+    jobsRoot: state.path("cli-jobs"),
+    env,
+    admission: admissionController,
+    onProgress: (ev) => {
+      try {
+        live.addStep("workforce", {
+          kind: "tool",
+          status: "running",
+          title: `[CLI:${ev.workerId}] ${ev.jobId}`,
+          detail: ev.chunk.slice(0, 180),
+          durationMs: 0,
+        });
+      } catch {
+        /* ignore during boot */
+      }
+    },
+  });
   let cachedCliProbes: Awaited<ReturnType<VpsWorkerManager["probeCliWorkers"]>> = [];
   void vpsWorkers.probeCliWorkers().then((p) => { cachedCliProbes = p; }).catch(() => {});
   const auditWorkforceCapabilities = () => {
@@ -179,7 +212,7 @@ export function createWebApp(deps: WebDeps) {
       virtualDesktopReady: vpsWorkers.getVirtualDesktopState().status === "running",
     });
   };
-  const callWorkforceModel: WorkforceModelCaller = async (req) => {
+  const callHubApiModel: WorkforceModelCaller = async (req) => {
     const availableHub = hub.models().filter((m) => m.available).map((m) => `${HUB_PREFIX}${m.name}`);
     const tierDefaults: Record<string, string[]> = {
       fast: [`${HUB_PREFIX}groq`, `${HUB_PREFIX}cerebras`, `${HUB_PREFIX}gemini`, `${HUB_PREFIX}role:agent-act`, `${HUB_PREFIX}auto`],
@@ -232,13 +265,52 @@ export function createWebApp(deps: WebDeps) {
     }
     throw new Error(`No live AI model succeeded (${errors.slice(0, 3).join("; ") || "none configured"})`);
   };
+  const reasoningWorker = new WorkforceReasoningWorker({
+    policyStore: workforcePolicyStore,
+    cliRuntime: nativeCliRuntime,
+    apiFallbackCaller: callHubApiModel,
+  });
+  let lastPolicyEvidence: PolicyEvidence | null = null;
+  const callWorkforceModel: WorkforceModelCaller = reasoningWorker.createCaller({
+    onEvidence: (ev) => {
+      lastPolicyEvidence = ev;
+    },
+  });
   const workforceAgentRunner = new WorkforceAgentRunner({
     callModel: callWorkforceModel,
     assetVault,
     scopedMemory,
     capabilityRouter,
     getCapabilityAudit: auditWorkforceCapabilities,
-    extraTools: buildCollaborationTools({ comms: workforceComms, registry: workforceRegistry }),
+    extraTools: buildCollaborationTools({
+      comms: workforceComms,
+      registry: workforceRegistry,
+      store: durable,
+      onAskColleague: async (req) => {
+        const colleague = workforceRegistry.getEmployee(req.toEmployeeId);
+        if (!colleague) return undefined;
+        const mems = scopedMemory
+          .listAuthorizedContext({
+            businessId: req.businessId,
+            departmentId: colleague.departmentId,
+            employeeId: colleague.id,
+            projectId: req.projectId,
+          })
+          .slice(0, 10);
+        const memText = mems.map((m) => `- ${m.memKey}: ${m.valueText.slice(0, 260)}`).join("\n");
+        const aiRes = await callWorkforceModel({
+          tier: "smart",
+          preferredModels: [...colleague.preferredModels, ...colleague.fallbackModels],
+          system: `You are ${colleague.displayName} (${colleague.displayNameAr}), ${colleague.jobTitle}. Answer your colleague's question concisely using ONLY authorized scoped memory and verifiable facts.`,
+          prompt: `${memText ? `# Authorized Scoped Memory\n${memText}\n\n` : ""}# Colleague Question from ${req.fromEmployeeId}\n${req.question}`,
+        });
+        return {
+          reply: aiRes.text.slice(0, 2500),
+          assetIds: req.assetIds,
+          evidence: `Resolved via ${aiRes.executionLayer} (${aiRes.modelUsed}); ${mems.length} memory entries checked.`,
+        };
+      },
+    }),
   });
   const workforceQaReviewer = createIndependentQaReviewer({
     assetVault,
@@ -1260,7 +1332,7 @@ export function createWebApp(deps: WebDeps) {
             if (!asset) return json(res, 404, { error: "asset not found" });
             return json(res, 200, { asset, revisions: assetVault.listRevisions(aid) });
           }
-          if (parts[2] === "content") {
+          if (parts[2] === "content" || (parts[2] === "download" && url.searchParams.get("raw") === "1")) {
             const preferApproved = url.searchParams.get("approved") === "true";
             const revisionId = url.searchParams.get("revisionId") || undefined;
             const asset = assetVault.getAsset(aid);
@@ -1269,6 +1341,7 @@ export function createWebApp(deps: WebDeps) {
             if (!revId) return json(res, 404, { error: "revision not found" });
             const rev = assetVault.getRevision(revId);
             if (!rev) return json(res, 404, { error: "revision not found" });
+            const contentType = formatAssetContentType(rev.mimeType);
             const rangeHeader = req.headers.range;
             // Smart Streaming: if cold on Drive AND client sent HTTP Range, proxy Range straight from Drive (0 full download!)
             if (!assetVault.getBackend(rev.backendId).exists(rev.storageKey) && rev.remoteFileId) {
@@ -1277,7 +1350,7 @@ export function createWebApp(deps: WebDeps) {
                   const upstream = await gdrive.proxyRemoteRange(rev, rangeHeader);
                   if (upstream.ok && upstream.body) {
                     res.writeHead(upstream.status, {
-                      "content-type": rev.mimeType,
+                      "content-type": contentType,
                       ...(upstream.headers.get("content-length") ? { "content-length": upstream.headers.get("content-length")! } : {}),
                       ...(upstream.headers.get("content-range") ? { "content-range": upstream.headers.get("content-range")! } : {}),
                       "accept-ranges": "bytes",
@@ -1310,7 +1383,7 @@ export function createWebApp(deps: WebDeps) {
               const opened = assetVault.openAssetStream(aid, { revisionId: rev.id, range: { start, end } });
               if (!opened) return json(res, 404, { error: "blob missing" });
               res.writeHead(206, {
-                "content-type": rev.mimeType,
+                "content-type": contentType,
                 "content-length": String(end - start + 1),
                 "content-range": `bytes ${start}-${end}/${rev.sizeBytes}`,
                 "accept-ranges": "bytes",
@@ -1323,7 +1396,7 @@ export function createWebApp(deps: WebDeps) {
             const opened = assetVault.openAssetStream(aid, { revisionId: rev.id });
             if (!opened) return json(res, 404, { error: "blob missing" });
             res.writeHead(200, {
-              "content-type": rev.mimeType,
+              "content-type": contentType,
               "content-length": String(rev.sizeBytes),
               "accept-ranges": "bytes",
               "etag": `"${rev.sha256}"`,
@@ -1910,9 +1983,28 @@ export function createWebApp(deps: WebDeps) {
             return json(res, 200, { connectors: auditWorkforceCapabilities() });
           }
           if (sub === "workers") {
-            const snap = await vpsWorkers.getSnapshot(url.searchParams.has("fresh"));
+            const [snap, nativeWorkers] = await Promise.all([
+              vpsWorkers.getSnapshot(url.searchParams.has("fresh")),
+              nativeCliRuntime.auditWorkers(),
+            ]);
             cachedCliProbes = snap.layer1CliWorkers;
-            return json(res, 200, snap);
+            return json(res, 200, {
+              ...snap,
+              policy: workforcePolicyStore.getPolicy(),
+              nativeCliWorkers: nativeWorkers,
+              recentCliJobs: nativeCliRuntime.listRecentJobs(20),
+              admission: admissionController.snapshot(),
+            });
+          }
+          if (sub === "policy") {
+            return json(res, 200, {
+              policy: workforcePolicyStore.getPolicy(),
+              admission: admissionController.snapshot(),
+              lastEvidence: lastPolicyEvidence,
+            });
+          }
+          if (sub === "collab-requests") {
+            return json(res, 200, { requests: listCollabRequests(durable, url.searchParams.get("runId") || undefined) });
           }
           if (sub === "metrics") {
             const emps = workforceRegistry.listEmployees();
@@ -2123,23 +2215,51 @@ export function createWebApp(deps: WebDeps) {
               return updated ? json(res, 200, { ok: true, employee: updated }) : json(res, 404, { error: "employee not found" });
             }
           }
+          if (sub === "policy") {
+            const mode = str(body.mode) as WorkforceExecutionMode;
+            if (mode !== "subscription_only" && mode !== "hybrid_free" && mode !== "api_enabled") {
+              return json(res, 400, { error: "mode must be subscription_only | hybrid_free | api_enabled" });
+            }
+            const policy = workforcePolicyStore.setMode(mode);
+            return json(res, 200, { ok: true, policy });
+          }
           if (sub === "runs") {
             if (!id) {
               const objective = str(body.objective) || str(body.ownerObjective);
               if (!objective) return json(res, 400, { error: "objective is required" });
-              const planned = await workforceOrchestrator.planObjectiveAsync({
-                ownerObjective: objective,
-                businessId: str(body.businessId) || "default",
-                projectId: str(body.projectId) || "general",
-                initiatorEmployeeId: str(body.initiatorEmployeeId) || "emp-exec-director",
-                ...(Number.isFinite(Number(body.budgetUsd)) ? { budgetUsd: Number(body.budgetUsd) } : {}),
-                ...(Number.isFinite(Number(body.maxConcurrentWorkers)) ? { maxConcurrentWorkers: Number(body.maxConcurrentWorkers) } : {}),
-              });
-              if (body.autoExecute !== false) {
-                const executed = await workforceOrchestrator.executeRun(planned.run.id);
-                return json(res, 200, { ok: true, ...executed });
+              const activePolicy = workforcePolicyStore.getPolicy(
+                body.executionMode === "subscription_only" || body.executionMode === "hybrid_free" || body.executionMode === "api_enabled"
+                  ? (body.executionMode as WorkforceExecutionMode)
+                  : undefined,
+              );
+              const prevMode = workforcePolicyStore.getPolicy().mode;
+              if (body.executionMode && body.executionMode !== prevMode) {
+                workforcePolicyStore.setMode(activePolicy.mode);
               }
-              return json(res, 200, { ok: true, ...planned });
+              try {
+                lastPolicyEvidence = null;
+                const planned = await workforceOrchestrator.planObjectiveAsync({
+                  ownerObjective: objective,
+                  businessId: str(body.businessId) || "default",
+                  projectId: str(body.projectId) || "general",
+                  initiatorEmployeeId: str(body.initiatorEmployeeId) || "emp-exec-director",
+                  forbidTemplateFallback: activePolicy.mode === "subscription_only",
+                  ...(Number.isFinite(Number(body.budgetUsd)) ? { budgetUsd: Number(body.budgetUsd) } : {}),
+                  ...(Number.isFinite(Number(body.maxConcurrentWorkers)) ? { maxConcurrentWorkers: Number(body.maxConcurrentWorkers) } : {}),
+                });
+                if (planned.run.status === "blocked" || planned.tasks.length === 0) {
+                  return json(res, 200, { ok: true, ...planned, policy: activePolicy, policyEvidence: lastPolicyEvidence });
+                }
+                if (body.autoExecute !== false) {
+                  const executed = await workforceOrchestrator.executeRun(planned.run.id);
+                  return json(res, 200, { ok: true, ...executed, policy: activePolicy, policyEvidence: lastPolicyEvidence });
+                }
+                return json(res, 200, { ok: true, ...planned, policy: activePolicy, policyEvidence: lastPolicyEvidence });
+              } finally {
+                if (body.executionMode && body.executionMode !== prevMode) {
+                  workforcePolicyStore.setMode(prevMode);
+                }
+              }
             }
             if (action === "execute" || action === "resume") {
               const executed = await workforceOrchestrator.executeRun(id);
@@ -2171,6 +2291,18 @@ export function createWebApp(deps: WebDeps) {
             if (id === "profiles" && action === "release") {
               const pid = str(body.profileId);
               return pid ? json(res, 200, { ok: vpsWorkers.releaseBrowserProfile(pid) }) : json(res, 400, { error: "profileId required" });
+            }
+            if (id === "cli" && action === "verify") {
+              const wid = str(body.workerId) as NativeCliWorkerId;
+              if (!wid) return json(res, 400, { error: "workerId required" });
+              const job = await nativeCliRuntime.runJob({
+                workerId: wid,
+                prompt: str(body.prompt) || 'Reply with ONLY valid JSON: {"verified":true,"worker":"' + wid + '"}',
+                policy: workforcePolicyStore.getPolicy("subscription_only"),
+                cleanupWorkDir: true,
+              });
+              const statuses = await nativeCliRuntime.auditWorkers();
+              return json(res, 200, { ok: job.status === "completed", job, worker: statuses.find((s) => s.id === wid) });
             }
           }
           if (sub === "messages") {

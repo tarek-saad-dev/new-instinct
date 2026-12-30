@@ -1,0 +1,43 @@
+# Isolated Versioned CLI Worker Runtime Image (W15.1B)
+# Keeps `Dockerfile.agent` lean while providing official subscription-authenticated CLI tools
+# (Codex CLI, Claude Code, OpenCode, Kilo, Gemini CLI) under a dedicated non-root user.
+#
+# Security guarantees:
+# - Non-root UID/GID 10001:10001
+# - No Docker socket, no host root filesystem, no production API keys mounted
+# - Persistent official account logins stored ONLY in /home/worker (mounted volume)
+# - Per-task isolated work directories under /data/workspace/cli-jobs
+
+FROM node:22-slim AS runtime
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+       ca-certificates curl git python3 ripgrep procps \
+  && rm -rf /var/lib/apt/lists/*
+
+# Install official subscription-compatible headless CLIs
+RUN npm install -g --no-audit --no-fund \
+      @openai/codex \
+      @anthropic-ai/claude-code \
+      opencode-ai \
+      @kilocode/cli \
+      @google/gemini-cli \
+  && npm cache clean --force
+
+RUN groupadd --system worker --gid 10001 \
+  && useradd --system --gid worker --uid 10001 --create-home --home-dir /home/worker --shell /bin/bash worker \
+  && mkdir -p /data/workspace/cli-jobs /app \
+  && chown -R worker:worker /home/worker /data/workspace /app
+
+WORKDIR /app
+USER 10001:10001
+
+ENV HOME=/home/worker \
+    NODE_ENV=production \
+    GEMINI_FORCE_FILE_STORAGE=true \
+    DISABLE_AUTOUPDATER=1 \
+    DISABLE_TELEMETRY=1 \
+    KILO_TELEMETRY_LEVEL=off
+
+EXPOSE 5931
+CMD ["node", "-e", "console.log('worker-cli image ready; run codex login --device-auth or start cli-worker-daemon')"]
