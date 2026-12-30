@@ -18,9 +18,25 @@ An audit of the W0–W9 codebase (`9b96448`) identified the exact locations wher
 
 ## 2. Phased Delivery Gates
 
-- **Gate 1 (PR #48 — In Progress):** W10 Real Employee Intelligence Engine + W11 Dynamic Executive DAG Planner + Additive Provenance Schema + Live Wiring in `app.ts`.
-- **Gate 2 (PR #49 — Pending):** `DRVO-Agent-Control` Audit + W12 3-Layer VPS Zero-API Worker Architecture + Live Capability Probing.
+- **Gate 1 (PR #48 — MERGED `3b93436`):** W10 Real Employee Intelligence Engine + W11 Dynamic Executive DAG Planner + Additive Provenance Schema + Live Wiring in `app.ts`.
+- **Gate 2 (PR #49 — In Progress):** `DRVO-Agent-Control` Audit + W12 3-Layer VPS Zero-API Worker Architecture + Live Capability Probing (`vps-worker-manager.ts`).
 - **Gate 3 (PR #50 — Pending):** W13 Callable Collaboration Tools + W14 Independent AI Quality Controller + W15 Real-Time Employee SSE & noVNC Takeover + 4 Mandatory Live Acceptance Scenarios (A: CUT Marketing, B: Elegant Home, C: DRVO Technical, D: Customer Service).
+
+---
+
+## 2.1 DRVO-Agent-Control Audit Findings (W12)
+
+Audited `tarek-saad-dev/DRVO-Agent-Control` directly via GitHub API:
+- **Reusable Native CLI Adapters Found:**
+  - `backend/src/claude.ts`: `claude -p --output-format stream-json --verbose --model <model> --permission-mode bypassPermissions [--resume <id>]` (uses Claude Pro/Max subscription login; zero stored credentials).
+  - `backend/src/opencode.ts`: `opencode run --format json --model opencode/deepseek-v4.1-flash-free [--session <id>]`.
+  - `backend/src/kilo.ts`: `kilo run --format json --model kilo/upstage/solar-mini-4-5-free [--session <id>]`.
+  - `backend/src/cli-jobs.ts`: shared durable CLI job lifecycle, JSON event streaming, isolated git worktrees, rate-limit detection.
+- **Not Yet Implemented in `DRVO-Agent-Control`:** `freebuff`, `antigravity`, `codex`, `gemini` CLI adapters — classified honestly as `NEEDS_CONFIGURATION` (NOT prematurely `UNSUPPORTED`) with exact installation/Layer-3 requirements documented.
+- **Implemented in `packages/server/src/web/vps-worker-manager.ts`:**
+  - Layer 1: Live CLI binary probing (`claude`, `opencode`, `kilo`, `gemini`, `codex`, `freebuff`, `ollama`).
+  - Layer 2: Persistent shared browser profile pool (`profile_chatgpt`, `profile_claude`, `profile_gemini`, `profile_muse_1..3`) with per-profile locks & least-used Round-Robin Muse scheduling.
+  - Layer 3: On-demand Virtual Desktop lifecycle with strict RAM guard (`>= 1536 MB` free) and 15m idle auto-shutdown.
 
 ---
 

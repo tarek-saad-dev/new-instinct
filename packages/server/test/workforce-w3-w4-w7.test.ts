@@ -105,13 +105,13 @@ describe("Instinct AI Workforce — W3 Comms, W4 Capability Router & W7 Scoped M
       mcpConnectedCount: 0,
       whatsappConnected: false,
     });
-    expect(audit).toHaveLength(12);
+    expect(audit).toHaveLength(14);
     expect(audit.find((c) => c.id === "drvo_ai_providers")?.status).toBe("READY");
     expect(audit.find((c) => c.id === "google_drive")?.status).toBe("READY");
     expect(audit.find((c) => c.id === "elevenlabs")?.status).toBe("NEEDS_CONFIGURATION");
     expect(audit.find((c) => c.id === "muse")?.status).toBe("NEEDS_USER_AUTHORIZATION");
-    expect(audit.find((c) => c.id === "antigravity")?.status).toBe("UNSUPPORTED");
-    expect(audit.find((c) => c.id === "freebuff")?.status).toBe("UNSUPPORTED");
+    expect(audit.find((c) => c.id === "antigravity")?.status).toBe("NEEDS_CONFIGURATION");
+    expect(audit.find((c) => c.id === "freebuff")?.status).toBe("NEEDS_CONFIGURATION");
 
     // Audio capability fails honestly when ElevenLabs is NEEDS_CONFIGURATION
     const audioSel = router.selectResource(audit, {
