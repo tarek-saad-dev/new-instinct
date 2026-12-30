@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
 import { StateDir } from "@open-instinct/core";
 import { DurableStore } from "../src/web/durable-store.js";
@@ -53,7 +54,7 @@ if (process.argv.includes("login") && process.argv.includes("--device-auth")) {
       { encoding: "utf8", mode: 0o755 },
     );
 
-    const daemonScript = path.resolve(process.cwd(), "deploy/worker-cli-daemon.mjs");
+    const daemonScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../deploy/worker-cli-daemon.mjs");
     daemon = spawn(process.execPath, [daemonScript], {
       env: {
         ...process.env,
