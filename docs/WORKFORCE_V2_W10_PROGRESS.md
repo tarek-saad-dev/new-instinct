@@ -19,8 +19,8 @@ An audit of the W0–W9 codebase (`9b96448`) identified the exact locations wher
 ## 2. Phased Delivery Gates
 
 - **Gate 1 (PR #48 — MERGED `3b93436`):** W10 Real Employee Intelligence Engine + W11 Dynamic Executive DAG Planner + Additive Provenance Schema + Live Wiring in `app.ts`.
-- **Gate 2 (PR #49 — In Progress):** `DRVO-Agent-Control` Audit + W12 3-Layer VPS Zero-API Worker Architecture + Live Capability Probing (`vps-worker-manager.ts`).
-- **Gate 3 (PR #50 — Pending):** W13 Callable Collaboration Tools + W14 Independent AI Quality Controller + W15 Real-Time Employee SSE & noVNC Takeover + 4 Mandatory Live Acceptance Scenarios (A: CUT Marketing, B: Elegant Home, C: DRVO Technical, D: Customer Service).
+- **Gate 2 (PR #49 — MERGED `672e402`):** `DRVO-Agent-Control` Audit + W12 3-Layer VPS Zero-API Worker Architecture + Live Capability Probing (`vps-worker-manager.ts`).
+- **Gate 3 (PR #50 — In Progress):** W13 Callable Collaboration Tools (`workforce-collab-tools.ts`, `max_hops=3`) + W14 Independent AI Quality Controller (`workforce-qa-reviewer.ts`) + W15 Real-Time Employee SSE, Direct Employee AI Chat, Provenance Badges & 3-Layer VPS Worker / noVNC Takeover UI.
 
 ---
 
