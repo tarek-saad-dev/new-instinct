@@ -58,9 +58,14 @@ const ANSI_RE = /\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\
 // Lightweight Python3 PTY bridge for Linux containers so interactive CLIs (claude, gemini, agy, etc.)
 // see isatty(0)==True, stay alive waiting for pasted auth codes, and accept stdin writes cleanly.
 const PYTHON_PTY_BRIDGE = `
-import os, pty, select, signal, subprocess, sys
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios
 cmd = sys.argv[1:]
 master, slave = pty.openpty()
+# Wide 2000-col PTY prevents terminal line-wrapping of long OAuth authorize URLs!
+try:
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 2000, 0, 0))
+except Exception:
+    pass
 proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
 os.close(slave)
 def forward_term(signum, frame):
@@ -553,10 +558,18 @@ async function probeWorker(spec) {
 // Active interactive login sessions (keyed by workerId)
 const loginSessions = new Map();
 
-function extractLoginDetails(text, authMethod) {
-  const clean = stripAnsi(text).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, " ");
-  // Prefer OAuth / login / authorize URLs if multiple URLs appear
-  const allUrls = clean.match(/https:\/\/[^\s"'<>)\]\x00-\x1F]+/gi) || [];
+function extractLoginDetails(rawText, authMethod) {
+  const raw = String(rawText || "");
+  // 1. First extract any complete unwrapped URL inside terminal OSC 8 hyperlinks (\x1B]8;;URL\x07)
+  const oscUrls = [];
+  const oscRe = /\x1B\]8;;(https:\/\/[^\x07\x1B\s]+)(?:\x07|\x1B\\)/gi;
+  let m;
+  while ((m = oscRe.exec(raw)) !== null) {
+    if (m[1]) oscUrls.push(m[1]);
+  }
+  const clean = stripAnsi(raw).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, " ");
+  const textUrls = clean.match(/https:\/\/[^\s"'<>)\]\x00-\x1F]+/gi) || [];
+  const allUrls = [...oscUrls, ...textUrls];
   const preferred =
     allUrls.find((u) => /oauth|authorize|login|device|auth|accounts\.google|claude\.ai/i.test(u)) ||
     allUrls[0] ||
@@ -624,13 +637,18 @@ function startLoginSession(spec) {
   const child = spawnLoginProcess(spec);
   session.child = child;
 
+  let rawOutputBuf = "";
   const append = (chunk) => {
-    const rawStr = stripAnsi(chunk.toString("utf8"));
+    const rawChunk = chunk.toString("utf8");
+    rawOutputBuf = (rawOutputBuf + rawChunk).slice(-12000);
+    const details = extractLoginDetails(rawOutputBuf, spec.authMethod);
+    if (details.verificationUrl && details.verificationUrl.length > session.verificationUrl.length) {
+      session.verificationUrl = details.verificationUrl;
+    }
+    if (details.deviceCode && !session.deviceCode) session.deviceCode = details.deviceCode;
+    const rawStr = stripAnsi(rawChunk);
     const scrubbed = scrubSecrets(rawStr, session.submittedSecrets);
     session.output = (session.output + scrubbed).slice(-6000);
-    const details = extractLoginDetails(session.output, spec.authMethod);
-    if (details.verificationUrl && !session.verificationUrl) session.verificationUrl = details.verificationUrl;
-    if (details.deviceCode && !session.deviceCode) session.deviceCode = details.deviceCode;
   };
 
   child.stdout?.on("data", append);
