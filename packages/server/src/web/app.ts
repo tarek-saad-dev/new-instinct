@@ -2480,6 +2480,13 @@ export function createWebApp(deps: WebDeps) {
               }
               return json(res, 404, { error: "connection not found" });
             }
+            if (id && action === "login" && subAction === "submit") {
+              if (!cliIds.has(id)) return json(res, 400, { error: "Code submission is only for CLI OAuth flows." });
+              const code = typeof body.code === "string" ? body.code.trim() : "";
+              if (!code) return json(res, 400, { error: "كود التفويض مطلوب." });
+              const submitted = await nativeCliRuntime.submitLoginCode(id as NativeCliWorkerId, code);
+              return json(res, submitted.ok ? 200 : 400, submitted);
+            }
             if (id && action === "login" && subAction === "complete") {
               const updated = vpsWorkers.markBrowserProfileAuth(id, "ready");
               return json(res, updated ? 200 : 404, { ok: updated, profileId: id, state: "AUTHENTICATED" });

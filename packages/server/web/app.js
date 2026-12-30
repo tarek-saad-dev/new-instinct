@@ -1348,41 +1348,122 @@ function workforceView(root) {
 
         const openCliLoginModal = async (item) => {
           await closeLoginModal();
-          const renderModal = (st) => {
+          const statusTag = h("span", { class: "tag running", dir: "ltr" }, "starting");
+          const msgBox = h("div");
+          const urlBox = h("div");
+          const deviceCodeBox = h("div");
+          const codeFormWrap = h("div", { style: "display:none;margin:12px 0;padding:12px;border-radius:10px;background:var(--soft)" });
+          const codeInput = h("input", {
+            type: "password",
+            autocomplete: "off",
+            spellcheck: "false",
+            placeholder: "الصق كود التفويض (Authentication Code) هنا…",
+            style: "flex:1;min-width:220px",
+            dir: "ltr",
+          });
+          const codeSubmitBtn = h("button", { class: "main", type: "submit" }, "📤 إرسال الكود");
+          const codeForm = h("form", {
+            class: "row",
+            style: "gap:8px;flex-wrap:wrap;margin-top:6px",
+            onsubmit: async (e) => {
+              e.preventDefault();
+              const val = codeInput.value.trim();
+              if (!val) return;
+              codeSubmitBtn.disabled = true;
+              codeSubmitBtn.textContent = "⏳ جاري التحقق…";
+              try {
+                const res = await api(`workforce/connections/${item.id}/login/submit`, { code: val });
+                codeInput.value = "";
+                if (res.login) updateModal(res.login);
+                if (!res.ok && res.error) toast(`⚠️ ${res.error}`);
+                if (res.login?.status === "authenticated") {
+                  if (loginPollTimer) { clearInterval(loginPollTimer); loginPollTimer = null; }
+                  toast(`✅ تم التحقق وربط ${item.nameAr} بنجاح!`);
+                  setTimeout(() => loadTab(), 900);
+                }
+              } catch (err) {
+                toast(`⚠️ ${err.message || String(err)}`);
+              } finally {
+                codeSubmitBtn.disabled = false;
+                codeSubmitBtn.textContent = "📤 إرسال الكود";
+              }
+            },
+          }, codeInput, codeSubmitBtn);
+          codeFormWrap.append(
+            h("div", { class: "hint" }, "2) انسخ كود التفويض من صفحة OAuth الرسمية والصقه هنا (لا يُسجَّل الكود أبداً في السجلات):"),
+            codeForm);
+
+          const outputBox = h("div");
+          const retryBtn = h("button", { class: "quiet", style: "display:none", onclick: () => openCliLoginModal(item) }, "🔄 إعادة المحاولة");
+          const closeBtn = h("button", { class: "quiet", onclick: () => closeLoginModal(item.id) }, "إلغاء");
+
+          loginModalHost.replaceChildren(
+            h("div", { class: "panel", style: "border:2px solid var(--accent);background:var(--card);margin-bottom:14px" },
+              h("div", { class: "row", style: "gap:8px;align-items:center;flex-wrap:wrap" },
+                h("strong", {}, `🔑 ربط حساب: ${item.nameAr}`),
+                statusTag,
+                h("span", { class: "space" }),
+                retryBtn,
+                closeBtn),
+              msgBox,
+              urlBox,
+              deviceCodeBox,
+              codeFormWrap,
+              outputBox));
+
+          const updateModal = (st) => {
             const done = st.status === "authenticated";
             const failed = st.status === "failed" || st.status === "expired";
-            loginModalHost.replaceChildren(
-              h("div", { class: "panel", style: "border:2px solid var(--accent);background:var(--card);margin-bottom:14px" },
-                h("div", { class: "row", style: "gap:8px;align-items:center" },
-                  h("strong", {}, `🔑 ربط حساب: ${item.nameAr}`),
-                  h("span", { class: `tag ${done ? "done" : failed ? "error" : "running"}`, dir: "ltr" }, st.status || "starting"),
-                  h("span", { class: "space" }),
-                  h("button", { class: "quiet", onclick: () => closeLoginModal(done ? null : item.id) }, done ? "إغلاق" : "إلغاء")),
-                done && h("p", { style: "color:var(--ok);font-weight:700;margin:8px 0" }, "✅ تم الربط بنجاح! الجلسة محفوظة على الـ VPS وجاهزة للتشغيل التلقائي."),
-                st.error && h("p", { style: "color:var(--bad);margin:8px 0" }, `⚠️ ${st.error}`),
-                st.verificationUrl && h("div", { style: "margin:10px 0" },
-                  h("div", { class: "hint" }, "1) افتح الرابط الرسمي وسجّل دخول حسابك:"),
-                  h("a", { href: st.verificationUrl, target: "_blank", rel: "noopener noreferrer", class: "main", style: "display:inline-block;padding:8px 14px;border-radius:8px;text-decoration:none;margin-top:4px", dir: "ltr" }, `🔗 ${st.verificationUrl}`)),
-                st.deviceCode && h("div", { style: "margin:10px 0;padding:12px;border-radius:10px;background:var(--soft);text-align:center" },
-                  h("div", { class: "hint" }, "2) أدخل كود التحقق (Device Code):"),
-                  h("div", { style: "font-size:28px;font-weight:800;letter-spacing:4px;margin:6px 0", dir: "ltr" }, st.deviceCode),
-                  h("button", { onclick: () => { navigator.clipboard?.writeText(st.deviceCode); toast("تم نسخ الكود ✅"); } }, "📋 نسخ الكود")),
-                !st.verificationUrl && !done && !failed && h("p", { class: "hint" }, "⏳ جاري تشغيل أمر تسجيل الدخول الرسمي واستخراج رابط التفويض…"),
-                st.recentOutput && h("details", { style: "margin-top:8px" },
-                  h("summary", { style: "cursor:pointer;font-size:12px" }, "مخرجات أمر تسجيل الدخول"),
-                  h("pre", { dir: "ltr", style: "white-space:pre-wrap;font-size:11px;background:var(--soft);padding:8px;border-radius:6px;max-height:140px;overflow:auto" }, st.recentOutput))));
+            statusTag.className = `tag ${done ? "done" : failed ? "error" : "running"}`;
+            statusTag.textContent = st.status || "starting";
+            retryBtn.style.display = failed ? "" : "none";
+            closeBtn.textContent = done || failed ? "إغلاق" : "إلغاء";
+            closeBtn.onclick = () => closeLoginModal(done || failed ? null : item.id);
+
+            msgBox.replaceChildren(
+              done ? h("p", { style: "color:var(--ok);font-weight:700;margin:8px 0" }, `✅ تم التحقق المستقل والربط بنجاح${st.accountLabel ? ` (${st.accountLabel})` : ""}! الجلسة محفوظة على الـ VPS وجاهزة للتشغيل التلقائي.`) : "",
+              st.error ? h("p", { style: "color:var(--bad);margin:8px 0" }, `⚠️ ${st.error}`) : "",
+              !st.verificationUrl && !done && !failed ? h("p", { class: "hint" }, "⏳ جاري تشغيل أمر تسجيل الدخول الرسمي واستخراج رابط التفويض…") : "",
+              st.codeSubmitted && !done && !failed ? h("p", { class: "hint" }, "⏳ تم إرسال الكود إلى الجلسة النشطة — جاري التحقق المستقل من حالة التوثيق…") : "");
+
+            urlBox.replaceChildren(
+              st.verificationUrl && !done
+                ? h("div", { style: "margin:10px 0" },
+                    h("div", { class: "hint" }, "1) افتح الرابط الرسمي وسجّل دخول حسابك:"),
+                    h("a", { href: st.verificationUrl, target: "_blank", rel: "noopener noreferrer", class: "main", style: "display:inline-block;padding:8px 14px;border-radius:8px;text-decoration:none;margin-top:4px;word-break:break-all", dir: "ltr" }, `🔗 ${st.verificationUrl}`))
+                : "");
+
+            deviceCodeBox.replaceChildren(
+              st.deviceCode && !done
+                ? h("div", { style: "margin:10px 0;padding:12px;border-radius:10px;background:var(--soft);text-align:center" },
+                    h("div", { class: "hint" }, "2) أدخل كود التحقق (Device Code):"),
+                    h("div", { style: "font-size:28px;font-weight:800;letter-spacing:4px;margin:6px 0", dir: "ltr" }, st.deviceCode),
+                    h("button", { onclick: () => { navigator.clipboard?.writeText(st.deviceCode); toast("تم نسخ الكود ✅"); } }, "📋 نسخ الكود"))
+                : "");
+
+            // Show secure auth-code input whenever CLI accepts pasted OAuth code and process is alive (preserving input value across polls!)
+            const showCodePaste = Boolean((st.acceptsCodeInput || item.authMethod === "oauth_url") && st.status === "waiting_for_user" && !done && !failed);
+            codeFormWrap.style.display = showCodePaste ? "" : "none";
+
+            outputBox.replaceChildren(
+              st.recentOutput
+                ? h("details", { style: "margin-top:8px" },
+                    h("summary", { style: "cursor:pointer;font-size:12px" }, "مخرجات أمر تسجيل الدخول (مُنقّحة من الأسرار)"),
+                    h("pre", { dir: "ltr", style: "white-space:pre-wrap;font-size:11px;background:var(--soft);padding:8px;border-radius:6px;max-height:140px;overflow:auto" }, st.recentOutput))
+                : "");
           };
-          renderModal({ status: "starting", verificationUrl: "", deviceCode: "", recentOutput: "", error: "" });
+
+          updateModal({ status: "starting", verificationUrl: "", deviceCode: "", acceptsCodeInput: item.authMethod === "oauth_url", recentOutput: "", error: "" });
           try {
             const res = await api(`workforce/connections/${item.id}/login/start`, {});
             const st = res.login || { status: "failed", error: res.error || "تعذر بدء تسجيل الدخول" };
-            renderModal(st);
+            updateModal(st);
             if (st.status === "waiting_for_user") {
               loginPollTimer = setInterval(async () => {
                 try {
                   const poll = await api(`workforce/connections/${item.id}/login/status`);
                   const cur = poll.login || st;
-                  renderModal(cur);
+                  updateModal(cur);
                   if (cur.status === "authenticated" || cur.status === "failed" || cur.status === "expired") {
                     clearInterval(loginPollTimer);
                     loginPollTimer = null;
@@ -1395,7 +1476,7 @@ function workforceView(root) {
               }, 2500);
             }
           } catch (e) {
-            renderModal({ status: "failed", error: e.message || String(e), verificationUrl: "", deviceCode: "", recentOutput: "" });
+            updateModal({ status: "failed", error: e.message || String(e), verificationUrl: "", deviceCode: "", recentOutput: "" });
           }
         };
 
