@@ -12,6 +12,7 @@
  * - Preserves model-independent employee identities.
  */
 import type { AiEmployeeRecord } from "./workforce-registry.js";
+import type { CliProbeResult } from "./vps-worker-manager.js";
 
 export type ConnectorStatus =
   | "READY"
@@ -45,6 +46,10 @@ export interface CapabilityAuditContext {
   gmailVerifiedCount: number;
   mcpConnectedCount: number;
   whatsappConnected: boolean;
+  /** Optional live Layer 1 CLI probes from VpsWorkerManager (W12). */
+  cliProbes?: CliProbeResult[];
+  /** Optional Layer 3 On-Demand Virtual Desktop readiness (W12). */
+  virtualDesktopReady?: boolean;
 }
 
 export interface ResourceSelectionResult {
@@ -60,6 +65,11 @@ export class CapabilityRouter {
     const now = new Date().toISOString();
     const has = (k: string) => Boolean(ctx.env[k]?.trim());
     const hubHas = (re: RegExp) => ctx.hubModelNames.some((n) => re.test(n));
+    const cli = (id: string) => ctx.cliProbes?.find((p) => p.id === id);
+    const claudeCli = cli("claude");
+    const opencodeCli = cli("opencode");
+    const kiloCli = cli("kilo");
+    const freebuffCli = cli("freebuff");
 
     return [
       {
@@ -145,40 +155,79 @@ export class CapabilityRouter {
       },
       {
         id: "antigravity",
-        name: "Antigravity IDE Agent",
-        nameAr: "Antigravity (وكيل التطوير)",
+        name: "Antigravity IDE Agent (Layer 3 Desktop / Bridge)",
+        nameAr: "Antigravity (سطح مكتب افتراضي Layer 3)",
         category: "coding_agent",
-        status: "UNSUPPORTED",
+        status: ctx.virtualDesktopReady ? "READY" : "NEEDS_CONFIGURATION",
         capabilities: ["code", "qa"],
         estimatedCostTier: "free",
-        authorizedProgrammaticAccess: false,
-        details: "وكيل IDE محلي — لا يوجد Server API رسمي للاستدعاء الآلي من داخل حاوية Instinct",
-        actionRequired: "استخدم الموظف الهندسي عبر بوابة الموديلات الرسمية أو MCP موثق.",
+        authorizedProgrammaticAccess: Boolean(ctx.virtualDesktopReady),
+        details: ctx.virtualDesktopReady
+          ? "سطح المكتب الافتراضي (Layer 3) نشط لتشغيل Antigravity IDE عبر noVNC"
+          : "يحتاج تشغيل Layer 3 Virtual Desktop (Xvfb/Openbox/noVNC) عند الطلب أو ربط Local Worker Bridge (تمت مراجعة DRVO-Agent-Control)",
+        ...(!ctx.virtualDesktopReady ? { actionRequired: "شغّل Layer 3 Virtual Desktop من لوحة العمال أو اربط Local Worker Bridge." } : {}),
         checkedAt: now,
       },
       {
         id: "opencode",
-        name: "OpenCode CLI / SDK",
-        nameAr: "OpenCode للتطوير",
+        name: "OpenCode CLI (DRVO-Agent-Control Layer 1)",
+        nameAr: "OpenCode CLI للتطوير",
         category: "coding_agent",
-        status: has("OPENCODE_API_URL") || has("OPENCODE_API_KEY") ? "READY" : "NEEDS_CONFIGURATION",
+        status: opencodeCli?.installed || has("OPENCODE_API_URL") || has("OPENCODE_API_KEY") ? "READY" : "NEEDS_CONFIGURATION",
         capabilities: ["code", "qa", "devops"],
-        estimatedCostTier: "low",
-        authorizedProgrammaticAccess: has("OPENCODE_API_URL") || has("OPENCODE_API_KEY"),
-        details: has("OPENCODE_API_URL") ? "OpenCode endpoint مفعّل" : "غير مُعد (OPENCODE_API_URL غير مضبوط)",
-        ...(!has("OPENCODE_API_URL") ? { actionRequired: "ضبط OPENCODE_API_URL لو أردت ربط OpenCode." } : {}),
+        estimatedCostTier: "free",
+        authorizedProgrammaticAccess: Boolean(opencodeCli?.installed || has("OPENCODE_API_URL") || has("OPENCODE_API_KEY")),
+        details: opencodeCli?.installed
+          ? `Layer 1 CLI جاهز (${opencodeCli.version}) — يستخدم بروتوكول DRVO-Agent-Control`
+          : has("OPENCODE_API_URL")
+            ? "OpenCode endpoint مفعّل"
+            : "المحول جاهز (DRVO-Agent-Control opencode.ts) — ثبّت opencode CLI على الـ VPS لتفعيله",
+        ...(!opencodeCli?.installed && !has("OPENCODE_API_URL") ? { actionRequired: "ثبّت opencode CLI على الـ VPS أو اضبط DRVO_OPENCODE_BIN." } : {}),
+        checkedAt: now,
+      },
+      {
+        id: "kilo",
+        name: "Kilo CLI (DRVO-Agent-Control Layer 1)",
+        nameAr: "Kilo CLI للتطوير",
+        category: "coding_agent",
+        status: kiloCli?.installed ? "READY" : "NEEDS_CONFIGURATION",
+        capabilities: ["code", "qa"],
+        estimatedCostTier: "free",
+        authorizedProgrammaticAccess: Boolean(kiloCli?.installed),
+        details: kiloCli?.installed
+          ? `Layer 1 CLI جاهز (${kiloCli.version}) — يستخدم بروتوكول DRVO-Agent-Control`
+          : "المحول جاهز (DRVO-Agent-Control kilo.ts) — ثبّت kilo CLI على الـ VPS لتفعيله",
+        ...(!kiloCli?.installed ? { actionRequired: "ثبّت kilo CLI على الـ VPS أو اضبط DRVO_KILO_BIN." } : {}),
+        checkedAt: now,
+      },
+      {
+        id: "claude_cli",
+        name: "Claude Code CLI (Subscription Layer 1)",
+        nameAr: "Claude Code CLI (اشتراك بدون API)",
+        category: "coding_agent",
+        status: claudeCli?.installed ? "READY" : "NEEDS_CONFIGURATION",
+        capabilities: ["code", "qa", "plan", "review"],
+        estimatedCostTier: "free",
+        authorizedProgrammaticAccess: Boolean(claudeCli?.installed),
+        details: claudeCli?.installed
+          ? `Layer 1 CLI جاهز (${claudeCli.version}) — يستخدم تسجيل دخول Claude Pro/Max بدون حفظ مفاتيح`
+          : "المحول جاهز (DRVO-Agent-Control claude.ts) — ثبّت claude CLI وسجّل دخولك على الـ VPS",
+        ...(!claudeCli?.installed ? { actionRequired: "ثبّت @anthropic-ai/claude-code على الـ VPS وسجّل دخول اشتراكك." } : {}),
         checkedAt: now,
       },
       {
         id: "freebuff",
-        name: "Freebuff",
-        nameAr: "Freebuff",
+        name: "Freebuff CLI (Layer 1)",
+        nameAr: "Freebuff CLI",
         category: "coding_agent",
-        status: "UNSUPPORTED",
+        status: freebuffCli?.installed ? "READY" : "NEEDS_CONFIGURATION",
         capabilities: ["code"],
         estimatedCostTier: "free",
-        authorizedProgrammaticAccess: false,
-        details: "لا يوجد موصل API/SDK رسمي مدعوم داخل السيرفر حالياً",
+        authorizedProgrammaticAccess: Boolean(freebuffCli?.installed),
+        details: freebuffCli?.installed
+          ? `Layer 1 CLI جاهز (${freebuffCli.version})`
+          : "لم يوجد محول مسبق في DRVO-Agent-Control وثنائي freebuff غير مثبت على السيرفر حالياً",
+        ...(!freebuffCli?.installed ? { actionRequired: "ثبّت freebuff CLI على الـ VPS أو اضبط DRVO_FREEBUFF_BIN." } : {}),
         checkedAt: now,
       },
       {

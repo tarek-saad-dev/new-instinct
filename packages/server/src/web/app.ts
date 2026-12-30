@@ -60,6 +60,7 @@ import { WorkforceAgentRunner, type WorkforceModelCaller } from "./workforce-age
 import { planObjectiveWithAI } from "./workforce-planner.js";
 import { WorkforceComms, type WorkforceMessageType } from "./workforce-comms.js";
 import { CapabilityRouter } from "./capability-router.js";
+import { VpsWorkerManager } from "./vps-worker-manager.js";
 import { CustomerInbox, type CustomerChannel } from "./customer-inbox.js";
 
 /** Actions that leave the building ask first. The owner can loosen a row in policy.json. */
@@ -150,10 +151,14 @@ export function createWebApp(deps: WebDeps) {
   const workforceRegistry = new WorkforceRegistry(durable);
   const workforceComms = new WorkforceComms(durable, workforceRegistry);
   const capabilityRouter = new CapabilityRouter();
+  const vpsWorkers = new VpsWorkerManager(durable, env);
+  let cachedCliProbes: Awaited<ReturnType<VpsWorkerManager["probeCliWorkers"]>> = [];
+  void vpsWorkers.probeCliWorkers().then((p) => { cachedCliProbes = p; }).catch(() => {});
   const auditWorkforceCapabilities = () => {
     const gd = gdrive.summary();
     const activeDrive = gd.accounts.find((a) => a.status === "connected");
     const gmails = vault.listMailboxes().filter((m) => m.provider === "owner");
+    vpsWorkers.syncMuseAuthStatus(gmails.filter((g) => g.chromeVerified || g.imapVerified).map((g) => g.email));
     return capabilityRouter.auditAll({
       env,
       hubModelCount: hub.models().length,
@@ -168,6 +173,8 @@ export function createWebApp(deps: WebDeps) {
       gmailVerifiedCount: gmails.filter((g) => g.chromeVerified || g.imapVerified).length,
       mcpConnectedCount: mcp.list().filter((s) => s.status === "connected").length,
       whatsappConnected: Boolean(env.WHATSAPP_ENABLED === "1"),
+      cliProbes: cachedCliProbes,
+      virtualDesktopReady: vpsWorkers.getVirtualDesktopState().status === "running",
     });
   };
   const callWorkforceModel: WorkforceModelCaller = async (req) => {
@@ -1883,6 +1890,11 @@ export function createWebApp(deps: WebDeps) {
           if (sub === "resources") {
             return json(res, 200, { connectors: auditWorkforceCapabilities() });
           }
+          if (sub === "workers") {
+            const snap = await vpsWorkers.getSnapshot(url.searchParams.has("fresh"));
+            cachedCliProbes = snap.layer1CliWorkers;
+            return json(res, 200, snap);
+          }
           if (sub === "metrics") {
             const emps = workforceRegistry.listEmployees();
             const runs = workforceOrchestrator.listRuns({ limit: 100 });
@@ -2077,6 +2089,18 @@ export function createWebApp(deps: WebDeps) {
               const updated = workforceOrchestrator.requestRevision(id, fb, "owner");
               const invalidated = updated ? workforceOrchestrator.invalidateDownstreamTasks(id, fb) : [];
               return updated ? json(res, 200, { ok: true, task: updated, invalidatedDownstream: invalidated.map((t) => t.id) }) : json(res, 404, { error: "task not found" });
+            }
+          }
+          if (sub === "workers") {
+            if (id === "desktop" && action === "start") {
+              return json(res, 200, { ok: true, desktop: vpsWorkers.requestVirtualDesktopStart(str(body.app) || "antigravity") });
+            }
+            if (id === "desktop" && action === "stop") {
+              return json(res, 200, { ok: true, desktop: vpsWorkers.stopVirtualDesktop() });
+            }
+            if (id === "profiles" && action === "release") {
+              const pid = str(body.profileId);
+              return pid ? json(res, 200, { ok: vpsWorkers.releaseBrowserProfile(pid) }) : json(res, 400, { error: "profileId required" });
             }
           }
           if (sub === "messages") {
