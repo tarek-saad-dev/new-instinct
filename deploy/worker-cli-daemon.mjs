@@ -52,7 +52,8 @@ const BLOCKED_API_KEYS = [
 ];
 
 const RATE_LIMIT_RE = /(rate[\s_-]*limit|too many requests|\b429\b|quota|usage limit|hit your limit|throttl)/i;
-const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))/g;
+// Order matters: match OSC (\x1B]...\x07 or ST) and CSI (\x1B[...) BEFORE single-char escapes ([@-Z\\-_])
+const ANSI_RE = /\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\^_])/g;
 
 // Lightweight Python3 PTY bridge for Linux containers so interactive CLIs (claude, gemini, agy, etc.)
 // see isatty(0)==True, stay alive waiting for pasted auth codes, and accept stdin writes cleanly.
@@ -553,9 +554,9 @@ async function probeWorker(spec) {
 const loginSessions = new Map();
 
 function extractLoginDetails(text, authMethod) {
-  const clean = stripAnsi(text);
+  const clean = stripAnsi(text).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, " ");
   // Prefer OAuth / login / authorize URLs if multiple URLs appear
-  const allUrls = clean.match(/https:\/\/[^\s"'<>)\]]+/gi) || [];
+  const allUrls = clean.match(/https:\/\/[^\s"'<>)\]\x00-\x1F]+/gi) || [];
   const preferred =
     allUrls.find((u) => /oauth|authorize|login|device|auth|accounts\.google|claude\.ai/i.test(u)) ||
     allUrls[0] ||
