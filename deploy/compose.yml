@@ -25,6 +25,7 @@ services:
       INSTINCT_DESKTOP_URL: http://desktop:5911
       INSTINCT_VNC_HOST: desktop:5901
       INSTINCT_PHONE_URL: http://phone:5921
+      INSTINCT_CLI_WORKER_URL: http://worker-cli:5931
       INSTINCT_RELEASE: ${RELEASE}
     security_opt: ["no-new-privileges:true"]
     ports: ["127.0.0.1:${HOST_PORT:-3510}:8080"]
@@ -72,6 +73,28 @@ services:
     networks: [phone]
     mem_limit: 768m
     pids_limit: 300
+  # Isolated subscription-only CLI worker sidecar (Codex, Claude Code, Gemini CLI, OpenCode, Kilo, agy).
+  # Zero API keys, zero Docker socket, non-root 10001:10001, persistent logins in cli-auth volume.
+  worker-cli:
+    <<: *hardened
+    image: new-instinct-worker-cli:${RELEASE:?}
+    env_file: ["${ENV_DIR:-/etc/new-instinct}/worker-cli.env"]
+    environment:
+      HOME: /home/worker
+      CLI_WORKER_PORT: "5931"
+      CLI_WORKER_JOBS_DIR: /data/workspace/cli-jobs
+      GEMINI_FORCE_FILE_STORAGE: "true"
+      OPENAI_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      GEMINI_API_KEY: ""
+      GROQ_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["${STATE_DIR:-/var/lib/new-instinct}/cli-auth:/home/worker", "${STATE_DIR:-/var/lib/new-instinct}/workspace:/data/workspace"]
+    networks: [edge, inner]
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 256
 networks:
   edge:
   phone:

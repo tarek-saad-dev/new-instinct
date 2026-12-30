@@ -33,3 +33,11 @@ if [[ ! -f "$dir/phone.env" ]]; then
   printf 'INSTINCT_PHONE_TOKEN=%s\n' "$token" >> "$dir/agent.env"
   mv "$dir/phone.env.new" "$dir/phone.env"
 fi
+# Added with the isolated subscription-only CLI worker sidecar (W15.2).
+if [[ ! -f "$dir/worker-cli.env" ]]; then
+  token=$(rnd 40)
+  printf 'CLI_WORKER_TOKEN=%s\n' "$token" > "$dir/worker-cli.env.new"
+  sed -i '/^CLI_WORKER_TOKEN=/d' "$dir/agent.env"
+  printf 'CLI_WORKER_TOKEN=%s\n' "$token" >> "$dir/agent.env"
+  mv "$dir/worker-cli.env.new" "$dir/worker-cli.env"
+fi

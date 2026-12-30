@@ -5,11 +5,11 @@ cd "$(dirname "$0")"
 port=${HOST_PORT:-3510}
 dc() { docker compose -f compose.yml "$@"; }
 for i in $(seq 60); do
-  [[ $(dc ps --format '{{.Service}} {{.Health}}' | grep -c ' healthy$') == 4 ]] && break
+  [[ $(dc ps --format '{{.Service}} {{.Health}}' | grep -c ' healthy$') == 5 ]] && break
   [[ $i == 60 ]] && { dc ps; echo "FAIL not healthy"; exit 1; }
   sleep 2
 done
-echo "PASS four containers healthy"
+echo "PASS five containers healthy (agent, desktop, egress, phone, worker-cli)"
 curl -fsS "http://127.0.0.1:$port/health" | grep '"ok":true' >/dev/null
 curl -fsS "http://127.0.0.1:$port/" | grep 'dir="rtl"' >/dev/null
 [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/state") == 200 ]]
@@ -36,6 +36,9 @@ if(!["NeedsLogin","Running","Stopped","NoState"].includes(s.tailscale.state))thr
 ip=$(docker inspect "$(dc ps -q phone)" -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
 dc exec -T desktop bash -c "! getent hosts phone && ! (timeout 4 bash -c 'exec 3<>/dev/tcp/$ip/5921') 2>/dev/null"
 echo "PASS phone service up and out of the browser container's reach"
+dc exec -T agent node -e '
+fetch(process.env.INSTINCT_CLI_WORKER_URL+"/workers/audit",{headers:{"x-worker-token":process.env.CLI_WORKER_TOKEN||""}}).then(r=>r.json()).then(s=>{
+if(!s.ok||!Array.isArray(s.workers))throw new Error("worker-cli audit failed");console.log("PASS worker-cli connected ("+s.workers.filter(w=>w.state!=="NOT_INSTALLED"&&w.state!=="UNSUPPORTED").length+"/"+s.workers.length+" CLIs installed)")}).catch(e=>{console.error(e.message);process.exit(1)})'
 dc exec -T agent node -e 'const b=require("fs").readFileSync("/app/windows/InstinctDesktop.exe");if(b.length<30000||b.toString("latin1",0,2)!=="MZ")process.exit(1)'
 echo "PASS Windows program ready to download"
 dc logs desktop 2>&1 | grep -m1 'chromium sandbox' | sed 's/^[^[]*/INFO /'

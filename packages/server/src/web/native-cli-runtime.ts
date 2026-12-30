@@ -288,6 +288,17 @@ export const NATIVE_CLI_WORKERS: readonly NativeCliWorkerConfig[] = [
   },
 ];
 
+export interface CliLoginStatus {
+  workerId: NativeCliWorkerId;
+  status: "idle" | "waiting_for_user" | "authenticated" | "failed" | "expired";
+  verificationUrl: string;
+  deviceCode: string;
+  recentOutput: string;
+  error: string;
+  startedAt?: string;
+  expiresAt?: string;
+}
+
 export interface NativeCliRuntimeDeps {
   store: DurableStore;
   jobsRoot: string;
@@ -828,5 +839,97 @@ export class NativeCliWorkerRuntime {
       .prepare("SELECT id FROM ai_cli_worker_jobs ORDER BY created_at DESC LIMIT ?")
       .all(Math.max(1, Math.min(100, limit))) as Array<{ id: string }>;
     return rows.map((r) => this.getJob(r.id)!).filter(Boolean);
+  }
+
+  /** Checks live connectivity to the isolated worker-cli sidecar container. */
+  async checkSidecarHealth(): Promise<{ connected: boolean; url: string; freeRamMb?: number; activeLogins?: number; error?: string }> {
+    if (!this.sidecarUrl) {
+      return { connected: false, url: "", error: "INSTINCT_CLI_WORKER_URL not configured" };
+    }
+    try {
+      const res = await this.fetchImpl(`${this.sidecarUrl}/health`, { signal: AbortSignal.timeout(4_000) });
+      if (!res.ok) return { connected: false, url: this.sidecarUrl, error: `HTTP ${res.status}` };
+      const data = (await res.json()) as { ok?: boolean; freeRamMb?: number; activeLogins?: number };
+      return {
+        connected: Boolean(data.ok),
+        url: this.sidecarUrl,
+        freeRamMb: data.freeRamMb,
+        activeLogins: data.activeLogins,
+      };
+    } catch (err) {
+      return { connected: false, url: this.sidecarUrl, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** W15.2: Starts official interactive CLI login (device-auth / OAuth URL) via worker-cli sidecar. */
+  async startLogin(workerId: NativeCliWorkerId): Promise<CliLoginStatus> {
+    if (!this.sidecarUrl) {
+      return {
+        workerId,
+        status: "failed",
+        verificationUrl: "",
+        deviceCode: "",
+        recentOutput: "",
+        error: "worker-cli sidecar is not connected (INSTINCT_CLI_WORKER_URL not configured).",
+      };
+    }
+    const res = await this.fetchImpl(`${this.sidecarUrl}/workers/${encodeURIComponent(workerId)}/login/start`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {}),
+      },
+      body: "{}",
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data = (await res.json()) as { ok?: boolean; login?: CliLoginStatus; error?: string };
+    if (!res.ok || !data.login) {
+      return {
+        workerId,
+        status: "failed",
+        verificationUrl: "",
+        deviceCode: "",
+        recentOutput: "",
+        error: data.error || `Login start failed (HTTP ${res.status})`,
+      };
+    }
+    return data.login;
+  }
+
+  /** W15.2: Polls live CLI login session state (verificationUrl, deviceCode, authenticated). */
+  async getLoginStatus(workerId: NativeCliWorkerId): Promise<CliLoginStatus> {
+    if (!this.sidecarUrl) {
+      return { workerId, status: "idle", verificationUrl: "", deviceCode: "", recentOutput: "", error: "" };
+    }
+    const res = await this.fetchImpl(`${this.sidecarUrl}/workers/${encodeURIComponent(workerId)}/login/status`, {
+      headers: this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {},
+      signal: AbortSignal.timeout(6_000),
+    });
+    const data = (await res.json()) as { ok?: boolean; login?: CliLoginStatus; error?: string };
+    return (
+      data.login ?? {
+        workerId,
+        status: "idle",
+        verificationUrl: "",
+        deviceCode: "",
+        recentOutput: "",
+        error: data.error || "",
+      }
+    );
+  }
+
+  /** W15.2: Cancels an active CLI login process cleanly. */
+  async cancelLogin(workerId: NativeCliWorkerId): Promise<boolean> {
+    if (!this.sidecarUrl) return false;
+    try {
+      const res = await this.fetchImpl(`${this.sidecarUrl}/workers/${encodeURIComponent(workerId)}/login/cancel`, {
+        method: "POST",
+        headers: this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {},
+        signal: AbortSignal.timeout(5_000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
   }
 }
