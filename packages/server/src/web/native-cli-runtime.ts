@@ -293,6 +293,10 @@ export interface CliLoginStatus {
   status: "idle" | "waiting_for_user" | "authenticated" | "failed" | "expired";
   verificationUrl: string;
   deviceCode: string;
+  acceptsCodeInput?: boolean;
+  codeSubmitted?: boolean;
+  processAlive?: boolean;
+  accountLabel?: string;
   recentOutput: string;
   error: string;
   startedAt?: string;
@@ -916,6 +920,30 @@ export class NativeCliWorkerRuntime {
         error: data.error || "",
       }
     );
+  }
+
+  /** W15.3: Securely forwards pasted OAuth auth code to active CLI session (never logs code). */
+  async submitLoginCode(workerId: NativeCliWorkerId, code: string): Promise<{ ok: boolean; login?: CliLoginStatus; error?: string }> {
+    if (!this.sidecarUrl) {
+      return { ok: false, error: "worker-cli sidecar is not connected." };
+    }
+    const clean = code.trim();
+    if (!clean) return { ok: false, error: "Authentication code is required." };
+    const res = await this.fetchImpl(`${this.sidecarUrl}/workers/${encodeURIComponent(workerId)}/login/submit`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {}),
+      },
+      body: JSON.stringify({ code: clean }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data = (await res.json()) as { ok?: boolean; login?: CliLoginStatus; error?: string };
+    return {
+      ok: Boolean(res.ok && data.ok !== false),
+      login: data.login,
+      error: data.error,
+    };
   }
 
   /** W15.2: Cancels an active CLI login process cleanly. */
