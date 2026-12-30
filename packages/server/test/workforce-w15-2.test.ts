@@ -82,7 +82,8 @@ if (args[0] === "auth" && args[1] === "status") {
 }
 if (args[0] === "auth" && args[1] === "login") {
   console.log("Not logged in. Open this URL in your browser to authenticate:");
-  console.log("https://claude.ai/oauth/authorize?client_id=test&response_type=code");
+  // Emit real terminal OSC 8 hyperlink sequence to verify clean URL extraction!
+  console.log("\\x1b]8;;https://claude.ai/oauth/authorize?client_id=test&response_type=code\\x07https://claude.ai/oauth/authorize?client_id=test&response_type=code\\x1b]8;;\\x07");
   console.log("Paste code here if prompted > ");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   rl.once("line", (line) => {
@@ -191,7 +192,7 @@ if (args[0] === "auth" && args[1] === "login") {
     expect(claudeLogin.status).toBe("waiting_for_user");
     expect(claudeLogin.acceptsCodeInput).toBe(true);
     expect(claudeLogin.processAlive).toBe(true);
-    expect(claudeLogin.verificationUrl).toContain("https://claude.ai/oauth/authorize");
+    expect(claudeLogin.verificationUrl).toBe("https://claude.ai/oauth/authorize?client_id=test&response_type=code");
 
     // 4. Submit pasted OAuth code -> forwarded to active process, scrubbed from output, independently verified!
     const secretCode = "VALID_CLAUDE_CODE_998877#state";
