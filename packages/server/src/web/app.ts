@@ -165,7 +165,11 @@ export function createWebApp(deps: WebDeps) {
   const vpsWorkers = new VpsWorkerManager(durable, env);
   const workforcePolicyStore = new WorkforcePolicyStore(
     durable,
-    env.INSTINCT_WORKFORCE_MODE === "subscription_only" ? "subscription_only" : "hybrid_free",
+    env.INSTINCT_WORKFORCE_MODE === "hybrid_free"
+      ? "hybrid_free"
+      : env.INSTINCT_WORKFORCE_MODE === "api_enabled"
+        ? "api_enabled"
+        : "subscription_only",
   );
   const admissionController = new AdaptiveAdmissionController();
   const nativeCliRuntime = new NativeCliWorkerRuntime({
@@ -2006,6 +2010,185 @@ export function createWebApp(deps: WebDeps) {
           if (sub === "collab-requests") {
             return json(res, 200, { requests: listCollabRequests(durable, url.searchParams.get("runId") || undefined) });
           }
+          if (sub === "connections") {
+            // GET /api/workforce/connections/:id/login/status
+            if (parts[2] && parts[3] === "login" && parts[4] === "status") {
+              const cid = parts[2];
+              const cliIds = new Set(["codex", "antigravity", "claude", "opencode", "kilo", "gemini", "freebuff", "ollama"]);
+              if (cliIds.has(cid)) {
+                const login = await nativeCliRuntime.getLoginStatus(cid as NativeCliWorkerId);
+                return json(res, 200, { ok: true, login });
+              }
+              const prof = vpsWorkers.listBrowserProfiles().find((p) => p.id === cid);
+              if (prof) {
+                return json(res, 200, {
+                  ok: true,
+                  login: {
+                    workerId: cid,
+                    status: prof.authStatus === "ready" ? "authenticated" : "waiting_for_user",
+                    verificationUrl: prof.novncPath,
+                    deviceCode: "",
+                    recentOutput: "",
+                    error: "",
+                  },
+                });
+              }
+              return json(res, 404, { error: "connection not found" });
+            }
+
+            // GET /api/workforce/connections — Unified 1-Stop Hub payload
+            const [cliWorkers, sidecarHealth] = await Promise.all([
+              nativeCliRuntime.auditWorkers(),
+              nativeCliRuntime.checkSidecarHealth(),
+            ]);
+            const cliMap = new Map(cliWorkers.map((w) => [w.id, w]));
+            const profiles = vpsWorkers.listBrowserProfiles();
+            const profMap = new Map(profiles.map((p) => [p.id, p]));
+            const vd = vpsWorkers.getVirtualDesktopState();
+            const gd = gdrive.summary();
+            const activeDrive = gd.accounts.find((a) => a.status === "connected");
+            const maskEmail = (e: string) => {
+              const t = (e || "").trim();
+              const at = t.indexOf("@");
+              if (at <= 2) return t;
+              return `${t.slice(0, 3)}…${t.slice(at)}`;
+            };
+
+            const cliItem = (
+              id: NativeCliWorkerId,
+              name: string,
+              nameAr: string,
+              authMethod: "device_auth" | "oauth_url" | "none",
+            ) => {
+              const w = cliMap.get(id);
+              return {
+                id,
+                name,
+                nameAr,
+                layer: "cli" as const,
+                state: w?.state ?? "NOT_INSTALLED",
+                installedVersion: w?.version ?? "",
+                accountLabel: w?.state === "AUTHENTICATED" || w?.state === "EXECUTION_VERIFIED" ? "Subscription Connected" : "",
+                lastVerifiedAt: w?.lastVerifiedAt ?? null,
+                lastVerifiedPreview: w?.lastVerifiedOutputPreview ?? "",
+                authMethod,
+                signInCommand: w?.signInCommand ?? "",
+                signInGuidance: w?.signInGuidance ?? "",
+                lastError: w?.lastError ?? "",
+              };
+            };
+
+            const browserTargetUrls: Record<string, string> = {
+              profile_chatgpt: "https://chatgpt.com",
+              profile_claude: "https://claude.ai",
+              profile_gemini: "https://gemini.google.com",
+              profile_muse_1: "https://muse.ai",
+              profile_muse_2: "https://muse.ai",
+              profile_muse_3: "https://muse.ai",
+              profile_elevenlabs: "https://elevenlabs.io",
+            };
+
+            const browserItem = (id: string, name: string, nameAr: string) => {
+              const p = profMap.get(id);
+              const st = !desktop
+                ? "UNAVAILABLE"
+                : p?.authStatus === "ready"
+                  ? "AUTHENTICATED"
+                  : p?.authStatus === "cooldown"
+                    ? "RATE_LIMITED"
+                    : "NEEDS_LOGIN";
+              return {
+                id,
+                name,
+                nameAr,
+                layer: "browser" as const,
+                state: st,
+                installedVersion: desktop ? "Chromium CDP + noVNC" : "",
+                accountLabel: p?.accountHint ? maskEmail(p.accountHint) : "",
+                lastVerifiedAt: p?.lastUsedAt ?? null,
+                lastVerifiedPreview: "",
+                authMethod: "novnc_browser" as const,
+                targetUrl: browserTargetUrls[id] || "https://google.com",
+                novncPath: p?.novncPath || "/#browser",
+                signInGuidance: "افتح الجلسة المعزولة في المتصفح (noVNC) وسجّل دخولك الرسمي ثم اضغط «تم تسجيل الدخول».",
+                lastError: !desktop ? "حاوية المتصفح غير متصلة" : "",
+              };
+            };
+
+            const connections = [
+              // Layer 1: Headless Subscription CLIs
+              cliItem("codex", "ChatGPT Plus / Codex CLI", "ChatGPT Plus (Codex CLI)", "device_auth"),
+              cliItem("claude", "Claude Pro / Claude Code CLI", "Claude Pro (Claude Code)", "oauth_url"),
+              cliItem("gemini", "Gemini Pro / Gemini CLI", "Gemini Pro (Gemini CLI)", "oauth_url"),
+              cliItem("antigravity", "Antigravity Pro (agy CLI)", "Antigravity CLI (agy)", "oauth_url"),
+              cliItem("opencode", "OpenCode CLI", "OpenCode CLI", "oauth_url"),
+              cliItem("kilo", "Kilo CLI", "Kilo CLI", "oauth_url"),
+              cliItem("freebuff", "Freebuff CLI", "Freebuff (TUI تفاعلي)", "none"),
+              // Layer 2: Isolated Browser Profiles (noVNC)
+              browserItem("profile_muse_1", "Muse Account 1", "حساب Muse #1"),
+              browserItem("profile_muse_2", "Muse Account 2", "حساب Muse #2"),
+              browserItem("profile_muse_3", "Muse Account 3", "حساب Muse #3"),
+              browserItem("profile_elevenlabs", "ElevenLabs Web", "ElevenLabs (واجهة الويب)"),
+              browserItem("profile_chatgpt", "ChatGPT Web", "ChatGPT (المتصفح)"),
+              browserItem("profile_claude", "Claude Web", "Claude (المتصفح)"),
+              browserItem("profile_gemini", "Gemini Web", "Gemini (المتصفح)"),
+              // Layer 3: Desktop IDEs & OAuth Storage
+              {
+                id: "cursor",
+                name: "Cursor IDE (Desktop / Bridge)",
+                nameAr: "Cursor IDE (سطح مكتب / جسر)",
+                layer: "desktop" as const,
+                state: vd.status === "running" && vd.activeApp === "cursor" ? "AUTHENTICATED" : "NEEDS_LOGIN",
+                installedVersion: vd.status === "running" ? `Virtual Desktop (${vd.display})` : "On-Demand",
+                accountLabel: "On-Demand GUI / Local Bridge",
+                lastVerifiedAt: vd.startedAt,
+                lastVerifiedPreview: "",
+                authMethod: "desktop_novnc" as const,
+                novncPath: vd.novncPath,
+                signInGuidance: "شغّل سطح المكتب الافتراضي عند الطلب (Layer 3) أو اربط جهازك المحلي عبر Bridge.",
+                lastError: vd.status === "unavailable" ? vd.note : "",
+              },
+              {
+                id: "antigravity-gui",
+                name: "Antigravity Desktop (Layer 3)",
+                nameAr: "Antigravity Desktop (سطح مكتب)",
+                layer: "desktop" as const,
+                state: vd.status === "running" && vd.activeApp === "antigravity" ? "AUTHENTICATED" : "NEEDS_LOGIN",
+                installedVersion: vd.status === "running" ? `Virtual Desktop (${vd.display})` : "On-Demand",
+                accountLabel: "On-Demand GUI",
+                lastVerifiedAt: vd.startedAt,
+                lastVerifiedPreview: "",
+                authMethod: "desktop_novnc" as const,
+                novncPath: vd.novncPath,
+                signInGuidance: "يُشغّل عند الحاجة فقط لتوفير RAM الـ VPS ويُغلق تلقائياً بعد 15 دقيقة خمول.",
+                lastError: vd.status === "unavailable" ? vd.note : "",
+              },
+              {
+                id: "google_drive",
+                name: "Google Drive (5TB OAuth)",
+                nameAr: "Google Drive (تخزين 5TB)",
+                layer: "oauth" as const,
+                state: activeDrive ? "EXECUTION_VERIFIED" : "NEEDS_LOGIN",
+                installedVersion: activeDrive?.quotaTotalBytes
+                  ? `${(Number(activeDrive.quotaUsedBytes || 0) / (1024 ** 3)).toFixed(2)} GB / ${(Number(activeDrive.quotaTotalBytes) / (1024 ** 4)).toFixed(2)} TB`
+                  : "OAuth 2.0",
+                accountLabel: activeDrive?.email ? maskEmail(activeDrive.email) : "",
+                lastVerifiedAt: activeDrive?.updatedAt ?? null,
+                lastVerifiedPreview: activeDrive ? "Connected & auto-syncing AssetVault" : "",
+                authMethod: "oauth_url" as const,
+                novncPath: "/#library",
+                signInGuidance: "إدارة ربط Google Drive OAuth من تبويب المكتبة والتخزين.",
+                lastError: activeDrive ? "" : "غير متصل",
+              },
+            ];
+
+            return json(res, 200, {
+              connections,
+              workerCli: sidecarHealth,
+              policy: workforcePolicyStore.getPolicy(),
+              admission: admissionController.snapshot(),
+            });
+          }
           if (sub === "metrics") {
             const emps = workforceRegistry.listEmployees();
             const runs = workforceOrchestrator.listRuns({ limit: 100 });
@@ -2222,6 +2405,120 @@ export function createWebApp(deps: WebDeps) {
             }
             const policy = workforcePolicyStore.setMode(mode);
             return json(res, 200, { ok: true, policy });
+          }
+          if (sub === "connections") {
+            const cliIds = new Set(["codex", "antigravity", "claude", "opencode", "kilo", "gemini", "freebuff", "ollama"]);
+            const subAction = parts[4]; // e.g. POST /api/workforce/connections/:id/login/start
+            if (id === "verify-all") {
+              const statuses = await nativeCliRuntime.auditWorkers();
+              const results: Array<{ id: string; ok: boolean; state: string; durationMs?: number; preview?: string; error?: string }> = [];
+              for (const w of statuses) {
+                if (w.state === "AUTHENTICATED" || w.state === "EXECUTION_VERIFIED") {
+                  const job = await nativeCliRuntime.runJob({
+                    workerId: w.id,
+                    prompt: `Reply with ONLY valid JSON: {"verified":true,"worker":"${w.id}"}`,
+                    policy: workforcePolicyStore.getPolicy("subscription_only"),
+                    timeoutMs: 45_000,
+                    cleanupWorkDir: true,
+                  });
+                  results.push({
+                    id: w.id,
+                    ok: job.status === "completed",
+                    state: job.status === "completed" ? "EXECUTION_VERIFIED" : job.status.toUpperCase(),
+                    durationMs: job.durationMs,
+                    preview: job.outputText.slice(0, 140),
+                    error: job.stderrExcerpt.slice(0, 160),
+                  });
+                } else {
+                  results.push({ id: w.id, ok: false, state: w.state, error: w.lastError || w.signInGuidance });
+                }
+              }
+              return json(res, 200, { ok: true, results, verifiedCount: results.filter((r) => r.ok).length });
+            }
+            if (id && action === "login" && subAction === "start") {
+              if (cliIds.has(id)) {
+                const login = await nativeCliRuntime.startLogin(id as NativeCliWorkerId);
+                return json(res, login.status === "failed" ? 400 : 200, { ok: login.status !== "failed", layer: "cli", login });
+              }
+              const prof = vpsWorkers.listBrowserProfiles().find((p) => p.id === id);
+              if (prof) {
+                const targetUrls: Record<string, string> = {
+                  profile_chatgpt: "https://chatgpt.com",
+                  profile_claude: "https://claude.ai",
+                  profile_gemini: "https://gemini.google.com",
+                  profile_muse_1: "https://muse.ai",
+                  profile_muse_2: "https://muse.ai",
+                  profile_muse_3: "https://muse.ai",
+                  profile_elevenlabs: "https://elevenlabs.io",
+                };
+                const targetUrl = targetUrls[id] || "https://google.com";
+                // Navigate the isolated browser container to the target sign-in page if available
+                if (desktop) {
+                  try {
+                    await desktop.client.action({ action: "page_open", url: targetUrl, new_tab: true });
+                    await desktop.client.takeover(`Sign in: ${prof.label}`);
+                  } catch {
+                    /* browser tab can still be navigated manually in noVNC */
+                  }
+                }
+                return json(res, 200, {
+                  ok: true,
+                  layer: "browser",
+                  profileId: prof.id,
+                  targetUrl,
+                  novncUrl: "/#browser",
+                });
+              }
+              if (id === "cursor" || id === "antigravity-gui") {
+                const vd = vpsWorkers.requestVirtualDesktopStart(id === "cursor" ? "cursor" : "antigravity");
+                return json(res, vd.status === "unavailable" ? 503 : 200, {
+                  ok: vd.status === "running",
+                  layer: "desktop",
+                  desktop: vd,
+                  novncUrl: vd.novncPath,
+                });
+              }
+              return json(res, 404, { error: "connection not found" });
+            }
+            if (id && action === "login" && subAction === "complete") {
+              const updated = vpsWorkers.markBrowserProfileAuth(id, "ready");
+              return json(res, updated ? 200 : 404, { ok: updated, profileId: id, state: "AUTHENTICATED" });
+            }
+            if (id && action === "login" && subAction === "cancel") {
+              const ok = await nativeCliRuntime.cancelLogin(id as NativeCliWorkerId);
+              return json(res, 200, { ok });
+            }
+            if (id && action === "verify") {
+              if (cliIds.has(id)) {
+                const job = await nativeCliRuntime.runJob({
+                  workerId: id as NativeCliWorkerId,
+                  prompt: str(body.prompt) || `Reply with ONLY valid JSON: {"verified":true,"worker":"${id}"}`,
+                  policy: workforcePolicyStore.getPolicy("subscription_only"),
+                  timeoutMs: 45_000,
+                  cleanupWorkDir: true,
+                });
+                const statuses = await nativeCliRuntime.auditWorkers();
+                return json(res, 200, {
+                  ok: job.status === "completed",
+                  job,
+                  worker: statuses.find((s) => s.id === id),
+                });
+              }
+              const prof = vpsWorkers.listBrowserProfiles().find((p) => p.id === id);
+              if (prof) {
+                return json(res, 200, {
+                  ok: Boolean(desktop) && prof.authStatus === "ready",
+                  state: !desktop ? "UNAVAILABLE" : prof.authStatus === "ready" ? "AUTHENTICATED" : "NEEDS_LOGIN",
+                  note: prof.authStatus === "ready" ? "Browser profile ready for authorized workflows." : "Requires owner sign-in via noVNC.",
+                });
+              }
+              if (id === "google_drive") {
+                const gd = gdrive.summary();
+                const activeDrive = gd.accounts.find((a) => a.status === "connected");
+                return json(res, 200, { ok: Boolean(activeDrive), state: activeDrive ? "EXECUTION_VERIFIED" : "NEEDS_LOGIN" });
+              }
+              return json(res, 404, { error: "connection not found" });
+            }
           }
           if (sub === "runs") {
             if (!id) {

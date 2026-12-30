@@ -1193,6 +1193,7 @@ async function loadApps() {
 
 const WF_TABS = [
   ["command", "🏛️ مركز القيادة"],
+  ["connections", "🔑 مركز الأدوات والاشتراكات"],
   ["employees", "🤖 الموظفون"],
   ["departments", "🏢 الأقسام"],
   ["channels", "💬 قنوات الفريق"],
@@ -1330,6 +1331,178 @@ function workforceView(root) {
               : h("p", { class: "hint" }, "مفيش تشغيلات تنفيذية لسه — اكتب أول هدف فوق عشان المدير التنفيذي يوزّعه على الموظفين.")),
           runDetailBox);
         if (wfRunId && (ov.runs || []).some((r) => r.id === wfRunId)) showRunDetail(wfRunId);
+      } else if (wfTab === "connections") {
+        const data = await api("workforce/connections");
+        const conns = data.connections || [];
+        const wc = data.workerCli || {};
+        const pol = data.policy || { mode: "subscription_only" };
+        const adm = data.admission || {};
+        const loginModalHost = h("div", { id: "wf-login-modal-host" });
+        let loginPollTimer = null;
+
+        const closeLoginModal = async (cancelId) => {
+          if (loginPollTimer) { clearInterval(loginPollTimer); loginPollTimer = null; }
+          if (cancelId) { try { await api(`workforce/connections/${cancelId}/login/cancel`, {}); } catch {} }
+          loginModalHost.replaceChildren();
+        };
+
+        const openCliLoginModal = async (item) => {
+          await closeLoginModal();
+          const renderModal = (st) => {
+            const done = st.status === "authenticated";
+            const failed = st.status === "failed" || st.status === "expired";
+            loginModalHost.replaceChildren(
+              h("div", { class: "panel", style: "border:2px solid var(--accent);background:var(--card);margin-bottom:14px" },
+                h("div", { class: "row", style: "gap:8px;align-items:center" },
+                  h("strong", {}, `🔑 ربط حساب: ${item.nameAr}`),
+                  h("span", { class: `tag ${done ? "done" : failed ? "error" : "running"}`, dir: "ltr" }, st.status || "starting"),
+                  h("span", { class: "space" }),
+                  h("button", { class: "quiet", onclick: () => closeLoginModal(done ? null : item.id) }, done ? "إغلاق" : "إلغاء")),
+                done && h("p", { style: "color:var(--ok);font-weight:700;margin:8px 0" }, "✅ تم الربط بنجاح! الجلسة محفوظة على الـ VPS وجاهزة للتشغيل التلقائي."),
+                st.error && h("p", { style: "color:var(--bad);margin:8px 0" }, `⚠️ ${st.error}`),
+                st.verificationUrl && h("div", { style: "margin:10px 0" },
+                  h("div", { class: "hint" }, "1) افتح الرابط الرسمي وسجّل دخول حسابك:"),
+                  h("a", { href: st.verificationUrl, target: "_blank", rel: "noopener noreferrer", class: "main", style: "display:inline-block;padding:8px 14px;border-radius:8px;text-decoration:none;margin-top:4px", dir: "ltr" }, `🔗 ${st.verificationUrl}`)),
+                st.deviceCode && h("div", { style: "margin:10px 0;padding:12px;border-radius:10px;background:var(--soft);text-align:center" },
+                  h("div", { class: "hint" }, "2) أدخل كود التحقق (Device Code):"),
+                  h("div", { style: "font-size:28px;font-weight:800;letter-spacing:4px;margin:6px 0", dir: "ltr" }, st.deviceCode),
+                  h("button", { onclick: () => { navigator.clipboard?.writeText(st.deviceCode); toast("تم نسخ الكود ✅"); } }, "📋 نسخ الكود")),
+                !st.verificationUrl && !done && !failed && h("p", { class: "hint" }, "⏳ جاري تشغيل أمر تسجيل الدخول الرسمي واستخراج رابط التفويض…"),
+                st.recentOutput && h("details", { style: "margin-top:8px" },
+                  h("summary", { style: "cursor:pointer;font-size:12px" }, "مخرجات أمر تسجيل الدخول"),
+                  h("pre", { dir: "ltr", style: "white-space:pre-wrap;font-size:11px;background:var(--soft);padding:8px;border-radius:6px;max-height:140px;overflow:auto" }, st.recentOutput))));
+          };
+          renderModal({ status: "starting", verificationUrl: "", deviceCode: "", recentOutput: "", error: "" });
+          try {
+            const res = await api(`workforce/connections/${item.id}/login/start`, {});
+            const st = res.login || { status: "failed", error: res.error || "تعذر بدء تسجيل الدخول" };
+            renderModal(st);
+            if (st.status === "waiting_for_user") {
+              loginPollTimer = setInterval(async () => {
+                try {
+                  const poll = await api(`workforce/connections/${item.id}/login/status`);
+                  const cur = poll.login || st;
+                  renderModal(cur);
+                  if (cur.status === "authenticated" || cur.status === "failed" || cur.status === "expired") {
+                    clearInterval(loginPollTimer);
+                    loginPollTimer = null;
+                    if (cur.status === "authenticated") {
+                      toast(`✅ تم ربط ${item.nameAr} بنجاح!`);
+                      setTimeout(() => loadTab(), 900);
+                    }
+                  }
+                } catch {}
+              }, 2500);
+            }
+          } catch (e) {
+            renderModal({ status: "failed", error: e.message || String(e), verificationUrl: "", deviceCode: "", recentOutput: "" });
+          }
+        };
+
+        const modeSel = h("select", {
+          style: "width:auto",
+          onchange: act(async (e) => {
+            await api("workforce/policy", { mode: e.target.value });
+            toast(`تم تفعيل وضع التنفيذ: ${e.target.value}`);
+            await loadTab();
+          }),
+        },
+          h("option", { value: "subscription_only", selected: pol.mode === "subscription_only" }, "🔒 Subscription Only (بدون API Keys)"),
+          h("option", { value: "hybrid_free", selected: pol.mode === "hybrid_free" }, "⚡ Hybrid Free"),
+          h("option", { value: "api_enabled", selected: pol.mode === "api_enabled" }, "🔑 API Enabled"));
+
+        const stateCls = (st) =>
+          st === "EXECUTION_VERIFIED" ? "done"
+            : st === "AUTHENTICATED" ? "running"
+            : st === "NEEDS_LOGIN" || st === "INSTALLED" || st === "RATE_LIMITED" ? "waiting"
+            : "error";
+
+        const renderCard = (c) => {
+          const verifyBox = h("div", { class: "hint", style: "margin-top:4px", dir: "ltr" }, c.lastVerifiedPreview ? `✓ ${c.lastVerifiedPreview.slice(0, 90)}` : "");
+          return h("div", { class: "panel", style: "margin:0;display:flex;flex-direction:column;gap:6px" },
+            h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
+              h("strong", {}, c.nameAr),
+              h("span", { class: "space" }),
+              h("span", { class: `tag ${stateCls(c.state)}`, dir: "ltr" }, c.state)),
+            h("div", { class: "row", style: "gap:6px;flex-wrap:wrap;font-size:12px" },
+              c.installedVersion && h("span", { class: "chip", dir: "ltr" }, `v: ${c.installedVersion}`),
+              c.accountLabel && h("span", { class: "chip prov", dir: "ltr" }, c.accountLabel),
+              h("span", { class: "chip", dir: "ltr" }, c.authMethod)),
+            c.signInGuidance && h("div", { class: "hint", style: "margin:0;font-size:12px" }, c.signInGuidance),
+            verifyBox,
+            h("div", { class: "row", style: "gap:6px;margin-top:auto;padding-top:6px;flex-wrap:wrap" },
+              c.layer === "cli" && c.state !== "NOT_INSTALLED" && c.state !== "UNSUPPORTED" &&
+                h("button", { class: "main", onclick: () => openCliLoginModal(c) }, "🔑 تسجيل الدخول / ربط الحساب"),
+              c.layer === "browser" && [
+                h("button", {
+                  class: "main",
+                  onclick: act(async () => {
+                    await api(`workforce/connections/${c.id}/login/start`, {});
+                    toast(`تم فتح ${c.targetUrl || c.nameAr} في المتصفح (noVNC)`);
+                    location.hash = "#browser";
+                  }),
+                }, "🌐 فتح المتصفح (noVNC)"),
+                c.state !== "AUTHENTICATED" && h("button", {
+                  onclick: act(async () => {
+                    await api(`workforce/connections/${c.id}/login/complete`, {});
+                    toast(`تم حفظ حالة تسجيل الدخول لـ ${c.nameAr} ✅`);
+                    await loadTab();
+                  }),
+                }, "✅ تم تسجيل الدخول — حفظ"),
+              ],
+              c.layer === "desktop" && h("button", {
+                class: "main",
+                onclick: act(async () => {
+                  await api(`workforce/connections/${c.id}/login/start`, {});
+                  toast("تم تشغيل سطح المكتب الافتراضي (Layer 3)");
+                  location.hash = "#browser";
+                }),
+              }, "🖥️ تشغيل سطح المكتب (noVNC)"),
+              c.layer === "oauth" && h("button", { onclick: () => { location.hash = "#library"; } }, "⚙️ إدارة OAuth"),
+              c.state !== "NOT_INSTALLED" && c.state !== "UNSUPPORTED" && h("button", {
+                class: "quiet",
+                onclick: act(async () => {
+                  verifyBox.textContent = "⏳ جاري الاختبار الحي…";
+                  const r = await api(`workforce/connections/${c.id}/verify`, {});
+                  if (r.ok) {
+                    verifyBox.textContent = `✅ Verified (${r.job?.durationMs ?? 0}ms): ${(r.job?.outputText || r.note || "OK").slice(0, 100)}`;
+                    toast(`✅ ${c.nameAr} اجتاز الاختبار الحي!`);
+                    await loadTab();
+                  } else {
+                    verifyBox.textContent = `⚠️ ${r.job?.stderrExcerpt || r.note || "غير جاهز بعد"}`;
+                  }
+                }),
+              }, "🧪 اختبار حي (Verify)")));
+        };
+
+        const cliGroup = conns.filter((c) => c.layer === "cli");
+        const browserGroup = conns.filter((c) => c.layer === "browser");
+        const desktopOauthGroup = conns.filter((c) => c.layer === "desktop" || c.layer === "oauth");
+
+        body.replaceChildren(
+          h("div", { class: "panel" },
+            h("div", { class: "row", style: "gap:8px;flex-wrap:wrap;align-items:center" },
+              h("h3", { style: "margin:0" }, "🔑 مركز الأدوات والاشتراكات (Connections & Subscriptions Hub)"),
+              h("span", { class: `chip ${wc.connected ? "ok" : "hot"}`, dir: "ltr" }, wc.connected ? `🟢 worker-cli متصل` : `🔴 worker-cli غير متصل`),
+              adm.pressure && h("span", { class: "chip", dir: "ltr" }, `RAM: ${adm.pressure.ramUsedPct}% (${adm.pressure.freeRamMb} MB free) · Load: ${adm.pressure.cpuLoad1m}/${adm.pressure.cpuCount}`),
+              h("span", { class: "space" }),
+              modeSel,
+              h("button", {
+                class: "main",
+                onclick: act(async () => {
+                  toast("جاري فحص كل الأدوات المصدّقة حياً…");
+                  const r = await api("workforce/connections/verify-all", {});
+                  toast(`اكتمل الفحص الحي: ${r.verifiedCount || 0} أدوات موثّقة ✅`);
+                  await loadTab();
+                }),
+              }, "⚡ فحص كل الأدوات (Verify All)"))),
+          loginModalHost,
+          h("h3", { style: "margin:14px 0 8px" }, `⚡ محركات CLI السريعة (${cliGroup.filter((c) => c.state === "AUTHENTICATED" || c.state === "EXECUTION_VERIFIED").length}/${cliGroup.length} مربوط)`),
+          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:10px" }, cliGroup.map(renderCard)),
+          h("h3", { style: "margin:18px 0 8px" }, `🌐 حسابات المتصفح المعزولة — noVNC (${browserGroup.filter((c) => c.state === "AUTHENTICATED").length}/${browserGroup.length} جاهز)`),
+          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:10px" }, browserGroup.map(renderCard)),
+          h("h3", { style: "margin:18px 0 8px" }, "🖥️ برامج سطح المكتب والتخزين السحابي"),
+          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:10px" }, desktopOauthGroup.map(renderCard)));
       } else if (wfTab === "employees") {
         const { employees = [], templates = [] } = await api("workforce/employees");
         const tplSel = h("select", { style: "width:auto" }, ...templates.map((t) => h("option", { value: t.id }, `${t.avatar} ${t.jobTitleAr} (${t.departmentId})`)));

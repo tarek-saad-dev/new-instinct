@@ -45,7 +45,7 @@ export interface CliProbeResult {
 
 export interface BrowserProfileRecord {
   id: string;
-  service: "chatgpt" | "claude" | "gemini" | "muse";
+  service: "chatgpt" | "claude" | "gemini" | "muse" | "elevenlabs";
   label: string;
   accountHint: string;
   authStatus: "ready" | "needs_login" | "cooldown";
@@ -161,9 +161,10 @@ const SEED_BROWSER_PROFILES: Array<Omit<BrowserProfileRecord, "lockedByTaskId" |
   { id: "profile_chatgpt", service: "chatgpt", label: "ChatGPT Web Profile", accountHint: "DRVO Persistent Chrome", authStatus: "ready", novncPath: "/#browser" },
   { id: "profile_claude", service: "claude", label: "Claude Web Profile", accountHint: "DRVO Persistent Chrome", authStatus: "needs_login", novncPath: "/#browser" },
   { id: "profile_gemini", service: "gemini", label: "Gemini Web Profile", accountHint: "DRVO Persistent Chrome", authStatus: "ready", novncPath: "/#browser" },
-  { id: "profile_muse_1", service: "muse", label: "Muse Pool #1", accountHint: "saadfouad1976tt@gmail.com", authStatus: "needs_login", novncPath: "/#browser" },
-  { id: "profile_muse_2", service: "muse", label: "Muse Pool #2", accountHint: "malakot004@gmail.com", authStatus: "needs_login", novncPath: "/#browser" },
-  { id: "profile_muse_3", service: "muse", label: "Muse Pool #3", accountHint: "tareksaad.dev@gmail.com", authStatus: "needs_login", novncPath: "/#browser" },
+  { id: "profile_muse_1", service: "muse", label: "Muse Account 1", accountHint: "saadfouad1976tt@gmail.com", authStatus: "needs_login", novncPath: "/#browser" },
+  { id: "profile_muse_2", service: "muse", label: "Muse Account 2", accountHint: "malakot004@gmail.com", authStatus: "needs_login", novncPath: "/#browser" },
+  { id: "profile_muse_3", service: "muse", label: "Muse Account 3", accountHint: "tareksaad.dev@gmail.com", authStatus: "needs_login", novncPath: "/#browser" },
+  { id: "profile_elevenlabs", service: "elevenlabs", label: "ElevenLabs Web Profile", accountHint: "Authorized Browser Session", authStatus: "needs_login", novncPath: "/#browser" },
 ];
 
 export class VpsWorkerManager {
@@ -326,6 +327,14 @@ export class VpsWorkerManager {
     const res = this.store.db
       .prepare("UPDATE ai_browser_profiles SET locked_by_task_id = NULL, locked_by_employee_id = NULL, locked_at = NULL WHERE id = ?")
       .run(profileId);
+    return Number(res.changes) > 0;
+  }
+
+  /** Layer 2: Updates a browser profile's auth status after owner completes interactive noVNC login. */
+  markBrowserProfileAuth(profileId: string, authStatus: BrowserProfileRecord["authStatus"]): boolean {
+    const res = this.store.db
+      .prepare("UPDATE ai_browser_profiles SET auth_status = ?, last_used_at = COALESCE(last_used_at, ?) WHERE id = ?")
+      .run(authStatus, new Date().toISOString(), profileId);
     return Number(res.changes) > 0;
   }
 
