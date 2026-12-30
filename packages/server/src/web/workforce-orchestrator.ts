@@ -42,6 +42,24 @@ export type DelegatedTaskStatus =
   | "failed"
   | "cancelled";
 
+export type ExecutionClassification =
+  | "REAL_AI_EXECUTION"
+  | "DETERMINISTIC_EXECUTION"
+  | "TEMPLATE_OUTPUT"
+  | "MOCK_TEST"
+  | "BLOCKED"
+  | "HUMAN_INPUT_REQUIRED";
+
+export type ThinkingTier = "fast" | "smart" | "deep";
+
+export interface ToolEvidenceRecord {
+  tool: string;
+  ok: boolean;
+  durationMs: number;
+  argsSummary: string;
+  resultSummary: string;
+}
+
 export interface DelegatedTaskRecord {
   id: string;
   runId: string;
@@ -76,6 +94,15 @@ export interface DelegatedTaskRecord {
   blockerReason: string;
   unavailableConnector: string;
   executionResource: string;
+  executionClassification: ExecutionClassification;
+  executionLayer: string;
+  providerUsed: string;
+  modelUsed: string;
+  thinkingTier: ThinkingTier;
+  modelCalls: number;
+  toolCalls: number;
+  toolEvidence: ToolEvidenceRecord[];
+  reviewStatus: string;
   activeMs: number;
   waitMs: number;
   createdAt: string;
@@ -95,6 +122,8 @@ export interface WorkforceRunRecord {
   spentUsd: number;
   maxConcurrentWorkers: number;
   consolidatedReport: string;
+  planProvenance: ExecutionClassification;
+  plannerModel: string;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -133,6 +162,15 @@ export interface WorkerExecutionOutput {
   blockerReason?: string;
   unavailableConnector?: string;
   error?: string;
+  /** Anti-Simulation Provenance (W10) */
+  executionClassification?: ExecutionClassification;
+  executionLayer?: string;
+  providerUsed?: string;
+  modelUsed?: string;
+  thinkingTier?: ThinkingTier;
+  modelCalls?: number;
+  toolCalls?: number;
+  toolEvidence?: ToolEvidenceRecord[];
 }
 
 export interface QualityReviewOutput {
@@ -168,7 +206,19 @@ export interface WorkforceOrchestratorDeps {
   registry: WorkforceRegistry;
   assetVault?: AssetVault;
   onEvent?: WorkforceEventCallback;
-  /** Optional real worker executor; defaults to built-in deterministic + LLM-assisted executor. */
+  /** Optional dynamic AI Executive DAG Planner (W11). */
+  executePlan?: (input: {
+    ownerObjective: string;
+    businessId: string;
+    projectId: string;
+    budgetUsd: number;
+  }) => Promise<{
+    specs: PlannedSubtaskSpec[];
+    planProvenance: ExecutionClassification;
+    plannerModel: string;
+    strategySummary?: string;
+  }>;
+  /** Optional real worker executor; defaults to built-in deterministic fallback (explicitly classified as TEMPLATE_OUTPUT). */
   executeWorker?: (
     task: DelegatedTaskRecord,
     employee: AiEmployeeRecord,
@@ -182,7 +232,7 @@ export interface WorkforceOrchestratorDeps {
   ) => Promise<QualityReviewOutput>;
 }
 
-interface PlannedSubtaskSpec {
+export interface PlannedSubtaskSpec {
   key: string;
   title: string;
   departmentId: string;
@@ -195,6 +245,7 @@ interface PlannedSubtaskSpec {
   dependsOnKeys: string[];
   budgetUsd: number;
   reviewRequired: boolean;
+  thinkingTier?: ThinkingTier;
 }
 
 function parseJson<T>(raw: unknown, fallback: T): T {
@@ -446,6 +497,7 @@ export class WorkforceOrchestrator {
   private readonly registry: WorkforceRegistry;
   private readonly assetVault?: AssetVault;
   private readonly onEvent?: WorkforceEventCallback;
+  private readonly executePlan?: WorkforceOrchestratorDeps["executePlan"];
   private readonly executeWorker?: WorkforceOrchestratorDeps["executeWorker"];
   private readonly executeReview?: WorkforceOrchestratorDeps["executeReview"];
 
@@ -454,6 +506,7 @@ export class WorkforceOrchestrator {
     this.registry = deps.registry;
     this.assetVault = deps.assetVault;
     this.onEvent = deps.onEvent;
+    this.executePlan = deps.executePlan;
     this.executeWorker = deps.executeWorker;
     this.executeReview = deps.executeReview;
 
@@ -534,6 +587,26 @@ export class WorkforceOrchestrator {
         FOREIGN KEY (run_id) REFERENCES ai_workforce_runs(id) ON DELETE CASCADE
       );
     `);
+
+    // W10/W11 additive provenance columns (safe, idempotent migration preserving all existing rows)
+    const addCol = (table: string, col: string, def: string) => {
+      try {
+        this.store.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+      } catch {
+        /* column already exists */
+      }
+    };
+    addCol("ai_workforce_runs", "plan_provenance", "TEXT NOT NULL DEFAULT 'DETERMINISTIC_EXECUTION'");
+    addCol("ai_workforce_runs", "planner_model", "TEXT NOT NULL DEFAULT ''");
+    addCol("ai_delegated_tasks", "execution_classification", "TEXT NOT NULL DEFAULT 'DETERMINISTIC_EXECUTION'");
+    addCol("ai_delegated_tasks", "execution_layer", "TEXT NOT NULL DEFAULT ''");
+    addCol("ai_delegated_tasks", "provider_used", "TEXT NOT NULL DEFAULT ''");
+    addCol("ai_delegated_tasks", "model_used", "TEXT NOT NULL DEFAULT ''");
+    addCol("ai_delegated_tasks", "thinking_tier", "TEXT NOT NULL DEFAULT 'smart'");
+    addCol("ai_delegated_tasks", "model_calls", "INTEGER NOT NULL DEFAULT 0");
+    addCol("ai_delegated_tasks", "tool_calls", "INTEGER NOT NULL DEFAULT 0");
+    addCol("ai_delegated_tasks", "tool_evidence_json", "TEXT NOT NULL DEFAULT '[]'");
+    addCol("ai_delegated_tasks", "review_status", "TEXT NOT NULL DEFAULT 'pending'");
   }
 
   private mapRun(r: Record<string, any>): WorkforceRunRecord {
@@ -548,6 +621,8 @@ export class WorkforceOrchestrator {
       spentUsd: Number(r.spent_usd ?? 0),
       maxConcurrentWorkers: Number(r.max_concurrent_workers ?? 3),
       consolidatedReport: String(r.consolidated_report || ""),
+      planProvenance: (String(r.plan_provenance || "DETERMINISTIC_EXECUTION") as ExecutionClassification),
+      plannerModel: String(r.planner_model || ""),
       createdAt: String(r.created_at),
       startedAt: r.started_at ? String(r.started_at) : null,
       finishedAt: r.finished_at ? String(r.finished_at) : null,
@@ -590,6 +665,15 @@ export class WorkforceOrchestrator {
       blockerReason: String(r.blocker_reason || ""),
       unavailableConnector: String(r.unavailable_connector || ""),
       executionResource: String(r.execution_resource || ""),
+      executionClassification: (String(r.execution_classification || "DETERMINISTIC_EXECUTION") as ExecutionClassification),
+      executionLayer: String(r.execution_layer || ""),
+      providerUsed: String(r.provider_used || ""),
+      modelUsed: String(r.model_used || ""),
+      thinkingTier: (String(r.thinking_tier || "smart") as ThinkingTier),
+      modelCalls: Number(r.model_calls ?? 0),
+      toolCalls: Number(r.tool_calls ?? 0),
+      toolEvidence: parseJson<ToolEvidenceRecord[]>(r.tool_evidence_json, []),
+      reviewStatus: String(r.review_status || "pending"),
       activeMs: Number(r.active_ms ?? 0),
       waitMs: Number(r.wait_ms ?? 0),
       createdAt: String(r.created_at),
@@ -662,6 +746,8 @@ export class WorkforceOrchestrator {
     maxConcurrentWorkers?: number;
     deadline?: string | null;
     customTasks?: PlannedSubtaskSpec[];
+    planProvenance?: ExecutionClassification;
+    plannerModel?: string;
   }): { run: WorkforceRunRecord; tasks: DelegatedTaskRecord[] } {
     const businessId = input.businessId?.trim() || "default";
     const projectId = input.projectId?.trim() || "general";
@@ -678,6 +764,8 @@ export class WorkforceOrchestrator {
       0,
       MAX_TASK_FAN_OUT,
     );
+    const planProvenance: ExecutionClassification = input.planProvenance ?? "DETERMINISTIC_EXECUTION";
+    const plannerModel = input.plannerModel ?? (input.customTasks?.length ? "custom" : "deterministic-regex");
 
     const runId = `wfr_${randomBytes(5).toString("hex")}`;
     const now = new Date().toISOString();
@@ -687,10 +775,22 @@ export class WorkforceOrchestrator {
         `INSERT INTO ai_workforce_runs (
           id, business_id, project_id, owner_objective, initiator_employee_id,
           status, budget_usd, spent_usd, max_concurrent_workers, consolidated_report,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'planned', ?, 0, ?, '', ?, ?)`,
+          plan_provenance, planner_model, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'planned', ?, 0, ?, '', ?, ?, ?, ?)`,
       )
-      .run(runId, businessId, projectId, input.ownerObjective.trim(), initiatorId, budgetUsd, maxConcurrentWorkers, now, now);
+      .run(
+        runId,
+        businessId,
+        projectId,
+        input.ownerObjective.trim(),
+        initiatorId,
+        budgetUsd,
+        maxConcurrentWorkers,
+        planProvenance,
+        plannerModel,
+        now,
+        now,
+      );
 
     // Map logical spec keys to concrete durable task IDs
     const keyToTaskId = new Map<string, string>();
@@ -715,8 +815,8 @@ export class WorkforceOrchestrator {
         input_asset_refs_json, expected_deliverables_json, acceptance_criteria_json,
         dependencies_json, deadline, budget_usd, spent_usd,
         allowed_capabilities_json, allowed_tools_json, review_required,
-        reviewer_employee_id, delegation_depth, status, created_at, updated_at
-      ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, 'pending', ?, ?)`,
+        reviewer_employee_id, delegation_depth, thinking_tier, status, created_at, updated_at
+      ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, ?, 'pending', ?, ?)`,
     );
 
     const createdTasks: DelegatedTaskRecord[] = [];
@@ -764,6 +864,7 @@ export class WorkforceOrchestrator {
         JSON.stringify(attenuated.allowedTools),
         s.reviewRequired ? 1 : 0,
         s.reviewRequired ? "emp-quality-controller" : null,
+        s.thinkingTier ?? "smart",
         now,
         now,
       );
@@ -785,6 +886,89 @@ export class WorkforceOrchestrator {
     }
 
     return { run: this.getRun(runId)!.run, tasks: createdTasks };
+  }
+
+  /**
+   * W11 — Asynchronous Executive Director planning using the dynamic AI DAG Planner when wired.
+   * Explicitly records planProvenance ('REAL_AI_EXECUTION' vs 'DETERMINISTIC_EXECUTION').
+   */
+  async planObjectiveAsync(input: {
+    ownerObjective: string;
+    businessId?: string;
+    projectId?: string;
+    initiatorEmployeeId?: string;
+    budgetUsd?: number;
+    maxConcurrentWorkers?: number;
+    deadline?: string | null;
+    customTasks?: PlannedSubtaskSpec[];
+  }): Promise<{ run: WorkforceRunRecord; tasks: DelegatedTaskRecord[] }> {
+    if (input.customTasks?.length || !this.executePlan) {
+      return this.planObjective(input);
+    }
+    const businessId = input.businessId?.trim() || "default";
+    const projectId = input.projectId?.trim() || "general";
+    const budgetUsd = Math.max(0.2, Number(input.budgetUsd ?? 5.0));
+    try {
+      const aiPlan = await this.executePlan({
+        ownerObjective: input.ownerObjective,
+        businessId,
+        projectId,
+        budgetUsd,
+      });
+      if (aiPlan.specs.length > 0) {
+        return this.planObjective({
+          ...input,
+          customTasks: aiPlan.specs,
+          planProvenance: aiPlan.planProvenance,
+          plannerModel: aiPlan.plannerModel,
+        });
+      }
+    } catch {
+      /* fall through to deterministic fallback with honest provenance */
+    }
+    return this.planObjective({
+      ...input,
+      planProvenance: "DETERMINISTIC_EXECUTION",
+      plannerModel: "deterministic-fallback",
+    });
+  }
+
+  /**
+   * W11 — Dependency invalidation: when an upstream task's output changes or is revised,
+   * marks all transitively dependent downstream tasks for refresh so stale outputs never persist.
+   */
+  invalidateDownstreamTasks(upstreamTaskId: string, reason = "تحديث مخرجات المهمة السابقة"): DelegatedTaskRecord[] {
+    const upstream = this.getTask(upstreamTaskId);
+    if (!upstream) return [];
+    const runSnap = this.getRun(upstream.runId);
+    if (!runSnap) return [];
+
+    const affected = new Set<string>();
+    const queue = [upstreamTaskId];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const t of runSnap.tasks) {
+        if (!affected.has(t.id) && t.dependencies.includes(cur)) {
+          affected.add(t.id);
+          queue.push(t.id);
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    const updated: DelegatedTaskRecord[] = [];
+    for (const id of affected) {
+      this.store.db
+        .prepare(
+          `UPDATE ai_delegated_tasks
+           SET status = 'revision_requested', review_feedback = ?, updated_at = ?
+           WHERE id = ? AND status IN ('done', 'in_review', 'blocked')`,
+        )
+        .run(`[Dependency Invalidated] ${reason}`, now, id);
+      const rec = this.getTask(id);
+      if (rec) updated.push(rec);
+    }
+    return updated;
   }
 
   /** Sub-delegates a follow-up subtask with strict bounded depth (<= MAX_DELEGATION_DEPTH) and permission attenuation. */
@@ -1186,7 +1370,10 @@ export class WorkforceOrchestrator {
           .prepare(
             `UPDATE ai_delegated_tasks
              SET status = 'blocked', output_summary = ?, output_asset_ids_json = ?, blocker_reason = ?,
-                 unavailable_connector = ?, execution_resource = ?, active_ms = active_ms + ?,
+                 unavailable_connector = ?, execution_resource = ?,
+                 execution_classification = ?, execution_layer = ?, provider_used = ?, model_used = ?,
+                 model_calls = model_calls + ?, tool_calls = tool_calls + ?, tool_evidence_json = ?,
+                 review_status = 'blocked', active_ms = active_ms + ?,
                  spent_usd = spent_usd + ?, finished_at = ?, updated_at = ?
              WHERE id = ?`,
           )
@@ -1196,6 +1383,13 @@ export class WorkforceOrchestrator {
             attemptOutput.blockerReason || "connector_unavailable",
             attemptOutput.unavailableConnector || "",
             attemptOutput.resourceUsed || assignee.preferredModels[0] || "workforce-worker",
+            attemptOutput.executionClassification || "BLOCKED",
+            attemptOutput.executionLayer || "",
+            attemptOutput.providerUsed || "",
+            attemptOutput.modelUsed || "",
+            attemptOutput.modelCalls ?? 0,
+            attemptOutput.toolCalls ?? 0,
+            JSON.stringify(attemptOutput.toolEvidence ?? []),
             elapsedMs,
             attemptOutput.costUsd ?? 0,
             new Date().toISOString(),
@@ -1303,7 +1497,10 @@ export class WorkforceOrchestrator {
         .prepare(
           `UPDATE ai_delegated_tasks
            SET status = ?, output_summary = ?, output_asset_ids_json = ?, review_feedback = ?,
-               execution_resource = ?, active_ms = active_ms + ?, spent_usd = spent_usd + ?,
+               execution_resource = ?, execution_classification = ?, execution_layer = ?,
+               provider_used = ?, model_used = ?, model_calls = model_calls + ?, tool_calls = tool_calls + ?,
+               tool_evidence_json = ?, review_status = ?,
+               active_ms = active_ms + ?, spent_usd = spent_usd + ?,
                finished_at = ?, updated_at = ?
            WHERE id = ?`,
         )
@@ -1313,6 +1510,14 @@ export class WorkforceOrchestrator {
           JSON.stringify(finalAssetIds),
           reviewFeedback,
           attemptOutput.resourceUsed || assignee.preferredModels[0] || "workforce-worker",
+          attemptOutput.executionClassification || "DETERMINISTIC_EXECUTION",
+          attemptOutput.executionLayer || "",
+          attemptOutput.providerUsed || "",
+          attemptOutput.modelUsed || "",
+          attemptOutput.modelCalls ?? 0,
+          attemptOutput.toolCalls ?? 0,
+          JSON.stringify(attemptOutput.toolEvidence ?? []),
+          approved ? "approved" : "rejected",
           elapsedMs,
           attemptOutput.costUsd ?? 0,
           doneAt,
@@ -1384,8 +1589,14 @@ export class WorkforceOrchestrator {
             assetClass: "document",
           },
         ],
-        resourceUsed: employee.preferredModels[0] || "workforce-default",
+        resourceUsed: "template-fallback",
         costUsd: 0,
+        executionClassification: "BLOCKED",
+        executionLayer: "template_fallback",
+        providerUsed: "none",
+        modelUsed: "template-fallback",
+        modelCalls: 0,
+        toolCalls: 0,
       };
     }
 
@@ -1413,10 +1624,16 @@ export class WorkforceOrchestrator {
     }
     return {
       ok: true,
-      summary: `تم إنجاز "${task.title}" وحفظ ${artifacts.length} ملف في مكتبة المشروع.`,
+      summary: `تم إنجاز "${task.title}" وحفظ ${artifacts.length} ملف في مكتبة المشروع (قالب افتراضي بدون محرك AI).`,
       artifacts,
-      resourceUsed: employee.preferredModels[0] || "workforce-default",
+      resourceUsed: "template-fallback",
       costUsd: 0,
+      executionClassification: "TEMPLATE_OUTPUT",
+      executionLayer: "template_fallback",
+      providerUsed: "none",
+      modelUsed: "template-fallback",
+      modelCalls: 0,
+      toolCalls: 0,
     };
   }
 
@@ -1462,17 +1679,24 @@ export class WorkforceOrchestrator {
     const recoveries = tasks.reduce((s, t) => s + t.recoveryCount, 0);
     const totalAssets = tasks.reduce((s, t) => s + t.outputAssetIds.length, 0);
 
+    const realAiCount = tasks.filter((t) => t.executionClassification === "REAL_AI_EXECUTION").length;
+    const totalModelCalls = tasks.reduce((s, t) => s + t.modelCalls, 0);
+    const totalToolCalls = tasks.reduce((s, t) => s + t.toolCalls, 0);
+
     const lines = [
       `# التقرير التنفيذي المجمع — ${run.id}`,
       `- **الهدف:** ${run.ownerObjective}`,
+      `- **التخطيط:** \`${run.planProvenance}\`${run.plannerModel ? ` (${run.plannerModel})` : ""}`,
       `- **الحالة النهائية:** \`${status}\` (${done.length}/${tasks.length} مهام منجزة · ${blocked.length} متوقفة · ${failed.length} فاشلة)`,
+      `- **التنفيذ بالذكاء الاصطناعي:** ${realAiCount}/${tasks.length} \`REAL_AI_EXECUTION\` · ${totalModelCalls} AI calls · ${totalToolCalls} tool calls`,
       `- **المخرجات المحفوظة:** ${totalAssets} ملف · **التسليمات بين الموظفين (Handoffs):** ${handoffs.length} · **دورات المراجعة/التعديل:** ${revisions} · **التعافي من الأعطال:** ${recoveries}`,
       "",
       "## تفاصيل المهام والمخرجات",
       ...tasks.map((t) => {
         const emp = this.registry.getEmployee(t.assignedEmployeeId);
         const icon = t.status === "done" ? "✅" : t.status === "blocked" ? "🟡" : "❌";
-        return `- ${icon} **${t.title}** (${emp?.displayNameAr ?? t.assignedEmployeeId}) — \`${t.status}\` | ملفات: ${t.outputAssetIds.length ? t.outputAssetIds.join(", ") : "لا يوجد"}${t.revisionCount ? ` | تعديلات: ${t.revisionCount}` : ""}${t.recoveryCount ? ` | تعافي: ${t.recoveryCount}` : ""}${t.unavailableConnector ? ` | ⚠️ موصل غير متاح: ${t.unavailableConnector}` : ""}`;
+        const prov = `${t.executionClassification}${t.modelUsed ? ` · ${t.modelUsed}` : ""}${t.modelCalls ? ` (${t.modelCalls} AI / ${t.toolCalls} tools)` : ""}`;
+        return `- ${icon} **${t.title}** (${emp?.displayNameAr ?? t.assignedEmployeeId}) — \`${t.status}\` | \`${prov}\` | ملفات: ${t.outputAssetIds.length ? t.outputAssetIds.join(", ") : "لا يوجد"}${t.revisionCount ? ` | تعديلات: ${t.revisionCount}` : ""}${t.recoveryCount ? ` | تعافي: ${t.recoveryCount}` : ""}${t.unavailableConnector ? ` | ⚠️ موصل غير متاح: ${t.unavailableConnector}` : ""}`;
       }),
     ];
     if (blocked.length > 0) {

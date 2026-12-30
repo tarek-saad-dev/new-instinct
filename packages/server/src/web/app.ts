@@ -56,6 +56,8 @@ import {
 } from "./goal-contract.js";
 import { WorkforceRegistry, type AutonomyLevel, type EmployeeAvailability } from "./workforce-registry.js";
 import { WorkforceOrchestrator } from "./workforce-orchestrator.js";
+import { WorkforceAgentRunner, type WorkforceModelCaller } from "./workforce-agent-runner.js";
+import { planObjectiveWithAI } from "./workforce-planner.js";
 import { WorkforceComms, type WorkforceMessageType } from "./workforce-comms.js";
 import { CapabilityRouter } from "./capability-router.js";
 import { CustomerInbox, type CustomerChannel } from "./customer-inbox.js";
@@ -148,10 +150,106 @@ export function createWebApp(deps: WebDeps) {
   const workforceRegistry = new WorkforceRegistry(durable);
   const workforceComms = new WorkforceComms(durable, workforceRegistry);
   const capabilityRouter = new CapabilityRouter();
+  const auditWorkforceCapabilities = () => {
+    const gd = gdrive.summary();
+    const activeDrive = gd.accounts.find((a) => a.status === "connected");
+    const gmails = vault.listMailboxes().filter((m) => m.provider === "owner");
+    return capabilityRouter.auditAll({
+      env,
+      hubModelCount: hub.models().length,
+      hubModelNames: hub.models().map((m) => m.name),
+      googleDriveConnected: Boolean(activeDrive),
+      googleDriveQuotaText:
+        activeDrive?.quotaTotalBytes
+          ? `${(Number(activeDrive.quotaUsedBytes || 0) / (1024 ** 3)).toFixed(2)} GB / ${(Number(activeDrive.quotaTotalBytes) / (1024 ** 4)).toFixed(2)} TB`
+          : undefined,
+      desktopAvailable: Boolean(desktop),
+      gmailPoolCount: gmails.length,
+      gmailVerifiedCount: gmails.filter((g) => g.chromeVerified || g.imapVerified).length,
+      mcpConnectedCount: mcp.list().filter((s) => s.status === "connected").length,
+      whatsappConnected: Boolean(env.WHATSAPP_ENABLED === "1"),
+    });
+  };
+  const callWorkforceModel: WorkforceModelCaller = async (req) => {
+    const availableHub = hub.models().filter((m) => m.available).map((m) => `${HUB_PREFIX}${m.name}`);
+    const tierDefaults: Record<string, string[]> = {
+      fast: [`${HUB_PREFIX}groq`, `${HUB_PREFIX}cerebras`, `${HUB_PREFIX}gemini`, `${HUB_PREFIX}role:agent-act`, `${HUB_PREFIX}auto`],
+      smart: [`${HUB_PREFIX}gemini`, `${HUB_PREFIX}role:reasoning`, `${HUB_PREFIX}groq`, `${HUB_PREFIX}openrouter`, `${HUB_PREFIX}auto`],
+      deep: [`${HUB_PREFIX}gemini`, `${HUB_PREFIX}role:reasoning`, `${HUB_PREFIX}deepseek`, `${HUB_PREFIX}chatgpt`, `${HUB_PREFIX}auto`],
+    };
+    const tierList = tierDefaults[req.tier] ?? tierDefaults.smart ?? [];
+    const rawCandidates = [
+      ...(req.preferredModels ?? []),
+      ...tierList,
+      ...availableHub.slice(0, 6),
+      modelSpec,
+    ];
+    const candidates = [...new Set(rawCandidates.filter(Boolean))];
+    const errors: string[] = [];
+    for (const spec of candidates) {
+      if (spec.startsWith(HUB_PREFIX) && spec !== `${HUB_PREFIX}auto` && availableHub.length > 0 && !availableHub.includes(spec)) {
+        continue;
+      }
+      let model;
+      try {
+        model = usable(spec);
+      } catch {
+        continue;
+      }
+      const t0 = Date.now();
+      try {
+        const text = await askModel(
+          profiler.wrapStreamFn(budget.wrap(deps.streamFn)),
+          model,
+          deps.apiKeyFor(model.provider),
+          req.system,
+          { text: req.prompt },
+          req.signal,
+        );
+        if (text && text.trim().length > 0) {
+          return {
+            text,
+            providerUsed: model.provider,
+            modelUsed: model.id,
+            executionLayer: model.provider === "ai" || model.provider === "chatgpt" ? "drvo_providers_api" : "configured_provider_api",
+            durationMs: Math.max(1, Date.now() - t0),
+            costUsd: 0,
+          };
+        }
+        errors.push(`${spec}: empty_response`);
+      } catch (err) {
+        errors.push(`${spec}: ${(err instanceof Error ? err.message : String(err)).slice(0, 90)}`);
+      }
+    }
+    throw new Error(`No live AI model succeeded (${errors.slice(0, 3).join("; ") || "none configured"})`);
+  };
+  const workforceAgentRunner = new WorkforceAgentRunner({
+    callModel: callWorkforceModel,
+    assetVault,
+    scopedMemory,
+    capabilityRouter,
+    getCapabilityAudit: auditWorkforceCapabilities,
+  });
   const workforceOrchestrator = new WorkforceOrchestrator({
     store: durable,
     registry: workforceRegistry,
     assetVault,
+    executePlan: async (planInput) => {
+      const planned = await planObjectiveWithAI({
+        ...planInput,
+        registry: workforceRegistry,
+        scopedMemory,
+        capabilityAudit: auditWorkforceCapabilities(),
+        callModel: callWorkforceModel,
+      });
+      return {
+        specs: planned.specs,
+        planProvenance: planned.planProvenance,
+        plannerModel: `${planned.plannerProvider}/${planned.plannerModel}`,
+        strategySummary: planned.strategySummary,
+      };
+    },
+    executeWorker: (task, employee, ctx) => workforceAgentRunner.execute(task, employee, ctx),
     onEvent: (ev) => {
       workforceComms.postMessage({
         messageType: ev.type,
@@ -1783,36 +1881,22 @@ export function createWebApp(deps: WebDeps) {
             });
           }
           if (sub === "resources") {
-            const gd = gdrive.summary();
-            const activeDrive = gd.accounts.find((a) => a.status === "connected");
-            const gmails = vault.listMailboxes().filter((m) => m.provider === "owner");
-            const audit = capabilityRouter.auditAll({
-              env,
-              hubModelCount: hub.models().length,
-              hubModelNames: hub.models().map((m) => m.name),
-              googleDriveConnected: Boolean(activeDrive),
-              googleDriveQuotaText:
-                activeDrive?.quotaTotalBytes
-                  ? `${(Number(activeDrive.quotaUsedBytes || 0) / (1024 ** 3)).toFixed(2)} GB / ${(Number(activeDrive.quotaTotalBytes) / (1024 ** 4)).toFixed(2)} TB`
-                  : undefined,
-              desktopAvailable: Boolean(desktop),
-              gmailPoolCount: gmails.length,
-              gmailVerifiedCount: gmails.filter((g) => g.chromeVerified || g.imapVerified).length,
-              mcpConnectedCount: mcp.list().filter((s) => s.status === "connected").length,
-              whatsappConnected: Boolean(env.WHATSAPP_ENABLED === "1"),
-            });
-            return json(res, 200, { connectors: audit });
+            return json(res, 200, { connectors: auditWorkforceCapabilities() });
           }
           if (sub === "metrics") {
             const emps = workforceRegistry.listEmployees();
             const runs = workforceOrchestrator.listRuns({ limit: 100 });
             const taskRows = durable.db
-              .prepare("SELECT status, revision_count, recovery_count, active_ms, wait_ms, spent_usd FROM ai_delegated_tasks")
+              .prepare("SELECT status, revision_count, recovery_count, active_ms, wait_ms, spent_usd, execution_classification, model_calls, tool_calls FROM ai_delegated_tasks")
               .all() as Array<Record<string, any>>;
             const totalTasks = taskRows.length;
             const doneTasks = taskRows.filter((r) => r.status === "done").length;
             const blockedTasks = taskRows.filter((r) => r.status === "blocked").length;
             const failedTasks = taskRows.filter((r) => r.status === "failed").length;
+            const realAiTasks = taskRows.filter((r) => r.execution_classification === "REAL_AI_EXECUTION").length;
+            const templateTasks = taskRows.filter((r) => r.execution_classification === "TEMPLATE_OUTPUT").length;
+            const totalModelCalls = taskRows.reduce((s, r) => s + Number(r.model_calls || 0), 0);
+            const totalToolCalls = taskRows.reduce((s, r) => s + Number(r.tool_calls || 0), 0);
             const totalRevisions = taskRows.reduce((s, r) => s + Number(r.revision_count || 0), 0);
             const totalRecoveries = taskRows.reduce((s, r) => s + Number(r.recovery_count || 0), 0);
             const totalActiveMs = taskRows.reduce((s, r) => s + Number(r.active_ms || 0), 0);
@@ -1829,6 +1913,10 @@ export function createWebApp(deps: WebDeps) {
                 doneTasks,
                 blockedTasks,
                 failedTasks,
+                realAiTasks,
+                templateTasks,
+                totalModelCalls,
+                totalToolCalls,
                 verifiedCompletionRatePct: totalTasks > 0 ? Number(((doneTasks / totalTasks) * 100).toFixed(1)) : 0,
                 revisionRatePct: totalTasks > 0 ? Number(((totalRevisions / totalTasks) * 100).toFixed(1)) : 0,
                 recoveryRatePct: totalTasks > 0 ? Number(((totalRecoveries / totalTasks) * 100).toFixed(1)) : 0,
@@ -1957,7 +2045,7 @@ export function createWebApp(deps: WebDeps) {
             if (!id) {
               const objective = str(body.objective) || str(body.ownerObjective);
               if (!objective) return json(res, 400, { error: "objective is required" });
-              const planned = workforceOrchestrator.planObjective({
+              const planned = await workforceOrchestrator.planObjectiveAsync({
                 ownerObjective: objective,
                 businessId: str(body.businessId) || "default",
                 projectId: str(body.projectId) || "general",
@@ -1987,7 +2075,8 @@ export function createWebApp(deps: WebDeps) {
             if (action === "revise") {
               const fb = str(body.feedback) || "يرجى تحسين الجودة ومراجعة معايير القبول.";
               const updated = workforceOrchestrator.requestRevision(id, fb, "owner");
-              return updated ? json(res, 200, { ok: true, task: updated }) : json(res, 404, { error: "task not found" });
+              const invalidated = updated ? workforceOrchestrator.invalidateDownstreamTasks(id, fb) : [];
+              return updated ? json(res, 200, { ok: true, task: updated, invalidatedDownstream: invalidated.map((t) => t.id) }) : json(res, 404, { error: "task not found" });
             }
           }
           if (sub === "messages") {
