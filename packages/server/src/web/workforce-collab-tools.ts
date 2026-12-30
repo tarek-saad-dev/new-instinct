@@ -12,18 +12,101 @@
  * All messages are persisted in WorkforceComms with real taskId & assetIds references
  * and strict businessId/projectId scope isolation.
  */
+import { randomBytes } from "node:crypto";
+import type { DurableStore } from "./durable-store.js";
 import type { EmployeeToolDefinition } from "./workforce-agent-runner.js";
 import type { WorkforceComms } from "./workforce-comms.js";
 import type { WorkforceRegistry } from "./workforce-registry.js";
 
 export const MAX_COLLAB_HOPS = 3;
 
+export interface CollabRequestRecord {
+  id: string;
+  runId: string;
+  fromTaskId: string;
+  fromEmployeeId: string;
+  toEmployeeId: string;
+  question: string;
+  status: "suspended_waiting_reply" | "answered" | "timed_out";
+  replyText: string;
+  replyAssetIds: string[];
+  evidenceSummary: string;
+  createdAt: string;
+  answeredAt: string | null;
+}
+
 export interface CollabToolsDeps {
   comms: WorkforceComms;
   registry: WorkforceRegistry;
+  store?: DurableStore;
+  /**
+   * Optional live colleague resolver (W15.1F):
+   * Suspends Employee A cleanly, invokes Employee B to retrieve real authorized info
+   * with evidence, persists the reply, and resumes Employee A!
+   */
+  onAskColleague?: (req: {
+    requestId: string;
+    runId: string;
+    fromTaskId: string;
+    fromEmployeeId: string;
+    toEmployeeId: string;
+    businessId: string;
+    projectId: string;
+    question: string;
+    assetIds: string[];
+  }) => Promise<{ reply: string; assetIds?: string[]; evidence?: string } | undefined>;
+}
+
+export function ensureCollabRequestsTable(store: DurableStore): void {
+  store.db.exec(`
+    CREATE TABLE IF NOT EXISTS ai_collab_requests (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      from_task_id TEXT NOT NULL,
+      from_employee_id TEXT NOT NULL,
+      to_employee_id TEXT NOT NULL,
+      question TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'suspended_waiting_reply',
+      reply_text TEXT NOT NULL DEFAULT '',
+      reply_asset_ids_json TEXT NOT NULL DEFAULT '[]',
+      evidence_summary TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      answered_at TEXT
+    );
+  `);
+}
+
+export function listCollabRequests(store: DurableStore, runId?: string): CollabRequestRecord[] {
+  ensureCollabRequestsTable(store);
+  const rows = (
+    runId
+      ? store.db.prepare("SELECT * FROM ai_collab_requests WHERE run_id = ? ORDER BY created_at ASC").all(runId)
+      : store.db.prepare("SELECT * FROM ai_collab_requests ORDER BY created_at DESC LIMIT 50").all()
+  ) as Array<Record<string, any>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    runId: String(r.run_id),
+    fromTaskId: String(r.from_task_id),
+    fromEmployeeId: String(r.from_employee_id),
+    toEmployeeId: String(r.to_employee_id),
+    question: String(r.question),
+    status: String(r.status) as CollabRequestRecord["status"],
+    replyText: String(r.reply_text || ""),
+    replyAssetIds: (() => {
+      try {
+        return JSON.parse(String(r.reply_asset_ids_json || "[]")) as string[];
+      } catch {
+        return [];
+      }
+    })(),
+    evidenceSummary: String(r.evidence_summary || ""),
+    createdAt: String(r.created_at),
+    answeredAt: r.answered_at ? String(r.answered_at) : null,
+  }));
 }
 
 export function buildCollaborationTools(deps: CollabToolsDeps): EmployeeToolDefinition[] {
+  if (deps.store) ensureCollabRequestsTable(deps.store);
   // Track per-task collaboration hops to guarantee bounded inter-employee chatter (<= MAX_COLLAB_HOPS)
   const taskHops = new Map<string, number>();
 
@@ -58,6 +141,7 @@ export function buildCollaborationTools(deps: CollabToolsDeps): EmployeeToolDefi
           };
         }
 
+        const askAssetIds = strArr(args.assetIds);
         const res = deps.comms.postMessage({
           messageType: "question",
           fromEmployeeId: ctx.employee.id,
@@ -68,12 +152,83 @@ export function buildCollaborationTools(deps: CollabToolsDeps): EmployeeToolDefi
           runId: ctx.task.runId,
           taskId: ctx.task.id,
           body: `[Hop ${hop.count}/${MAX_COLLAB_HOPS}] ${question}`,
-          assetIds: strArr(args.assetIds),
+          assetIds: askAssetIds,
         });
         if (!res.sent) return { ok: false, output: `Message blocked by anti-chatter guard: ${res.suppressedReason}` };
+
+        const reqId = `col_${randomBytes(5).toString("hex")}`;
+        const createdAt = new Date().toISOString();
+        if (deps.store) {
+          deps.store.db
+            .prepare(
+              `INSERT INTO ai_collab_requests (
+                id, run_id, from_task_id, from_employee_id, to_employee_id, question, status, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, 'suspended_waiting_reply', ?)`,
+            )
+            .run(reqId, ctx.task.runId, ctx.task.id, ctx.employee.id, targetId, question, createdAt);
+        }
+
+        // W15.1F: Genuine suspend -> colleague retrieval -> reply -> resume lifecycle
+        if (deps.onAskColleague) {
+          // Suspend Employee A cleanly while awaiting Employee B
+          deps.registry.updateEmployee(ctx.employee.id, { status: "waiting" });
+          try {
+            const colleagueRes = await deps.onAskColleague({
+              requestId: reqId,
+              runId: ctx.task.runId,
+              fromTaskId: ctx.task.id,
+              fromEmployeeId: ctx.employee.id,
+              toEmployeeId: targetId,
+              businessId: ctx.task.businessId,
+              projectId: ctx.task.projectId,
+              question,
+              assetIds: askAssetIds,
+            });
+            if (colleagueRes && colleagueRes.reply.trim()) {
+              const replyAssets = colleagueRes.assetIds ?? [];
+              const answeredAt = new Date().toISOString();
+              const replyMsg = deps.comms.postMessage({
+                messageType: "answer",
+                fromEmployeeId: targetId,
+                toEmployeeId: ctx.employee.id,
+                departmentId: ctx.task.departmentId,
+                projectId: ctx.task.projectId,
+                businessId: ctx.task.businessId,
+                runId: ctx.task.runId,
+                taskId: ctx.task.id,
+                body: `[Reply to ${reqId}] ${colleagueRes.reply}`,
+                assetIds: replyAssets,
+              });
+              if (res.message?.id) deps.comms.markRead(res.message.id, targetId);
+              if (deps.store) {
+                deps.store.db
+                  .prepare(
+                    `UPDATE ai_collab_requests
+                     SET status = 'answered', reply_text = ?, reply_asset_ids_json = ?, evidence_summary = ?, answered_at = ?
+                     WHERE id = ?`,
+                  )
+                  .run(
+                    colleagueRes.reply,
+                    JSON.stringify(replyAssets),
+                    colleagueRes.evidence || "",
+                    answeredAt,
+                    reqId,
+                  );
+              }
+              return {
+                ok: true,
+                output: `Colleague ${target.displayNameAr} (${targetId}) replied [reqId=${reqId}, replyMsgId=${replyMsg.message?.id || "ok"}]:\n${colleagueRes.reply}${replyAssets.length ? `\nReferenced Assets: ${replyAssets.join(", ")}` : ""}${colleagueRes.evidence ? `\nEvidence: ${colleagueRes.evidence}` : ""}`,
+              };
+            }
+          } finally {
+            // Resume Employee A cleanly
+            deps.registry.updateEmployee(ctx.employee.id, { status: "working" });
+          }
+        }
+
         return {
           ok: true,
-          output: `Sent question to ${target.displayNameAr} (${targetId}) [msgId=${res.message?.id}, hop=${hop.count}/${MAX_COLLAB_HOPS}].`,
+          output: `Sent question to ${target.displayNameAr} (${targetId}) [reqId=${reqId}, msgId=${res.message?.id}, hop=${hop.count}/${MAX_COLLAB_HOPS}].`,
         };
       },
     },
