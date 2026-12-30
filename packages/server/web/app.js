@@ -1240,6 +1240,7 @@ function workforceView(root) {
               h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
                 h("strong", {}, `تشغيل تنفيذي: ${d.run.id}`),
                 h("span", { class: `tag ${d.run.status === "completed" ? "done" : d.run.status === "running" ? "running" : "waiting"}` }, d.run.status),
+                d.run.planProvenance && h("span", { class: `chip ${d.run.planProvenance === "REAL_AI_EXECUTION" ? "ok" : ""}`, dir: "ltr" }, `🧠 ${d.run.planProvenance}${d.run.plannerModel ? ` · ${d.run.plannerModel}` : ""}`),
                 h("span", { class: "space" }),
                 ["planned", "paused", "partial_success"].includes(d.run.status) && h("button", { class: "main", onclick: act(async () => { await api(`workforce/runs/${rid}/execute`, {}); await loadTab(); }) }, "▶ تشغيل / استكمال"),
                 d.run.status === "running" && h("button", { onclick: act(async () => { await api(`workforce/runs/${rid}/pause`, {}); await loadTab(); }) }, "⏸ إيقاف مؤقت"),
@@ -1253,12 +1254,15 @@ function workforceView(root) {
                     h("span", { class: "t" }, `${emp?.avatar || "🤖"} ${t.title}`),
                     h("span", { class: "chip" }, emp?.displayNameAr || t.assignedEmployeeId),
                     h("span", { class: `tag ${t.status === "done" ? "done" : t.status === "blocked" ? "waiting" : t.status === "failed" ? "error" : "running"}` }, t.status),
+                    t.executionClassification && h("span", { class: `chip ${t.executionClassification === "REAL_AI_EXECUTION" ? "ok" : ""}`, dir: "ltr" }, t.executionClassification),
+                    t.modelUsed && h("span", { class: "chip prov", dir: "ltr" }, `${t.modelUsed} (${t.modelCalls || 0} AI / ${t.toolCalls || 0} tools)`),
                     t.outputAssetIds?.length > 0 && h("span", { class: "chip ok" }, `📎 ${t.outputAssetIds.length} ملف`),
                     t.revisionCount > 0 && h("span", { class: "chip" }, `🔁 ${t.revisionCount} تعديل`),
                     t.recoveryCount > 0 && h("span", { class: "chip" }, `🛟 ${t.recoveryCount} تعافي`),
                     h("span", { class: "space" }),
                     h("button", { class: "quiet", onclick: act(async () => { const fb = prompt("اكتب ملاحظات التعديل المطلوبة:"); if (!fb) return; await api(`workforce/tasks/${t.id}/revise`, { feedback: fb }); await api(`workforce/runs/${rid}/execute`, {}); await loadTab(); }, "تم طلب التعديل وإعادة التنفيذ") }, "✏️ طلب تعديل")),
                   t.outputSummary && h("div", { class: "hint", style: "margin-top:4px" }, t.outputSummary),
+                  t.reviewFeedback && h("div", { class: "hint", style: "color:var(--ok);margin-top:2px" }, `🔍 QA: ${t.reviewFeedback}`),
                   t.unavailableConnector && h("div", { class: "hint", style: "color:var(--bad);margin-top:4px" }, `⚠️ موصل غير متاح: ${t.unavailableConnector} — ${t.blockerReason}`));
               })),
               d.run.consolidatedReport && h("details", { open: true, style: "margin-top:10px" },
@@ -1274,6 +1278,7 @@ function workforceView(root) {
               h("span", { class: "chip" }, `🟢 متاح: ${sum.idle || 0}`),
               h("span", { class: "chip" }, `🟡 متوقف على شرط: ${sum.blocked || 0}`),
               h("span", { class: "chip" }, `✅ إنجاز موثق: ${wm.verifiedCompletionRatePct ?? 0}% (${wm.doneTasks ?? 0}/${wm.totalTasks ?? 0})`),
+              h("span", { class: "chip ok" }, `🧠 Real AI: ${wm.realAiTasks ?? 0} · ${wm.totalModelCalls ?? 0} AI / ${wm.totalToolCalls ?? 0} tools`),
               h("span", { class: "chip" }, `🔁 نسبة التعديل: ${wm.revisionRatePct ?? 0}%`),
               h("span", { class: "chip" }, `🛟 تعافي: ${wm.recoveryRatePct ?? 0}%`),
               h("span", { class: "chip" }, `💾 DB: ${((sys.dbSizeBytes || 0) / 1024).toFixed(0)} KB · RAM: ${sys.ramUsedPct ?? 0}%`))),
@@ -1341,7 +1346,15 @@ function workforceView(root) {
                   e.availability === "paused"
                     ? h("button", { class: "main", onclick: act(async () => { await api(`workforce/employees/${e.id}/resume`, {}); await loadTab(); }) }, "▶ تشغيل")
                     : h("button", { onclick: act(async () => { await api(`workforce/employees/${e.id}/pause`, {}); await loadTab(); }) }, "⏸ إيقاف مؤقت"),
-                  h("button", { onclick: act(async () => { const msg = prompt(`ابعت رسالة مباشرة لـ ${e.displayNameAr}:`); if (!msg) return; await api("workforce/messages", { messageType: "decision", toEmployeeId: e.id, body: msg }); toast("تم إرسال الرسالة لصندوق الموظف ✅"); }) }, "💬 مراسلة"))))));
+                  h("button", {
+                    onclick: act(async () => {
+                      const msg = prompt(`محادثة مباشرة مع ${e.displayNameAr}:`);
+                      if (!msg) return;
+                      toast(`${e.displayNameAr} يفكر ويرد الآن…`);
+                      const r = await api(`workforce/employees/${e.id}/chat`, { message: msg, businessId: S?.chat?.businessId || "default", projectId: S?.chat?.projectId || "general" });
+                      alert(`${e.avatar} ${e.displayNameAr} (${r.modelUsed || "AI"}):\n\n${r.reply}`);
+                    }),
+                  }, "💬 محادثة AI"))))));
       } else if (wfTab === "departments") {
         const { summary } = await api("workforce/departments");
         body.replaceChildren(
@@ -1387,9 +1400,32 @@ function workforceView(root) {
                     h("div", { style: "margin-top:4px" }, m.body))))
               : h("p", { class: "hint" }, "مفيش رسائل في القناة دي لسه.")));
       } else if (wfTab === "resources") {
-        const { connectors = [] } = await api("workforce/resources");
+        const [{ connectors = [] }, workersSnap] = await Promise.all([
+          api("workforce/resources"),
+          api("workforce/workers").catch(() => ({ layer1CliWorkers: [], layer2BrowserProfiles: [], layer3VirtualDesktop: null })),
+        ]);
         const stCls = (st) => st === "READY" ? "done" : st === "UNSUPPORTED" ? "error" : "waiting";
+        const vd = workersSnap.layer3VirtualDesktop;
         body.replaceChildren(
+          h("div", { class: "panel" },
+            h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
+              h("h3", { style: "margin:0" }, "⚡ بنية العمال الثلاثية على الـ VPS (Zero-API Workers)"),
+              h("span", { class: "space" }),
+              h("button", { class: "main", onclick: () => { location.hash = "#browser"; } }, "🖥️ فتح المتصفح (noVNC Takeover)")),
+            h("h4", { style: "margin:10px 0 6px" }, `Layer 1 — Headless CLIs (${(workersSnap.layer1CliWorkers || []).filter((c) => c.installed).length}/${(workersSnap.layer1CliWorkers || []).length} مثبت)`),
+            h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
+              (workersSnap.layer1CliWorkers || []).map((c) =>
+                h("span", { class: `chip ${c.installed ? "ok" : ""}`, dir: "ltr", title: c.note }, `${c.installed ? "✅" : "⚪"} ${c.id}${c.version ? ` (${c.version})` : ""}`))),
+            h("h4", { style: "margin:12px 0 6px" }, `Layer 2 — Shared Browser Profiles (${(workersSnap.layer2BrowserProfiles || []).length})`),
+            h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
+              (workersSnap.layer2BrowserProfiles || []).map((p) =>
+                h("span", { class: `chip ${p.lockedByTaskId ? "hot" : p.authStatus === "ready" ? "ok" : ""}`, dir: "ltr" },
+                  `${p.lockedByTaskId ? "🔒" : p.authStatus === "ready" ? "🟢" : "🟡"} ${p.id} (${p.accountHint || p.service}) · uses:${p.usageCount}`))),
+            vd && h("div", { class: "row", style: "gap:8px;margin-top:12px;flex-wrap:wrap" },
+              h("span", { class: "chip", dir: "ltr" }, `Layer 3 Virtual Desktop: ${vd.status} · Free RAM: ${vd.freeRamMb} MB`),
+              vd.status !== "running"
+                ? h("button", { onclick: act(async () => { await api("workforce/workers/desktop/start", { app: "antigravity" }); await loadTab(); }) }, "▶ تشغيل Layer 3 IDE")
+                : h("button", { class: "quiet bad", onclick: act(async () => { await api("workforce/workers/desktop/stop", {}); await loadTab(); }) }, "⏹ إيقاف Layer 3"))),
           h("div", { class: "panel" },
             h("h3", { style: "margin-top:0" }, `تدقيق الموارد والموصلات (${connectors.length})`),
             h("p", { class: "hint" }, "تقييم حقيقي لحالة كل موصل بدون ادعاء جاهزية مزيفة وبدون استهلاك رصيد مدفوع بدون تفويض."),

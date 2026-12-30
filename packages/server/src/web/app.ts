@@ -57,6 +57,8 @@ import {
 import { WorkforceRegistry, type AutonomyLevel, type EmployeeAvailability } from "./workforce-registry.js";
 import { WorkforceOrchestrator } from "./workforce-orchestrator.js";
 import { WorkforceAgentRunner, type WorkforceModelCaller } from "./workforce-agent-runner.js";
+import { buildCollaborationTools } from "./workforce-collab-tools.js";
+import { createIndependentQaReviewer } from "./workforce-qa-reviewer.js";
 import { planObjectiveWithAI } from "./workforce-planner.js";
 import { WorkforceComms, type WorkforceMessageType } from "./workforce-comms.js";
 import { CapabilityRouter } from "./capability-router.js";
@@ -236,6 +238,11 @@ export function createWebApp(deps: WebDeps) {
     scopedMemory,
     capabilityRouter,
     getCapabilityAudit: auditWorkforceCapabilities,
+    extraTools: buildCollaborationTools({ comms: workforceComms, registry: workforceRegistry }),
+  });
+  const workforceQaReviewer = createIndependentQaReviewer({
+    assetVault,
+    callModel: callWorkforceModel,
   });
   const workforceOrchestrator = new WorkforceOrchestrator({
     store: durable,
@@ -257,6 +264,7 @@ export function createWebApp(deps: WebDeps) {
       };
     },
     executeWorker: (task, employee, ctx) => workforceAgentRunner.execute(task, employee, ctx),
+    executeReview: (task, reviewer, output) => workforceQaReviewer(task, reviewer, output),
     onEvent: (ev) => {
       workforceComms.postMessage({
         messageType: ev.type,
@@ -270,6 +278,17 @@ export function createWebApp(deps: WebDeps) {
         body: ev.body,
         assetIds: ev.assetIds,
       });
+      try {
+        live.addStep("workforce", {
+          kind: ev.type === "blocker" || ev.type === "escalation" ? "guard" : "tool",
+          status: ev.type === "blocker" ? "error" : "done",
+          title: `[${ev.type}] ${ev.fromEmployeeId}${ev.toEmployeeId ? ` → ${ev.toEmployeeId}` : ""}`,
+          detail: ev.body.slice(0, 200),
+          durationMs: 0,
+        });
+      } catch {
+        /* non-fatal during boot */
+      }
     },
   });
   const customerInbox = new CustomerInbox(durable, workforceOrchestrator);
@@ -2034,6 +2053,57 @@ export function createWebApp(deps: WebDeps) {
                 ...(Array.isArray(body.businessIds) ? { businessIds: body.businessIds.map(String) } : {}),
               });
               return json(res, 200, { ok: true, employee: created });
+            }
+            if (action === "chat") {
+              const emp = workforceRegistry.getEmployee(id);
+              if (!emp) return json(res, 404, { error: "employee not found" });
+              const msg = str(body.message) || str(body.body);
+              if (!msg) return json(res, 400, { error: "message is required" });
+              const businessId = str(body.businessId) || "default";
+              const projectId = str(body.projectId) || "general";
+              workforceComms.postMessage({
+                messageType: "question",
+                fromEmployeeId: "owner",
+                toEmployeeId: emp.id,
+                departmentId: emp.departmentId,
+                projectId,
+                businessId,
+                body: msg,
+              });
+              const mems = scopedMemory
+                .listAuthorizedContext({ businessId, departmentId: emp.departmentId, employeeId: emp.id, projectId })
+                .slice(0, 8)
+                .map((m) => `- ${m.memKey}: ${m.valueText.slice(0, 200)}`)
+                .join("\n");
+              try {
+                const aiRes = await callWorkforceModel({
+                  tier: "smart",
+                  preferredModels: [...emp.preferredModels, ...emp.fallbackModels],
+                  system: `You are ${emp.displayName} (${emp.displayNameAr}), ${emp.jobTitle} in the ${emp.departmentId} department of Instinct AI Workforce. ${emp.instructions}. Reply concisely and helpfully in the owner's language.`,
+                  prompt: `${mems ? `# Scoped Memory\n${mems}\n\n` : ""}# Direct Message from Owner\n${msg}`,
+                });
+                workforceComms.postMessage({
+                  messageType: "answer",
+                  fromEmployeeId: emp.id,
+                  toEmployeeId: "owner",
+                  departmentId: emp.departmentId,
+                  projectId,
+                  businessId,
+                  body: aiRes.text.slice(0, 3000),
+                });
+                return json(res, 200, {
+                  ok: true,
+                  employeeId: emp.id,
+                  reply: aiRes.text,
+                  modelUsed: `${aiRes.providerUsed}/${aiRes.modelUsed}`,
+                  executionClassification: "REAL_AI_EXECUTION",
+                });
+              } catch (err) {
+                return json(res, 503, {
+                  ok: false,
+                  error: `تعذر الحصول على رد فوري من ${emp.displayNameAr}: ${err instanceof Error ? err.message : String(err)}`,
+                });
+              }
             }
             if (action === "update" || action === "pause" || action === "resume") {
               const patch: Record<string, unknown> = {};
