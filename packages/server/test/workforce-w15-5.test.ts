@@ -35,23 +35,19 @@ describe("W15.5 — CLI Login Auto-Advance, Kilo auth login & Loopback Callback 
 import path from "node:path";
 const args = process.argv.slice(2);
 if (args[0] === "--version") { console.log("kilo 7.11.3"); process.exit(0); }
-if (args[0] === "auth" && args[1] === "login") {
-  console.log("Select provider:\\n> 1. Kilo Default\\n↑/↓ to select");
-  process.stdin.resume();
-  process.stdin.once("data", () => {
-    console.log("INSTINCT_AUTH_URL=https://kilo.ai/oauth/device?state=abc123");
-    const authDir = path.join(process.env.HOME || "", ".local", "share", "kilo");
-    fs.mkdirSync(authDir, { recursive: true });
-    // Wait for loopback callback completion or second stdin
-    const check = setInterval(() => {
-      if (fs.existsSync(path.join(authDir, "done.flag"))) {
-        fs.writeFileSync(path.join(authDir, "auth.json"), JSON.stringify({ connected: true }));
-        clearInterval(check);
-        process.exit(0);
-      }
-    }, 100);
-    setTimeout(() => { clearInterval(check); process.exit(0); }, 10000);
-  });
+if (args[0] === "account" && args[1] === "login") {
+  console.log("INSTINCT_AUTH_URL=https://kilo.ai/oauth/device");
+  console.log("Enter code: ABCD-1234");
+  const authDir = path.join(process.env.HOME || "", ".local", "share", "kilo");
+  fs.mkdirSync(authDir, { recursive: true });
+  const check = setInterval(() => {
+    if (fs.existsSync(path.join(authDir, "done.flag"))) {
+      fs.writeFileSync(path.join(authDir, "auth.json"), JSON.stringify({ connected: true }));
+      clearInterval(check);
+      process.exit(0);
+    }
+  }, 100);
+  setTimeout(() => { clearInterval(check); process.exit(0); }, 10000);
 } else {
   console.error("invalid args:", args.join(" "));
   process.exit(1);
@@ -101,7 +97,8 @@ if (args[0] === "auth" && args[1] === "login") {
       expect(startRes.status).toBe(200);
       const startJson = (await startRes.json()) as { ok: boolean; login: Record<string, any> };
       expect(startJson.ok).toBe(true);
-      expect(startJson.login.verificationUrl).toBe("https://kilo.ai/oauth/device?state=abc123");
+      expect(startJson.login.verificationUrl).toBe("https://kilo.ai/oauth/device");
+      expect(startJson.login.deviceCode).toBe("ABCD-1234");
       expect(startJson.login.status).toBe("waiting_for_user");
 
       // Test loopback callback URL relay (no SSH port forwarding needed!)
