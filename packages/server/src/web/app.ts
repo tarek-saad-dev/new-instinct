@@ -2675,6 +2675,16 @@ export function createWebApp(deps: WebDeps) {
                     timeoutMs: 45_000,
                     cleanupWorkDir: true,
                   });
+                  if (job.status === "rate_limited") {
+                    multiAccounts.markRateLimited(w.id, job.stderrExcerpt || "rate limit");
+                  } else if (job.status === "failed" && /(authentication required|not signed in|run ['"]?(?:agy|claude|codex|gemini|kilo|opencode)\b.*log ?in|authentication failed|please log ?in|not authenticated|unauthenticated|invalid_grant)/i.test(`${job.stderrExcerpt}\n${job.outputText}`)) {
+                    multiAccounts.updateAccount(w.id, {
+                      authState: "NEEDS_LOGIN",
+                      lastVerifiedPreview: "",
+                      lastError: (job.stderrExcerpt || job.outputText || "Authentication required").slice(0, 260),
+                    });
+                    multiAccounts.updateSession(w.id, { status: "idle", lastError: (job.stderrExcerpt || "").slice(0, 200) });
+                  }
                   results.push({
                     id: w.id,
                     ok: job.status === "completed",
@@ -2832,6 +2842,13 @@ export function createWebApp(deps: WebDeps) {
                   });
                 } else if (job.status === "rate_limited") {
                   multiAccounts.markRateLimited(id, job.stderrExcerpt || "rate limit");
+                } else if (job.status === "failed" && /(authentication required|not signed in|run ['"]?(?:agy|claude|codex|gemini|kilo|opencode)\b.*log ?in|authentication failed|please log ?in|not authenticated|unauthenticated|invalid_grant)/i.test(`${job.stderrExcerpt}\n${job.outputText}`)) {
+                  multiAccounts.updateAccount(id, {
+                    authState: "NEEDS_LOGIN",
+                    lastVerifiedPreview: "",
+                    lastError: (job.stderrExcerpt || job.outputText || "Authentication required").slice(0, 260),
+                  });
+                  multiAccounts.updateSession(id, { status: "idle", lastError: (job.stderrExcerpt || "").slice(0, 200) });
                 }
                 const statuses = await nativeCliRuntime.auditWorkers();
                 return json(res, 200, {

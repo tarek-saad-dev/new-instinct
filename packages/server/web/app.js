@@ -1524,9 +1524,18 @@ function workforceView(root) {
         const wc = data.workerCli || {};
         const pol = data.policy || { mode: "subscription_only" };
         const adm = data.admission || {};
-        const loginModalHost = h("div", { id: "wf-login-modal-host" });
-        const formModalHost = h("div", { id: "wf-account-form-host" });
+        const loginModalHost = h("div", {
+          id: "wf-login-modal-host",
+          class: "acc-modal-host",
+          onclick: (e) => { if (e.target === loginModalHost && activeLoginCancelId !== undefined) closeLoginModal(activeLoginCancelId); },
+        });
+        const formModalHost = h("div", {
+          id: "wf-account-form-host",
+          class: "acc-modal-host",
+          onclick: (e) => { if (e.target === formModalHost) formModalHost.replaceChildren(); },
+        });
         let loginPollTimer = null;
+        let activeLoginCancelId = undefined;
 
         const parseCsvList = (v) => String(v || "").split(",").map((s) => s.trim()).filter(Boolean);
 
@@ -1542,8 +1551,8 @@ function workforceView(root) {
           const empIn = h("input", { placeholder: "الموظفين المسموحين (اختياري)", dir: "ltr", style: "flex:1;min-width:160px" });
           formModalHost.replaceChildren(
             h("form", {
-              class: "panel",
-              style: "border:2px solid var(--accent);margin-bottom:14px;display:flex;flex-direction:column;gap:8px",
+              class: "panel acc-modal-card",
+              style: "border:2px solid var(--accent);display:flex;flex-direction:column;gap:8px",
               onsubmit: act(async (e) => {
                 e.preventDefault();
                 await api("workforce/accounts", {
@@ -1584,8 +1593,8 @@ function workforceView(root) {
           const enChk = h("input", { type: "checkbox", checked: c.isEnabled !== false });
           formModalHost.replaceChildren(
             h("form", {
-              class: "panel",
-              style: "border:2px solid var(--accent);margin-bottom:14px;display:flex;flex-direction:column;gap:8px",
+              class: "panel acc-modal-card",
+              style: "border:2px solid var(--accent);display:flex;flex-direction:column;gap:8px",
               onsubmit: act(async (e) => {
                 e.preventDefault();
                 await api(`workforce/accounts/${encodeURIComponent(c.id)}/update`, {
@@ -1614,6 +1623,7 @@ function workforceView(root) {
 
         const closeLoginModal = async (cancelId) => {
           if (loginPollTimer) { clearInterval(loginPollTimer); loginPollTimer = null; }
+          activeLoginCancelId = undefined;
           if (cancelId) { try { await api(`workforce/connections/${cancelId}/login/cancel`, {}); } catch {} }
           loginModalHost.replaceChildren();
         };
@@ -1697,8 +1707,9 @@ function workforceView(root) {
                   }, lbl))));
           }
 
+          activeLoginCancelId = item.id;
           loginModalHost.replaceChildren(
-            h("div", { class: "panel", style: "border:2px solid var(--brand);background:var(--card);margin-bottom:14px" },
+            h("div", { class: "panel acc-modal-card", style: "border:2px solid var(--brand);background:var(--card)" },
               h("div", { class: "row", style: "gap:8px;align-items:center;flex-wrap:wrap" },
                 h("strong", { style: "font-size:16px" }, `🔑 ربط ${item.nameAr}`),
                 statusTag,
@@ -1714,6 +1725,7 @@ function workforceView(root) {
           const updateModal = (st) => {
             const done = st.status === "authenticated";
             const failed = st.status === "failed" || st.status === "expired";
+            activeLoginCancelId = done || failed ? null : item.id;
             statusTag.className = `tag ${done ? "done" : failed ? "error" : "running"}`;
             statusTag.textContent = done ? "متصل ✅" : failed ? "تعذّر" : st.verificationUrl ? "في انتظارك" : "جاري التحضير…";
             retryBtn.style.display = failed ? "" : "none";
@@ -1873,6 +1885,7 @@ function workforceView(root) {
                   }, "📋 نسخ"))),
               h("span", { class: `tag ${stateCls(c.state)}` }, c.isEnabled === false ? "معطّل" : stateLabelAr(c.state))),
             c.runtimeState === "running" && c.layer === "browser" && h("div", { class: "hint", style: "margin:0;color:var(--ok);font-size:12.5px" }, `🟢 مفتوح الآن${c.ramMb > 0 ? ` · ${c.ramMb} MB` : ""}`),
+            c.state === "NEEDS_LOGIN" && /(error|failed|authentication required|not signed in)/i.test(c.lastError || "") && h("div", { class: "hint", dir: "ltr", style: "margin:0;color:var(--bad);font-size:12px" }, `⚠️ ${c.lastError.slice(0, 140)}`),
             primaryBtn,
             h("details", { class: "acc-more" },
               h("summary", {}, "⋯ خيارات وتفاصيل"),
@@ -1900,7 +1913,9 @@ function workforceView(root) {
                       verifyBox.textContent = "⏳ جاري الاختبار…";
                       const r = await api(`workforce/connections/${encodeURIComponent(c.id)}/verify`, {});
                       verifyBox.textContent = r.ok ? `✅ OK (${r.job?.durationMs ?? 0}ms)` : `⚠️ ${r.job?.stderrExcerpt || r.note || "غير جاهز"}`;
-                      if (r.ok) { toast(`✅ ${c.nameAr} شغال!`); await loadTab(); }
+                      if (r.ok) toast(`✅ ${c.nameAr} شغال!`);
+                      else toast(`⚠️ ${c.nameAr}: ${(r.job?.stderrExcerpt || r.note || "محتاج تسجيل دخول").slice(0, 120)}`);
+                      await loadTab();
                     }),
                   }, "🧪 اختبار"),
                   h("button", { class: "btn-sm", onclick: () => openEditAccountForm(c) }, "⚙️ صلاحيات"),

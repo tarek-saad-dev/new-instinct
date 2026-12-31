@@ -52,6 +52,7 @@ const BLOCKED_API_KEYS = [
 ];
 
 const RATE_LIMIT_RE = /(rate[\s_-]*limit|too many requests|\b429\b|quota|usage limit|hit your limit|throttl)/i;
+const AUTH_FAIL_RE = /(authentication required|not signed in|run ['"]?(?:agy|claude|codex|gemini|kilo|opencode)\b.*log ?in|authentication failed|please log ?in|not authenticated|unauthenticated|invalid_grant)/i;
 // Create a safe URL-capture helper so CLIs invoking $BROWSER <url> print the full unwrapped URL to stdout
 const BROWSER_CAPTURE_SCRIPT = path.join(os.tmpdir(), "instinct-browser-capture.sh");
 try {
@@ -199,6 +200,57 @@ function writeVerified(workerId, preview, accountId = "default") {
   }
 }
 
+function recordAuthFailure(workerId, errText, accountId = "default") {
+  const map = readVerifiedMap();
+  const cleanErr = scrubSecrets(stripAnsi(String(errText || ""))).replace(/\s+/g, " ").trim().slice(0, 220);
+  map[verifiedKey(workerId, accountId)] = {
+    verifiedAt: null,
+    preview: "",
+    authFailedAt: new Date().toISOString(),
+    authFailedError: cleanErr || "Authentication required — please sign in again.",
+  };
+  try {
+    fs.writeFileSync(VERIFIED_FILE, JSON.stringify(map, null, 2), { encoding: "utf8", mode: 0o600 });
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearAuthFailure(workerId, accountId = "default") {
+  const map = readVerifiedMap();
+  const key = verifiedKey(workerId, accountId);
+  if (map[key]?.authFailedAt) {
+    delete map[key].authFailedAt;
+    delete map[key].authFailedError;
+    try {
+      fs.writeFileSync(VERIFIED_FILE, JSON.stringify(map, null, 2), { encoding: "utf8", mode: 0o600 });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function latestAuthFileMtimeMs(spec, homeDir = HOME_DIR) {
+  let max = 0;
+  for (const rel of spec?.authFiles || []) {
+    try {
+      const st = fs.statSync(path.join(homeDir, rel));
+      if (st.size > 0 && st.mtimeMs > max) max = st.mtimeMs;
+    } catch {
+      /* missing file */
+    }
+  }
+  return max;
+}
+
+function isLoginSessionAuthFresh(session, spec, homeDir, check, { allowSubmitted = false } = {}) {
+  if (!check?.authenticated) return false;
+  if (!session.hadExistingAuth) return true;
+  if (latestAuthFileMtimeMs(spec, homeDir) > (session.initialAuthMtimeMs || 0)) return true;
+  if (allowSubmitted && session.codeSubmitted) return true;
+  return false;
+}
+
 function extractJsonLinesText(raw) {
   const texts = [];
   let sessionId = null;
@@ -298,7 +350,8 @@ const WORKERS = [
     authMethod: "oauth_url",
     acceptsCodeInput: true,
     usePtyForLogin: true,
-    authFiles: [".gemini/oauth_creds.json", ".gemini/antigravity-cli/credentials.json"],
+    // IMPORTANT: Do NOT read .gemini/oauth_creds.json — that belongs to Gemini CLI, NOT agy!
+    authFiles: [".gemini/antigravity-cli/credentials.json", ".gemini/antigravity-cli/antigravity-oauth-token"],
     signInCommand: "GEMINI_FORCE_FILE_STORAGE=true agy",
     signInArgs: [],
     signInGuidance: "افتح رابط Google OAuth الظاهر ثم الصق الكود أو رابط localhost الكامل لإكمال الربط.",
@@ -307,13 +360,16 @@ const WORKERS = [
       { match: /Select login method|Continue with Google/i, send: "\r", delayMs: 450, once: true },
     ],
     checkAuth: async (_spec, homeDir = HOME_DIR) => {
-      const oauth = readJsonFile(".gemini/oauth_creds.json", homeDir);
-      if (oauth && (oauth.access_token || oauth.refresh_token)) {
-        return { authenticated: true, accountLabel: oauth.email || "Google Account" };
-      }
       const agyCreds = readJsonFile(".gemini/antigravity-cli/credentials.json", homeDir);
       if (agyCreds && (agyCreds.access_token || agyCreds.refresh_token || agyCreds.token)) {
         return { authenticated: true, accountLabel: agyCreds.email || "Antigravity Account" };
+      }
+      try {
+        const tokenPath = path.join(homeDir, ".gemini/antigravity-cli/antigravity-oauth-token");
+        const st = fs.statSync(tokenPath);
+        if (st.size > 16) return { authenticated: true, accountLabel: "Antigravity Account" };
+      } catch {
+        /* not authenticated */
       }
       return { authenticated: false, accountLabel: "" };
     },
@@ -616,8 +672,11 @@ async function probeWorker(spec, accountId = "default") {
 
   // Independent real CLI auth verification inside account-isolated HOME
   const authCheck = await verifyAuthStatus(spec, homeDir);
-  let state = authCheck.authenticated ? "AUTHENTICATED" : "NEEDS_LOGIN";
-  if (authCheck.authenticated && prevVerified?.verifiedAt) {
+  const authFailedMs = prevVerified?.authFailedAt ? Date.parse(prevVerified.authFailedAt) : 0;
+  const authRevokedByRun = authFailedMs > 0 && latestAuthFileMtimeMs(spec, homeDir) <= authFailedMs;
+  const isAuthed = authCheck.authenticated && !authRevokedByRun;
+  let state = isAuthed ? "AUTHENTICATED" : "NEEDS_LOGIN";
+  if (isAuthed && prevVerified?.verifiedAt) {
     state = "EXECUTION_VERIFIED";
   }
 
@@ -634,12 +693,12 @@ async function probeWorker(spec, accountId = "default") {
     headlessSupported: true,
     authMethod: spec.authMethod,
     acceptsCodeInput: Boolean(spec.acceptsCodeInput),
-    accountLabel: authCheck.accountLabel || "",
+    accountLabel: isAuthed ? authCheck.accountLabel || "" : "",
     signInCommand: spec.signInCommand,
     signInGuidance: spec.signInGuidance,
-    lastVerifiedAt: prevVerified?.verifiedAt || null,
-    lastVerifiedOutputPreview: prevVerified?.preview || "",
-    lastError: state === "NEEDS_LOGIN" ? spec.signInGuidance : "",
+    lastVerifiedAt: isAuthed ? prevVerified?.verifiedAt || null : null,
+    lastVerifiedOutputPreview: isAuthed ? prevVerified?.preview || "" : "",
+    lastError: state === "NEEDS_LOGIN" ? (authRevokedByRun && prevVerified?.authFailedError ? prevVerified.authFailedError : spec.signInGuidance) : "",
     checkedAt: now,
   };
 }
@@ -732,6 +791,8 @@ function startLoginSession(spec, accountId = "default", opts = {}) {
     deviceCode: "",
     acceptsCodeInput: Boolean(spec.acceptsCodeInput),
     codeSubmitted: false,
+    hadExistingAuth: Boolean(opts.hadExistingAuth),
+    initialAuthMtimeMs: latestAuthFileMtimeMs(spec, homeDir),
     output: "",
     error: "",
     accountLabel: "",
@@ -796,7 +857,8 @@ function startLoginSession(spec, accountId = "default", opts = {}) {
     session.child = null;
     // NEVER blindly mark authenticated on exit code 0 — independently verify real CLI auth in account HOME!
     const check = await verifyAuthStatus(spec, homeDir);
-    if (check.authenticated) {
+    if (isLoginSessionAuthFresh(session, spec, homeDir, check, { allowSubmitted: code === 0 })) {
+      clearAuthFailure(spec.id, acc);
       session.status = "authenticated";
       session.accountLabel = check.accountLabel;
       session.error = "";
@@ -933,7 +995,10 @@ const server = http.createServer(async (req, res) => {
       if (probe.state === "NOT_INSTALLED" || probe.state === "UNSUPPORTED") {
         return sendJson(res, 400, { error: probe.lastError || `Worker ${spec.id} is ${probe.state}`, state: probe.state });
       }
-      const session = startLoginSession(spec, accountId, { provider });
+      const session = startLoginSession(spec, accountId, {
+        provider,
+        hadExistingAuth: probe.state === "AUTHENTICATED" || probe.state === "EXECUTION_VERIFIED",
+      });
       // Give CLI (and auto-step menus) up to 7 seconds to print its verification URL (and Device Code)
       const deadline = Date.now() + 7000;
       while (
@@ -1004,7 +1069,8 @@ const server = http.createServer(async (req, res) => {
       const deadline = Date.now() + 6000;
       while (Date.now() < deadline && session.status === "waiting_for_user") {
         const check = await verifyAuthStatus(spec, homeDir);
-        if (check.authenticated) {
+        if (isLoginSessionAuthFresh(session, spec, homeDir, check, { allowSubmitted: true })) {
+          clearAuthFailure(spec.id, accountId);
           session.status = "authenticated";
           session.accountLabel = check.accountLabel;
           session.error = "";
@@ -1027,7 +1093,8 @@ const server = http.createServer(async (req, res) => {
       const s = loginSessions.get(sessionKey(spec.id, accountId));
       if (s && s.status === "waiting_for_user") {
         const check = await verifyAuthStatus(spec, homeDir);
-        if (check.authenticated) {
+        if (isLoginSessionAuthFresh(s, spec, homeDir, check)) {
+          clearAuthFailure(spec.id, accountId);
           s.status = "authenticated";
           s.accountLabel = check.accountLabel;
           s.error = "";
@@ -1139,6 +1206,8 @@ const server = http.createServer(async (req, res) => {
 
         if (status === "completed" && outputText.trim().length > 0) {
           writeVerified(spec.id, outputText, accountId);
+        } else if (status === "failed" && AUTH_FAIL_RE.test(`${result.stderr}\n${result.stdout}`)) {
+          recordAuthFailure(spec.id, result.stderr || result.stdout, accountId);
         }
 
         return sendJson(res, status === "completed" ? 200 : 500, {
