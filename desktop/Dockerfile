@@ -10,8 +10,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && mkdir -p /data/workspace /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix && chown -R desk:desk /data /home/desk
 COPY start.sh desktopd.py page.py /opt/desktop/
 RUN chmod 0755 /opt/desktop/start.sh
-# Chromium saves downloads where the agent's file tools can read them.
-RUN mkdir -p /etc/chromium/policies/managed && printf '%s' '{"DownloadDirectory":"/data/workspace/downloads","PasswordManagerEnabled":false,"BrowserSignin":0,"DefaultNotificationsSetting":2,"URLBlocklist":["file://*"]}' > /etc/chromium/policies/managed/agent.json
+# Per-account downloads are configured via each profile's Preferences + CDP Browser.setDownloadBehavior
+# so isolated browser accounts never mix downloaded files.
+RUN mkdir -p /etc/chromium/policies/managed && printf '%s' '{"PasswordManagerEnabled":false,"BrowserSignin":0,"DefaultNotificationsSetting":2,"URLBlocklist":["file://*"]}' > /etc/chromium/policies/managed/agent.json
 USER 10001:10001
 ENV HOME=/home/desk DISPLAY=:1
 EXPOSE 5901 5911

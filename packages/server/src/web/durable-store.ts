@@ -29,6 +29,7 @@ export interface ResourceLeaseRecord {
   ownerKey: string;
   ownerKind: "agent" | "human";
   reason: string;
+  fencingToken?: number;
   acquiredAt: string;
   heartbeatAt: string;
   expiresAt: string;
@@ -137,6 +138,7 @@ export class DurableStore {
         owner_key TEXT NOT NULL,
         owner_kind TEXT NOT NULL,
         reason TEXT NOT NULL DEFAULT '',
+        fencing_token INTEGER NOT NULL DEFAULT 0,
         acquired_at TEXT NOT NULL,
         heartbeat_at TEXT NOT NULL,
         expires_at TEXT NOT NULL,
@@ -146,6 +148,7 @@ export class DurableStore {
 
     // Non-destructive v1 -> v2 column upgrade for existing production DBs
     this.ensureColumn("tasks", "archived_at", "TEXT");
+    this.ensureColumn("resource_leases", "fencing_token", "INTEGER NOT NULL DEFAULT 0");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_archived_created ON tasks(archived_at, created_at DESC)");
 
     this.db
@@ -531,12 +534,13 @@ export class DurableStore {
     this.db
       .prepare(`
         INSERT INTO resource_leases (
-          resource, owner_key, owner_kind, reason, acquired_at, heartbeat_at, expires_at, released_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          resource, owner_key, owner_kind, reason, fencing_token, acquired_at, heartbeat_at, expires_at, released_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(resource) DO UPDATE SET
           owner_key = excluded.owner_key,
           owner_kind = excluded.owner_kind,
           reason = excluded.reason,
+          fencing_token = excluded.fencing_token,
           acquired_at = excluded.acquired_at,
           heartbeat_at = excluded.heartbeat_at,
           expires_at = excluded.expires_at,
@@ -547,6 +551,7 @@ export class DurableStore {
         lease.ownerKey,
         lease.ownerKind,
         lease.reason,
+        Number(lease.fencingToken ?? 0),
         lease.acquiredAt,
         lease.heartbeatAt,
         lease.expiresAt,
@@ -565,6 +570,7 @@ export class DurableStore {
       ownerKey: String(r.owner_key),
       ownerKind: r.owner_kind === "human" ? "human" : "agent",
       reason: String(r.reason ?? ""),
+      fencingToken: Number(r.fencing_token ?? 0),
       acquiredAt: String(r.acquired_at),
       heartbeatAt: String(r.heartbeat_at),
       expiresAt: String(r.expires_at),
@@ -580,6 +586,7 @@ export class DurableStore {
       ownerKey: String(r.owner_key),
       ownerKind: r.owner_kind === "human" ? "human" : "agent",
       reason: String(r.reason ?? ""),
+      fencingToken: Number(r.fencing_token ?? 0),
       acquiredAt: String(r.acquired_at),
       heartbeatAt: String(r.heartbeat_at),
       expiresAt: String(r.expires_at),

@@ -67,6 +67,7 @@ import {
   type WorkforceExecutionMode,
 } from "./workforce-policy.js";
 import { NativeCliWorkerRuntime, type NativeCliWorkerId } from "./native-cli-runtime.js";
+import { MultiAccountRuntime } from "./multi-account-runtime.js";
 import { WorkforceReasoningWorker } from "./workforce-reasoning-worker.js";
 import { formatAssetContentType } from "./workforce-truncation.js";
 import { WorkforceComms, type WorkforceMessageType } from "./workforce-comms.js";
@@ -163,6 +164,7 @@ export function createWebApp(deps: WebDeps) {
   const workforceComms = new WorkforceComms(durable, workforceRegistry);
   const capabilityRouter = new CapabilityRouter();
   const vpsWorkers = new VpsWorkerManager(durable, env);
+  const multiAccounts = new MultiAccountRuntime(durable, leases);
   const workforcePolicyStore = new WorkforcePolicyStore(
     durable,
     env.INSTINCT_WORKFORCE_MODE === "hybrid_free"
@@ -2010,14 +2012,133 @@ export function createWebApp(deps: WebDeps) {
           if (sub === "collab-requests") {
             return json(res, 200, { requests: listCollabRequests(durable, url.searchParams.get("runId") || undefined) });
           }
+          if (sub === "accounts") {
+            const syncDesktopRuntimes = async () => {
+              if (!desktop) return { maxDynamicRuntimes: 2, freeRamMb: 0, legacyDefault: null as any, runtimeMap: new Map<string, any>() };
+              try {
+                const rt = await desktop.client.listRuntimes(4_000);
+                const list = Array.isArray((rt as any).runtimes) ? ((rt as any).runtimes as any[]) : [];
+                const map = new Map<string, any>();
+                for (const item of list) {
+                  if (item?.accountId) {
+                    map.set(String(item.accountId), item);
+                    multiAccounts.syncRuntimeInstance(String(item.accountId), {
+                      state: item.state || "stopped",
+                      displayNum: item.displayNum ?? null,
+                      vncPort: item.vncPort ?? null,
+                      cdpPort: item.cdpPort ?? null,
+                      pid: item.pid ?? null,
+                      ramMb: Number(item.ramMb || 0),
+                      startedAt: item.startedAt ? new Date(Number(item.startedAt) * 1000).toISOString() : null,
+                      lastActivityAt: item.lastActivityAt ? new Date(Number(item.lastActivityAt) * 1000).toISOString() : null,
+                      lastError: String(item.lastError || ""),
+                    });
+                  }
+                }
+                // Mark any previously-running isolated browser runtimes that are absent as stopped
+                for (const acc of multiAccounts.listAccounts({ runtimeKind: "browser" })) {
+                  if (!acc.isLegacyShared && acc.runtimeState === "running" && !map.has(acc.id)) {
+                    multiAccounts.syncRuntimeInstance(acc.id, { state: "stopped", pid: null, ramMb: 0 });
+                  }
+                }
+                return {
+                  maxDynamicRuntimes: Number((rt as any).maxDynamicRuntimes || 2),
+                  freeRamMb: Number((rt as any).freeRamMb || 0),
+                  legacyDefault: (rt as any).legacyDefault ?? null,
+                  runtimeMap: map,
+                };
+              } catch {
+                return { maxDynamicRuntimes: 2, freeRamMb: 0, legacyDefault: null as any, runtimeMap: new Map<string, any>() };
+              }
+            };
+
+            if (parts[2] && parts[3] === "login" && parts[4] === "status") {
+              const acc = multiAccounts.getAccount(parts[2]);
+              if (!acc) return json(res, 404, { error: "account not found" });
+              if (acc.runtimeKind === "cli") {
+                const prov = multiAccounts.getProvider(acc.providerId);
+                const wId = prov?.cliWorkerId;
+                if (!wId) return json(res, 400, { error: "no cli worker mapping" });
+                const login = await nativeCliRuntime.getLoginStatus(wId, acc.isDefault ? "default" : acc.id);
+                if (login.status === "authenticated") {
+                  multiAccounts.updateAccount(acc.id, { authState: "AUTHENTICATED", verifiedEmail: login.accountLabel || "", lastError: "" });
+                  multiAccounts.updateSession(acc.id, { status: "authenticated", verifiedIdentity: login.accountLabel || "" });
+                }
+                return json(res, 200, { ok: true, login });
+              }
+              const rt = desktop && !acc.isLegacyShared ? await desktop.client.runtimeStatus(acc.id, 4_000).catch(() => null) : null;
+              return json(res, 200, {
+                ok: true,
+                accountId: acc.id,
+                runtime: rt,
+                login: {
+                  workerId: acc.id,
+                  accountId: acc.id,
+                  status: acc.authState === "AUTHENTICATED" || acc.authState === "EXECUTION_VERIFIED" ? "authenticated" : "waiting_for_user",
+                  verificationUrl: `/#browser?account=${encodeURIComponent(acc.id)}`,
+                  deviceCode: "",
+                  recentOutput: "",
+                  error: "",
+                },
+              });
+            }
+
+            if (parts[2]) {
+              await syncDesktopRuntimes();
+              const acc = multiAccounts.getAccount(parts[2]);
+              if (!acc) return json(res, 404, { error: "account not found" });
+              const liveRt = desktop && acc.runtimeKind === "browser" && !acc.isLegacyShared
+                ? await desktop.client.runtimeStatus(acc.id, 4_000).catch(() => null)
+                : null;
+              return json(res, 200, { ok: true, account: multiAccounts.enrichAccount(acc), liveRuntime: liveRt });
+            }
+
+            const rtInfo = await syncDesktopRuntimes();
+            return json(res, 200, {
+              ok: true,
+              providers: multiAccounts.listProviders(),
+              accounts: multiAccounts.listAccounts({ includeDisabled: true }),
+              browserPool: {
+                maxDynamicRuntimes: rtInfo.maxDynamicRuntimes,
+                activeDynamicRuntimes: rtInfo.runtimeMap.size,
+                freeRamMb: rtInfo.freeRamMb,
+                legacyDefault: rtInfo.legacyDefault,
+              },
+            });
+          }
           if (sub === "connections") {
-            // GET /api/workforce/connections/:id/login/status
+            // GET /api/workforce/connections/:id/login/status (supports both default worker IDs and custom account IDs!)
             if (parts[2] && parts[3] === "login" && parts[4] === "status") {
               const cid = parts[2];
+              const acc = multiAccounts.getAccount(cid);
+              if (acc && acc.runtimeKind === "cli") {
+                const prov = multiAccounts.getProvider(acc.providerId);
+                const wId = (prov?.cliWorkerId || cid) as NativeCliWorkerId;
+                const login = await nativeCliRuntime.getLoginStatus(wId, acc.isDefault ? "default" : acc.id);
+                if (login.status === "authenticated") {
+                  multiAccounts.updateAccount(acc.id, { authState: "AUTHENTICATED", verifiedEmail: login.accountLabel || "", lastError: "" });
+                  multiAccounts.updateSession(acc.id, { status: "authenticated", verifiedIdentity: login.accountLabel || "" });
+                }
+                return json(res, 200, { ok: true, login });
+              }
               const cliIds = new Set(["codex", "antigravity", "claude", "opencode", "kilo", "gemini", "freebuff", "ollama"]);
               if (cliIds.has(cid)) {
-                const login = await nativeCliRuntime.getLoginStatus(cid as NativeCliWorkerId);
+                const login = await nativeCliRuntime.getLoginStatus(cid as NativeCliWorkerId, "default");
                 return json(res, 200, { ok: true, login });
+              }
+              if (acc && acc.runtimeKind === "browser") {
+                return json(res, 200, {
+                  ok: true,
+                  login: {
+                    workerId: cid,
+                    accountId: cid,
+                    status: acc.authState === "AUTHENTICATED" || acc.authState === "EXECUTION_VERIFIED" ? "authenticated" : "waiting_for_user",
+                    verificationUrl: `/#browser?account=${encodeURIComponent(acc.id)}`,
+                    deviceCode: "",
+                    recentOutput: "",
+                    error: "",
+                  },
+                });
               }
               const prof = vpsWorkers.listBrowserProfiles().find((p) => p.id === cid);
               if (prof) {
@@ -2036,14 +2157,64 @@ export function createWebApp(deps: WebDeps) {
               return json(res, 404, { error: "connection not found" });
             }
 
-            // GET /api/workforce/connections — Unified 1-Stop Hub payload
+            // GET /api/workforce/connections — Unified 1-Stop Hub payload backed by MultiAccountRuntime!
             const [cliWorkers, sidecarHealth] = await Promise.all([
               nativeCliRuntime.auditWorkers(),
               nativeCliRuntime.checkSidecarHealth(),
             ]);
-            const cliMap = new Map(cliWorkers.map((w) => [w.id, w]));
-            const profiles = vpsWorkers.listBrowserProfiles();
-            const profMap = new Map(profiles.map((p) => [p.id, p]));
+            multiAccounts.syncCliAuditStatuses(cliWorkers);
+
+            // Audit any extra non-default CLI accounts added via UI against isolated /home/worker/accounts/<id>
+            const extraCliAccounts = multiAccounts.listAccounts({ runtimeKind: "cli", includeDisabled: true }).filter((a) => !a.isDefault);
+            if (extraCliAccounts.length > 0) {
+              const pairs = extraCliAccounts
+                .map((a) => {
+                  const prov = multiAccounts.getProvider(a.providerId);
+                  return prov?.cliWorkerId ? { workerId: prov.cliWorkerId, accountId: a.id } : null;
+                })
+                .filter((x): x is { workerId: NativeCliWorkerId; accountId: string } => Boolean(x));
+              const extraStatuses = await nativeCliRuntime.auditAccountWorkers(pairs);
+              multiAccounts.syncCliAuditStatuses(extraStatuses);
+            }
+
+            // Sync live isolated browser runtimes from desktopd.py (no fabricated running state!)
+            let browserPool = { maxDynamicRuntimes: 2, activeDynamicRuntimes: 0, freeRamMb: 0 };
+            if (desktop) {
+              try {
+                const rt = await desktop.client.listRuntimes(4_000);
+                const list = Array.isArray((rt as any).runtimes) ? ((rt as any).runtimes as any[]) : [];
+                const seen = new Set<string>();
+                for (const item of list) {
+                  if (!item?.accountId) continue;
+                  const aid = String(item.accountId);
+                  seen.add(aid);
+                  multiAccounts.syncRuntimeInstance(aid, {
+                    state: item.state || "stopped",
+                    displayNum: item.displayNum ?? null,
+                    vncPort: item.vncPort ?? null,
+                    cdpPort: item.cdpPort ?? null,
+                    pid: item.pid ?? null,
+                    ramMb: Number(item.ramMb || 0),
+                    startedAt: item.startedAt ? new Date(Number(item.startedAt) * 1000).toISOString() : null,
+                    lastActivityAt: item.lastActivityAt ? new Date(Number(item.lastActivityAt) * 1000).toISOString() : null,
+                    lastError: String(item.lastError || ""),
+                  });
+                }
+                for (const acc of multiAccounts.listAccounts({ runtimeKind: "browser", includeDisabled: true })) {
+                  if (!acc.isLegacyShared && acc.runtimeState === "running" && !seen.has(acc.id)) {
+                    multiAccounts.syncRuntimeInstance(acc.id, { state: "stopped", pid: null, ramMb: 0 });
+                  }
+                }
+                browserPool = {
+                  maxDynamicRuntimes: Number((rt as any).maxDynamicRuntimes || 2),
+                  activeDynamicRuntimes: list.length,
+                  freeRamMb: Number((rt as any).freeRamMb || 0),
+                };
+              } catch {
+                /* keep last known state */
+              }
+            }
+
             const vd = vpsWorkers.getVirtualDesktopState();
             const gd = gdrive.summary();
             const activeDrive = gd.accounts.find((a) => a.status === "connected");
@@ -2054,136 +2225,116 @@ export function createWebApp(deps: WebDeps) {
               return `${t.slice(0, 3)}…${t.slice(at)}`;
             };
 
-            const cliItem = (
-              id: NativeCliWorkerId,
-              name: string,
-              nameAr: string,
-              authMethod: "device_auth" | "oauth_url" | "none",
-            ) => {
-              const w = cliMap.get(id);
+            const allAccounts = multiAccounts.listAccounts({ includeDisabled: true });
+            const connections = allAccounts.map((a) => {
+              if (a.runtimeKind === "desktop") {
+                const isRunning = vd.status === "running" && (
+                  (a.id === "cursor" && vd.activeApp === "cursor") ||
+                  (a.id === "antigravity-gui" && vd.activeApp === "antigravity")
+                );
+                return {
+                  id: a.id,
+                  providerId: a.providerId,
+                  name: a.displayName,
+                  nameAr: a.displayNameAr,
+                  layer: "desktop" as const,
+                  state: isRunning ? "AUTHENTICATED" : "NEEDS_LOGIN",
+                  runtimeState: isRunning ? "running" : "stopped",
+                  installedVersion: isRunning ? `Virtual Desktop (${vd.display})` : "On-Demand",
+                  accountLabel: "On-Demand GUI / Local Bridge",
+                  lastVerifiedAt: vd.startedAt,
+                  lastVerifiedPreview: "",
+                  authMethod: "desktop_novnc" as const,
+                  novncPath: vd.novncPath,
+                  signInGuidance: a.signInGuidance,
+                  lastError: vd.status === "unavailable" ? vd.note : "",
+                  isEnabled: a.isEnabled,
+                  isDefault: a.isDefault,
+                  isLegacyShared: false,
+                  businessIds: a.businessIds,
+                  projectIds: a.projectIds,
+                  employeeIds: a.employeeIds,
+                  queueLen: a.queueLen,
+                  ramMb: a.ramMb,
+                };
+              }
+              if (a.runtimeKind === "oauth" && a.providerId === "google_drive") {
+                return {
+                  id: a.id,
+                  providerId: a.providerId,
+                  name: a.displayName,
+                  nameAr: a.displayNameAr,
+                  layer: "oauth" as const,
+                  state: activeDrive ? "EXECUTION_VERIFIED" : "NEEDS_LOGIN",
+                  runtimeState: activeDrive ? "running" : "stopped",
+                  installedVersion: activeDrive?.quotaTotalBytes
+                    ? `${(Number(activeDrive.quotaUsedBytes || 0) / (1024 ** 3)).toFixed(2)} GB / ${(Number(activeDrive.quotaTotalBytes) / (1024 ** 4)).toFixed(2)} TB`
+                    : "OAuth 2.0",
+                  accountLabel: activeDrive?.email ? maskEmail(activeDrive.email) : "",
+                  lastVerifiedAt: activeDrive?.updatedAt ?? null,
+                  lastVerifiedPreview: activeDrive ? "Connected & auto-syncing AssetVault" : "",
+                  authMethod: "oauth_url" as const,
+                  novncPath: "/#library",
+                  signInGuidance: "إدارة ربط Google Drive OAuth من تبويب المكتبة والتخزين.",
+                  lastError: activeDrive ? "" : "غير متصل",
+                  isEnabled: a.isEnabled,
+                  isDefault: a.isDefault,
+                  isLegacyShared: false,
+                  businessIds: a.businessIds,
+                  projectIds: a.projectIds,
+                  employeeIds: a.employeeIds,
+                  queueLen: a.queueLen,
+                  ramMb: a.ramMb,
+                };
+              }
+              const browserUnavailable = a.runtimeKind === "browser" && !desktop;
               return {
-                id,
-                name,
-                nameAr,
-                layer: "cli" as const,
-                state: w?.state ?? "NOT_INSTALLED",
-                installedVersion: w?.version ?? "",
-                accountLabel: w?.state === "AUTHENTICATED" || w?.state === "EXECUTION_VERIFIED" ? "Subscription Connected" : "",
-                lastVerifiedAt: w?.lastVerifiedAt ?? null,
-                lastVerifiedPreview: w?.lastVerifiedOutputPreview ?? "",
-                authMethod,
-                signInCommand: w?.signInCommand ?? "",
-                signInGuidance: w?.signInGuidance ?? "",
-                lastError: w?.lastError ?? "",
+                id: a.id,
+                providerId: a.providerId,
+                name: a.displayName,
+                nameAr: a.displayNameAr,
+                layer: a.runtimeKind,
+                state: browserUnavailable ? "UNAVAILABLE" : a.authState,
+                runtimeState: a.runtimeState,
+                installedVersion: a.runtimeKind === "browser"
+                  ? a.isLegacyShared
+                    ? "Legacy Shared Chrome"
+                    : `Isolated Chromium${a.cdpPort ? ` (CDP:${a.cdpPort})` : ""}`
+                  : a.installedVersion,
+                accountLabel: a.verifiedEmail ? maskEmail(a.verifiedEmail) : a.maskedEmail || (a.runtimeKind === "cli" && (a.authState === "AUTHENTICATED" || a.authState === "EXECUTION_VERIFIED") ? "Subscription Connected" : ""),
+                accountHint: a.accountHint,
+                lastVerifiedAt: a.lastVerifiedAt,
+                lastVerifiedPreview: a.lastVerifiedPreview,
+                authMethod: a.authMethod,
+                targetUrl: a.targetUrl,
+                novncPath: a.novncPath,
+                vncWsPath: a.vncWsPath,
+                profileDir: a.profileDir,
+                downloadDir: a.downloadDir,
+                authHomeDir: a.authHomeDir,
+                displayNum: a.displayNum,
+                vncPort: a.vncPort,
+                cdpPort: a.cdpPort,
+                isLegacyShared: a.isLegacyShared,
+                isEnabled: a.isEnabled,
+                isDefault: a.isDefault,
+                businessIds: a.businessIds,
+                projectIds: a.projectIds,
+                employeeIds: a.employeeIds,
+                queueLen: a.queueLen,
+                ramMb: a.ramMb,
+                currentEmployeeId: a.currentEmployeeId,
+                currentTaskId: a.currentTaskId,
+                signInCommand: a.signInCommand,
+                signInGuidance: a.signInGuidance,
+                lastError: browserUnavailable ? "حاوية المتصفح غير متصلة" : a.lastError,
               };
-            };
-
-            const browserTargetUrls: Record<string, string> = {
-              profile_chatgpt: "https://chatgpt.com",
-              profile_claude: "https://claude.ai",
-              profile_gemini: "https://gemini.google.com",
-              profile_muse_1: "https://muse.ai",
-              profile_muse_2: "https://muse.ai",
-              profile_muse_3: "https://muse.ai",
-              profile_elevenlabs: "https://elevenlabs.io",
-            };
-
-            const browserItem = (id: string, name: string, nameAr: string) => {
-              const p = profMap.get(id);
-              const st = !desktop
-                ? "UNAVAILABLE"
-                : p?.authStatus === "ready"
-                  ? "AUTHENTICATED"
-                  : p?.authStatus === "cooldown"
-                    ? "RATE_LIMITED"
-                    : "NEEDS_LOGIN";
-              return {
-                id,
-                name,
-                nameAr,
-                layer: "browser" as const,
-                state: st,
-                installedVersion: desktop ? "Chromium CDP + noVNC" : "",
-                accountLabel: p?.accountHint ? maskEmail(p.accountHint) : "",
-                lastVerifiedAt: p?.lastUsedAt ?? null,
-                lastVerifiedPreview: "",
-                authMethod: "novnc_browser" as const,
-                targetUrl: browserTargetUrls[id] || "https://google.com",
-                novncPath: p?.novncPath || "/#browser",
-                signInGuidance: "افتح الجلسة المعزولة في المتصفح (noVNC) وسجّل دخولك الرسمي ثم اضغط «تم تسجيل الدخول».",
-                lastError: !desktop ? "حاوية المتصفح غير متصلة" : "",
-              };
-            };
-
-            const connections = [
-              // Layer 1: Headless Subscription CLIs
-              cliItem("codex", "ChatGPT Plus / Codex CLI", "ChatGPT Plus (Codex CLI)", "device_auth"),
-              cliItem("claude", "Claude Pro / Claude Code CLI", "Claude Pro (Claude Code)", "oauth_url"),
-              cliItem("gemini", "Gemini Pro / Gemini CLI", "Gemini Pro (Gemini CLI)", "oauth_url"),
-              cliItem("antigravity", "Antigravity Pro (agy CLI)", "Antigravity CLI (agy)", "oauth_url"),
-              cliItem("opencode", "OpenCode CLI", "OpenCode CLI", "oauth_url"),
-              cliItem("kilo", "Kilo CLI", "Kilo CLI", "oauth_url"),
-              cliItem("freebuff", "Freebuff CLI", "Freebuff (TUI تفاعلي)", "none"),
-              // Layer 2: Isolated Browser Profiles (noVNC)
-              browserItem("profile_muse_1", "Muse Account 1", "حساب Muse #1"),
-              browserItem("profile_muse_2", "Muse Account 2", "حساب Muse #2"),
-              browserItem("profile_muse_3", "Muse Account 3", "حساب Muse #3"),
-              browserItem("profile_elevenlabs", "ElevenLabs Web", "ElevenLabs (واجهة الويب)"),
-              browserItem("profile_chatgpt", "ChatGPT Web", "ChatGPT (المتصفح)"),
-              browserItem("profile_claude", "Claude Web", "Claude (المتصفح)"),
-              browserItem("profile_gemini", "Gemini Web", "Gemini (المتصفح)"),
-              // Layer 3: Desktop IDEs & OAuth Storage
-              {
-                id: "cursor",
-                name: "Cursor IDE (Desktop / Bridge)",
-                nameAr: "Cursor IDE (سطح مكتب / جسر)",
-                layer: "desktop" as const,
-                state: vd.status === "running" && vd.activeApp === "cursor" ? "AUTHENTICATED" : "NEEDS_LOGIN",
-                installedVersion: vd.status === "running" ? `Virtual Desktop (${vd.display})` : "On-Demand",
-                accountLabel: "On-Demand GUI / Local Bridge",
-                lastVerifiedAt: vd.startedAt,
-                lastVerifiedPreview: "",
-                authMethod: "desktop_novnc" as const,
-                novncPath: vd.novncPath,
-                signInGuidance: "شغّل سطح المكتب الافتراضي عند الطلب (Layer 3) أو اربط جهازك المحلي عبر Bridge.",
-                lastError: vd.status === "unavailable" ? vd.note : "",
-              },
-              {
-                id: "antigravity-gui",
-                name: "Antigravity Desktop (Layer 3)",
-                nameAr: "Antigravity Desktop (سطح مكتب)",
-                layer: "desktop" as const,
-                state: vd.status === "running" && vd.activeApp === "antigravity" ? "AUTHENTICATED" : "NEEDS_LOGIN",
-                installedVersion: vd.status === "running" ? `Virtual Desktop (${vd.display})` : "On-Demand",
-                accountLabel: "On-Demand GUI",
-                lastVerifiedAt: vd.startedAt,
-                lastVerifiedPreview: "",
-                authMethod: "desktop_novnc" as const,
-                novncPath: vd.novncPath,
-                signInGuidance: "يُشغّل عند الحاجة فقط لتوفير RAM الـ VPS ويُغلق تلقائياً بعد 15 دقيقة خمول.",
-                lastError: vd.status === "unavailable" ? vd.note : "",
-              },
-              {
-                id: "google_drive",
-                name: "Google Drive (5TB OAuth)",
-                nameAr: "Google Drive (تخزين 5TB)",
-                layer: "oauth" as const,
-                state: activeDrive ? "EXECUTION_VERIFIED" : "NEEDS_LOGIN",
-                installedVersion: activeDrive?.quotaTotalBytes
-                  ? `${(Number(activeDrive.quotaUsedBytes || 0) / (1024 ** 3)).toFixed(2)} GB / ${(Number(activeDrive.quotaTotalBytes) / (1024 ** 4)).toFixed(2)} TB`
-                  : "OAuth 2.0",
-                accountLabel: activeDrive?.email ? maskEmail(activeDrive.email) : "",
-                lastVerifiedAt: activeDrive?.updatedAt ?? null,
-                lastVerifiedPreview: activeDrive ? "Connected & auto-syncing AssetVault" : "",
-                authMethod: "oauth_url" as const,
-                novncPath: "/#library",
-                signInGuidance: "إدارة ربط Google Drive OAuth من تبويب المكتبة والتخزين.",
-                lastError: activeDrive ? "" : "غير متصل",
-              },
-            ];
+            });
 
             return json(res, 200, {
               connections,
+              providers: multiAccounts.listProviders(),
+              browserPool,
               workerCli: sidecarHealth,
               policy: workforcePolicyStore.getPolicy(),
               admission: admissionController.snapshot(),
@@ -2406,9 +2557,113 @@ export function createWebApp(deps: WebDeps) {
             const policy = workforcePolicyStore.setMode(mode);
             return json(res, 200, { ok: true, policy });
           }
+          if (sub === "accounts") {
+            try {
+              if (!id) {
+                const created = multiAccounts.createAccount({
+                  id: str(body.id) || undefined,
+                  providerId: str(body.providerId),
+                  displayName: str(body.displayName),
+                  displayNameAr: str(body.displayNameAr) || str(body.displayName),
+                  accountHint: str(body.accountHint),
+                  targetUrl: str(body.targetUrl) || undefined,
+                  businessIds: Array.isArray(body.businessIds) ? body.businessIds : undefined,
+                  projectIds: Array.isArray(body.projectIds) ? body.projectIds : undefined,
+                  employeeIds: Array.isArray(body.employeeIds) ? body.employeeIds : undefined,
+                  config: body.config && typeof body.config === "object" ? (body.config as Record<string, unknown>) : undefined,
+                });
+                return json(res, 201, { ok: true, account: created });
+              }
+              if (action === "update") {
+                const updated = multiAccounts.updateAccount(id, {
+                  displayName: body.displayName !== undefined ? str(body.displayName) : undefined,
+                  displayNameAr: body.displayNameAr !== undefined ? str(body.displayNameAr) : undefined,
+                  accountHint: body.accountHint !== undefined ? str(body.accountHint) : undefined,
+                  targetUrl: body.targetUrl !== undefined ? str(body.targetUrl) : undefined,
+                  isEnabled: typeof body.isEnabled === "boolean" ? body.isEnabled : undefined,
+                  businessIds: Array.isArray(body.businessIds) ? body.businessIds : undefined,
+                  projectIds: Array.isArray(body.projectIds) ? body.projectIds : undefined,
+                  employeeIds: Array.isArray(body.employeeIds) ? body.employeeIds : undefined,
+                });
+                return json(res, 200, { ok: true, account: updated });
+              }
+              if (action === "delete") {
+                const acc = multiAccounts.getAccount(id);
+                if (acc && acc.runtimeKind === "browser" && !acc.isLegacyShared && desktop) {
+                  await desktop.client.stopRuntime(id).catch(() => {});
+                }
+                const del = multiAccounts.deleteAccount(id, { force: body.force === true });
+                return json(res, del.deleted ? 200 : 400, del);
+              }
+              if (action === "runtime") {
+                const subAct = parts[4];
+                const acc = multiAccounts.getAccount(id);
+                if (!acc) return json(res, 404, { error: "account not found" });
+                if (subAct === "start") {
+                  if (acc.runtimeKind === "browser" && !acc.isLegacyShared) {
+                    if (!desktop) return json(res, 503, { error: "desktop container offline" });
+                    const rt = await desktop.client.ensureRuntime(acc.id, str(body.startUrl) || acc.targetUrl || "about:blank");
+                    if ((rt as any).is_error || !(rt as any).ok) {
+                      return json(res, 400, { ok: false, error: (rt as any).error || "failed to start isolated runtime" });
+                    }
+                    const info = (rt as any).runtime;
+                    multiAccounts.syncRuntimeInstance(acc.id, {
+                      state: info.state || "running",
+                      displayNum: info.displayNum,
+                      vncPort: info.vncPort,
+                      cdpPort: info.cdpPort,
+                      pid: info.pid,
+                      ramMb: Number(info.ramMb || 0),
+                      startedAt: info.startedAt ? new Date(Number(info.startedAt) * 1000).toISOString() : new Date().toISOString(),
+                      lastActivityAt: new Date().toISOString(),
+                    });
+                    return json(res, 200, { ok: true, runtime: info, account: multiAccounts.enrichAccount(multiAccounts.getAccount(acc.id)!) });
+                  }
+                  return json(res, 200, { ok: true, account: multiAccounts.enrichAccount(acc) });
+                }
+                if (subAct === "stop") {
+                  if (acc.runtimeKind === "browser" && !acc.isLegacyShared && desktop) {
+                    await desktop.client.stopRuntime(acc.id).catch(() => {});
+                  }
+                  multiAccounts.syncRuntimeInstance(acc.id, { state: "stopped", pid: null, ramMb: 0 });
+                  return json(res, 200, { ok: true, account: multiAccounts.enrichAccount(multiAccounts.getAccount(acc.id)!) });
+                }
+              }
+              if (action === "takeover") {
+                const tk = multiAccounts.acquireHumanTakeover(id, str(body.reason) || "Owner manual takeover");
+                const acc = multiAccounts.getAccount(id);
+                if (acc && acc.runtimeKind === "browser" && !acc.isLegacyShared && desktop) {
+                  await desktop.client.runtimeTakeover(id, str(body.reason) || "Owner manual takeover").catch(() => {});
+                }
+                return json(res, 200, { ok: true, ...tk });
+              }
+              if (action === "release") {
+                const ok = multiAccounts.releaseHumanTakeover(id);
+                const acc = multiAccounts.getAccount(id);
+                if (acc && acc.runtimeKind === "browser" && !acc.isLegacyShared && desktop) {
+                  await desktop.client.runtimeFinishTakeover(id).catch(() => {});
+                }
+                return json(res, 200, { ok });
+              }
+              return json(res, 404, { error: "unknown accounts action" });
+            } catch (err) {
+              return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+            }
+          }
           if (sub === "connections") {
             const cliIds = new Set(["codex", "antigravity", "claude", "opencode", "kilo", "gemini", "freebuff", "ollama"]);
             const subAction = parts[4]; // e.g. POST /api/workforce/connections/:id/login/start
+            const resolveCliAccount = (connId: string): { workerId: NativeCliWorkerId; accountId: string } | null => {
+              const acc = multiAccounts.getAccount(connId);
+              if (acc && acc.runtimeKind === "cli") {
+                const prov = multiAccounts.getProvider(acc.providerId);
+                if (prov?.cliWorkerId) {
+                  return { workerId: prov.cliWorkerId, accountId: acc.isDefault ? "default" : acc.id };
+                }
+              }
+              if (cliIds.has(connId)) return { workerId: connId as NativeCliWorkerId, accountId: "default" };
+              return null;
+            };
             if (id === "verify-all") {
               const statuses = await nativeCliRuntime.auditWorkers();
               const results: Array<{ id: string; ok: boolean; state: string; durationMs?: number; preview?: string; error?: string }> = [];
@@ -2436,27 +2691,56 @@ export function createWebApp(deps: WebDeps) {
               return json(res, 200, { ok: true, results, verifiedCount: results.filter((r) => r.ok).length });
             }
             if (id && action === "login" && subAction === "start") {
-              if (cliIds.has(id)) {
-                const login = await nativeCliRuntime.startLogin(id as NativeCliWorkerId);
+              const cliTarget = resolveCliAccount(id);
+              if (cliTarget) {
+                const login = await nativeCliRuntime.startLogin(cliTarget.workerId, cliTarget.accountId);
                 return json(res, login.status === "failed" ? 400 : 200, { ok: login.status !== "failed", layer: "cli", login });
               }
-              const prof = vpsWorkers.listBrowserProfiles().find((p) => p.id === id);
-              if (prof) {
-                const targetUrls: Record<string, string> = {
-                  profile_chatgpt: "https://chatgpt.com",
-                  profile_claude: "https://claude.ai",
-                  profile_gemini: "https://gemini.google.com",
-                  profile_muse_1: "https://muse.ai",
-                  profile_muse_2: "https://muse.ai",
-                  profile_muse_3: "https://muse.ai",
-                  profile_elevenlabs: "https://elevenlabs.io",
-                };
-                const targetUrl = targetUrls[id] || "https://google.com";
-                // Navigate the isolated browser container to the target sign-in page if available
+              const acc = multiAccounts.getAccount(id);
+              if (acc && acc.runtimeKind === "browser") {
+                const targetUrl = acc.targetUrl || "https://google.com";
+                if (desktop && !acc.isLegacyShared) {
+                  // Start strictly isolated per-account Chromium + Xvnc runtime!
+                  const rt = await desktop.client.ensureRuntime(acc.id, targetUrl);
+                  if ((rt as any).is_error || !(rt as any).ok) {
+                    return json(res, 400, {
+                      ok: false,
+                      layer: "browser",
+                      error: (rt as any).error || "Failed to start isolated browser runtime",
+                    });
+                  }
+                  const info = (rt as any).runtime;
+                  multiAccounts.syncRuntimeInstance(acc.id, {
+                    state: info.state || "running",
+                    displayNum: info.displayNum,
+                    vncPort: info.vncPort,
+                    cdpPort: info.cdpPort,
+                    pid: info.pid,
+                    ramMb: Number(info.ramMb || 0),
+                    startedAt: info.startedAt ? new Date(Number(info.startedAt) * 1000).toISOString() : new Date().toISOString(),
+                    lastActivityAt: new Date().toISOString(),
+                  });
+                  await desktop.client.runtimeTakeover(acc.id, `Sign in: ${acc.displayNameAr}`).catch(() => {});
+                  multiAccounts.acquireHumanTakeover(acc.id, `Sign in: ${acc.displayNameAr}`);
+                  return json(res, 200, {
+                    ok: true,
+                    layer: "browser",
+                    accountId: acc.id,
+                    profileId: acc.id,
+                    isolated: true,
+                    profileDir: info.profileDir,
+                    downloadDir: info.downloadDir,
+                    displayNum: info.displayNum,
+                    vncPort: info.vncPort,
+                    cdpPort: info.cdpPort,
+                    targetUrl,
+                    novncUrl: `/#browser?account=${encodeURIComponent(acc.id)}`,
+                  });
+                }
                 if (desktop) {
                   try {
                     await desktop.client.action({ action: "page_open", url: targetUrl, new_tab: true });
-                    await desktop.client.takeover(`Sign in: ${prof.label}`);
+                    await desktop.client.takeover(`Sign in: ${acc.displayNameAr}`);
                   } catch {
                     /* browser tab can still be navigated manually in noVNC */
                   }
@@ -2464,7 +2748,9 @@ export function createWebApp(deps: WebDeps) {
                 return json(res, 200, {
                   ok: true,
                   layer: "browser",
-                  profileId: prof.id,
+                  accountId: acc.id,
+                  profileId: acc.id,
+                  isolated: !acc.isLegacyShared,
                   targetUrl,
                   novncUrl: "/#browser",
                 });
@@ -2481,42 +2767,91 @@ export function createWebApp(deps: WebDeps) {
               return json(res, 404, { error: "connection not found" });
             }
             if (id && action === "login" && subAction === "submit") {
-              if (!cliIds.has(id)) return json(res, 400, { error: "Code submission is only for CLI OAuth flows." });
+              const cliTarget = resolveCliAccount(id);
+              if (!cliTarget) return json(res, 400, { error: "Code submission is only for CLI OAuth flows." });
               const code = typeof body.code === "string" ? body.code.trim() : "";
               if (!code) return json(res, 400, { error: "كود التفويض مطلوب." });
-              const submitted = await nativeCliRuntime.submitLoginCode(id as NativeCliWorkerId, code);
+              const submitted = await nativeCliRuntime.submitLoginCode(cliTarget.workerId, code, cliTarget.accountId);
+              if (submitted.login?.status === "authenticated") {
+                multiAccounts.updateAccount(id, { authState: "AUTHENTICATED", verifiedEmail: submitted.login.accountLabel || "", lastError: "" });
+                multiAccounts.updateSession(id, { status: "authenticated", verifiedIdentity: submitted.login.accountLabel || "" });
+              }
               return json(res, submitted.ok ? 200 : 400, submitted);
             }
             if (id && action === "login" && subAction === "complete") {
+              const acc = multiAccounts.getAccount(id);
+              if (acc && acc.runtimeKind === "browser") {
+                multiAccounts.updateAccount(id, {
+                  authState: "AUTHENTICATED",
+                  lastVerifiedAt: new Date().toISOString(),
+                  lastError: "",
+                });
+                multiAccounts.updateSession(id, {
+                  status: "authenticated",
+                  verifiedIdentity: acc.accountHint || acc.displayName,
+                });
+                multiAccounts.releaseHumanTakeover(id);
+                if (!acc.isLegacyShared && desktop) {
+                  await desktop.client.runtimeFinishTakeover(id).catch(() => {});
+                }
+                vpsWorkers.markBrowserProfileAuth(id, "ready");
+                return json(res, 200, { ok: true, accountId: id, profileId: id, state: "AUTHENTICATED" });
+              }
               const updated = vpsWorkers.markBrowserProfileAuth(id, "ready");
               return json(res, updated ? 200 : 404, { ok: updated, profileId: id, state: "AUTHENTICATED" });
             }
             if (id && action === "login" && subAction === "cancel") {
-              const ok = await nativeCliRuntime.cancelLogin(id as NativeCliWorkerId);
+              const cliTarget = resolveCliAccount(id);
+              if (!cliTarget) return json(res, 200, { ok: false });
+              const ok = await nativeCliRuntime.cancelLogin(cliTarget.workerId, cliTarget.accountId);
               return json(res, 200, { ok });
             }
             if (id && action === "verify") {
-              if (cliIds.has(id)) {
+              const cliTarget = resolveCliAccount(id);
+              if (cliTarget) {
                 const job = await nativeCliRuntime.runJob({
-                  workerId: id as NativeCliWorkerId,
-                  prompt: str(body.prompt) || `Reply with ONLY valid JSON: {"verified":true,"worker":"${id}"}`,
+                  workerId: cliTarget.workerId,
+                  accountId: cliTarget.accountId,
+                  prompt: str(body.prompt) || `Reply with ONLY valid JSON: {"verified":true,"worker":"${cliTarget.workerId}","account":"${cliTarget.accountId}"}`,
                   policy: workforcePolicyStore.getPolicy("subscription_only"),
                   timeoutMs: 45_000,
                   cleanupWorkDir: true,
                 });
+                if (job.status === "completed") {
+                  multiAccounts.updateAccount(id, {
+                    authState: "EXECUTION_VERIFIED",
+                    lastVerifiedAt: job.finishedAt || new Date().toISOString(),
+                    lastVerifiedPreview: job.outputText.slice(0, 160),
+                    lastError: "",
+                  });
+                } else if (job.status === "rate_limited") {
+                  multiAccounts.markRateLimited(id, job.stderrExcerpt || "rate limit");
+                }
                 const statuses = await nativeCliRuntime.auditWorkers();
                 return json(res, 200, {
                   ok: job.status === "completed",
                   job,
-                  worker: statuses.find((s) => s.id === id),
+                  worker: statuses.find((s) => s.id === cliTarget.workerId),
                 });
               }
-              const prof = vpsWorkers.listBrowserProfiles().find((p) => p.id === id);
-              if (prof) {
+              const acc = multiAccounts.getAccount(id);
+              if (acc && acc.runtimeKind === "browser") {
+                const liveRt = desktop && !acc.isLegacyShared
+                  ? await desktop.client.runtimeStatus(acc.id, 4_000).catch(() => null)
+                  : null;
+                const isAuthed = acc.authState === "AUTHENTICATED" || acc.authState === "EXECUTION_VERIFIED";
                 return json(res, 200, {
-                  ok: Boolean(desktop) && prof.authStatus === "ready",
-                  state: !desktop ? "UNAVAILABLE" : prof.authStatus === "ready" ? "AUTHENTICATED" : "NEEDS_LOGIN",
-                  note: prof.authStatus === "ready" ? "Browser profile ready for authorized workflows." : "Requires owner sign-in via noVNC.",
+                  ok: Boolean(desktop) && isAuthed,
+                  state: !desktop ? "UNAVAILABLE" : isAuthed ? acc.authState : "NEEDS_LOGIN",
+                  isolated: !acc.isLegacyShared,
+                  profileDir: acc.profileDir,
+                  downloadDir: acc.downloadDir,
+                  liveRuntime: liveRt,
+                  note: isAuthed
+                    ? acc.isLegacyShared
+                      ? "Legacy shared Chrome profile ready."
+                      : `Isolated browser runtime ready (profileDir=${acc.profileDir}).`
+                    : "Requires owner sign-in via isolated noVNC.",
                 });
               }
               if (id === "google_drive") {
@@ -2914,6 +3249,18 @@ export function createWebApp(deps: WebDeps) {
         }
         case "POST desktop": {
           if (!desktop) return json(res, 404, { error: "no desktop" });
+          const accId = str(body.accountId) || url.searchParams.get("account") || "";
+          const acc = accId ? multiAccounts.getAccount(accId) : undefined;
+          if (acc && acc.runtimeKind === "browser" && !acc.isLegacyShared) {
+            if (parts[1] === "take") {
+              multiAccounts.acquireHumanTakeover(acc.id, "The owner took the isolated browser");
+              await desktop.client.runtimeTakeover(acc.id, "The owner took the isolated browser").catch(() => {});
+            } else if (parts[1] === "release") {
+              multiAccounts.releaseHumanTakeover(acc.id);
+              await desktop.client.runtimeFinishTakeover(acc.id).catch(() => {});
+            } else return json(res, 404, { error: "not found" });
+            return json(res, 200, { ok: true, accountId: acc.id, isolated: true });
+          }
           if (parts[1] === "take") {
             setTakeover({ at: Date.now(), reason: "", ...(desktop.lease.current() ? { key: desktop.lease.current() } : {}) });
             await desktop.client.takeover("The owner took the browser");
@@ -2930,8 +3277,32 @@ export function createWebApp(deps: WebDeps) {
           } else return json(res, 404, { error: "not found" });
           return json(res, 200, { ok: true });
         }
-        case "GET desktop":
+        case "GET desktop": {
+          const accId = url.searchParams.get("account") || "";
+          const acc = accId ? multiAccounts.getAccount(accId) : undefined;
+          if (acc && acc.runtimeKind === "browser" && !acc.isLegacyShared) {
+            const rt = desktop ? await desktop.client.runtimeStatus(acc.id, 4_000).catch(() => null) : null;
+            const mode = (rt as any)?.mode === "human" || leases.isHeldByHuman(`account:${acc.id}`) ? "human" : "agent";
+            return json(res, 200, {
+              password: env.INSTINCT_VNC_PASSWORD ?? "",
+              account: {
+                id: acc.id,
+                displayName: acc.displayName,
+                displayNameAr: acc.displayNameAr,
+                maskedEmail: acc.maskedEmail,
+                profileDir: acc.profileDir,
+                downloadDir: acc.downloadDir,
+                isLegacyShared: false,
+                vncPort: (rt as any)?.vncPort ?? acc.vncPort,
+                cdpPort: (rt as any)?.cdpPort ?? acc.cdpPort,
+                displayNum: (rt as any)?.displayNum ?? acc.displayNum,
+                runtimeState: (rt as any)?.state ?? acc.runtimeState,
+                mode,
+              },
+            });
+          }
           return json(res, 200, { password: env.INSTINCT_VNC_PASSWORD ?? "" });
+        }
         case "GET pc": {
           if (parts[1] === "picture") {
             if (!pc.picture) return json(res, 404, { error: "none" });
@@ -3198,35 +3569,78 @@ export function createWebApp(deps: WebDeps) {
     if (origin !== req.headers.host || !auth.authenticated(req)) return refuse();
     if (target === "/phone-live" && env.INSTINCT_PHONE_URL) return sockets.handleUpgrade(req, socket, head, (ws) => phoneLive(ws));
     if (target !== "/vnc" || !env.INSTINCT_VNC_HOST) return refuse();
-    const [host, port] = env.INSTINCT_VNC_HOST.split(":");
-    sockets.handleUpgrade(req, socket, head, (ws) => {
-      const up = net.connect(Number(port ?? 5901), host);
-      up.on("data", (d) => {
-        ws.send(d);
-        if (ws.bufferedAmount > 8 * 1024 * 1024) {
-          up.pause();
-          const t = setInterval(() => {
-            if (ws.bufferedAmount < 1024 * 1024 || ws.readyState !== ws.OPEN) {
-              clearInterval(t);
-              up.resume();
-            }
-          }, 50);
-        }
+    const [host, defaultPort] = env.INSTINCT_VNC_HOST.split(":");
+    const reqUrl = new URL(req.url ?? "/vnc", "http://localhost");
+    const requestedAccount = (reqUrl.searchParams.get("account") ?? "").trim();
+
+    const openVncProxy = (vncPort: number) => {
+      sockets.handleUpgrade(req, socket, head, (ws) => {
+        const up = net.connect(vncPort, host);
+        up.on("data", (d) => {
+          ws.send(d);
+          if (ws.bufferedAmount > 8 * 1024 * 1024) {
+            up.pause();
+            const t = setInterval(() => {
+              if (ws.bufferedAmount < 1024 * 1024 || ws.readyState !== ws.OPEN) {
+                clearInterval(t);
+                up.resume();
+              }
+            }, 50);
+          }
+        });
+        ws.on("message", (d) => up.write(d as Buffer));
+        const close = (): void => {
+          up.destroy();
+          ws.close();
+        };
+        ws.on("close", close);
+        ws.on("error", close);
+        up.on("close", close);
+        up.on("error", close);
       });
-      ws.on("message", (d) => up.write(d as Buffer));
-      const close = (): void => {
-        up.destroy();
-        ws.close();
-      };
-      ws.on("close", close);
-      ws.on("error", close);
-      up.on("close", close);
-      up.on("error", close);
-    });
+    };
+
+    if (!requestedAccount) {
+      return openVncProxy(Number(defaultPort ?? 5901));
+    }
+
+    const acc = multiAccounts.getAccount(requestedAccount);
+    if (!acc || acc.runtimeKind !== "browser") {
+      return refuse();
+    }
+    if (acc.isLegacyShared) {
+      return openVncProxy(Number(defaultPort ?? 5901));
+    }
+    // Strictly route to the exact isolated runtime's VNC port — NEVER silently fall back to :5901!
+    const knownPort = multiAccounts.getInstance(acc.id)?.vncPort ?? acc.vncPort;
+    if (knownPort && knownPort !== 5901) {
+      return openVncProxy(knownPort);
+    }
+    if (!desktop) return refuse();
+    void desktop.client
+      .runtimeStatus(acc.id, 3_000)
+      .then((rt) => {
+        const livePort = Number((rt as any)?.vncPort || 0);
+        if ((rt as any)?.state === "running" && livePort && livePort !== 5901) {
+          multiAccounts.syncRuntimeInstance(acc.id, {
+            state: "running",
+            vncPort: livePort,
+            cdpPort: Number((rt as any)?.cdpPort || 0) || null,
+            displayNum: Number((rt as any)?.displayNum || 0) || null,
+          });
+          openVncProxy(livePort);
+        } else {
+          socket.end("HTTP/1.1 503 Runtime Not Running\r\nConnection: close\r\n\r\n");
+        }
+      })
+      .catch(() => {
+        socket.end("HTTP/1.1 503 Runtime Unavailable\r\nConnection: close\r\n\r\n");
+      });
+    return;
   }
 
   return {
-    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, workforceRegistry, workforceComms, capabilityRouter, workforceOrchestrator, customerInbox, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, goalContractGuidance, recordGoalTool, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
+    handle, upgrade, tasks, budget, profiler, durable, leases, ledger, inFlightLedgerKeys, scopedMemory, subtasks, vault, multiAccounts, workforceRegistry, workforceComms, capabilityRouter, workforceOrchestrator, customerInbox, live, llmLiveHooks, hotPath, loopGuard, chat, mcp, auth, pc, chatgpt, waitForOwner, model: () => modelSpec, modelFor, modelGuidance, authGuidance: autonomousAuthGuidance, goalContractGuidance, recordGoalTool, brain, refuseTool, whereToWork, identityGuidance, autoApprove, autoGuidance, hub,
     lease: desktop?.lease as DesktopLease | undefined,
     onPhoneTakeover(reason: string, key: string): void {
       setPhoneHeld({ key, reason, at: Date.now() });

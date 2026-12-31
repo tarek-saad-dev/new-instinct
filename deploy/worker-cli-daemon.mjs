@@ -135,6 +135,32 @@ function scrubSecrets(text, secretSet) {
   return out;
 }
 
+const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,48}$/i;
+
+function normalizeAccountId(raw) {
+  const t = String(raw || "").trim();
+  if (!t || t === "default") return "default";
+  if (!ACCOUNT_ID_RE.test(t)) throw new Error("invalid_account_id");
+  return t;
+}
+
+function resolveAccountHome(accountId) {
+  const acc = normalizeAccountId(accountId);
+  if (acc === "default") return HOME_DIR;
+  const dir = path.join(HOME_DIR, "accounts", acc);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+function sessionKey(workerId, accountId) {
+  return `${workerId}::${normalizeAccountId(accountId)}`;
+}
+
+function verifiedKey(workerId, accountId) {
+  const acc = normalizeAccountId(accountId);
+  return acc === "default" ? workerId : `${workerId}::${acc}`;
+}
+
 function readVerifiedMap() {
   try {
     return JSON.parse(fs.readFileSync(VERIFIED_FILE, "utf8")) || {};
@@ -143,9 +169,9 @@ function readVerifiedMap() {
   }
 }
 
-function writeVerified(workerId, preview) {
+function writeVerified(workerId, preview, accountId = "default") {
   const map = readVerifiedMap();
-  map[workerId] = { verifiedAt: new Date().toISOString(), preview: String(preview || "").slice(0, 180) };
+  map[verifiedKey(workerId, accountId)] = { verifiedAt: new Date().toISOString(), preview: String(preview || "").slice(0, 180) };
   try {
     fs.writeFileSync(VERIFIED_FILE, JSON.stringify(map, null, 2), { encoding: "utf8", mode: 0o600 });
   } catch {
@@ -181,8 +207,8 @@ function extractJsonLinesText(raw) {
   return { text: texts.length ? texts.join("\n").trim() : String(raw || "").trim(), sessionId, rateLimited };
 }
 
-function readJsonFile(relPath) {
-  const p = path.join(HOME_DIR, relPath);
+function readJsonFile(relPath, homeDir = HOME_DIR) {
+  const p = path.join(homeDir, relPath);
   try {
     const raw = fs.readFileSync(p, "utf8");
     return JSON.parse(raw);
@@ -206,8 +232,8 @@ const WORKERS = [
     signInCommand: "codex login --device-auth",
     signInArgs: ["login", "--device-auth"],
     signInGuidance: "افتح الرابط الرسمي بحساب ChatGPT Plus/Pro وأدخل كود التحقق (Device Code) — يُحفظ الدخول تلقائياً بدون API Key.",
-    checkAuth: async (spec) => {
-      const auth = readJsonFile(".codex/auth.json");
+    checkAuth: async (spec, homeDir = HOME_DIR) => {
+      const auth = readJsonFile(".codex/auth.json", homeDir);
       if (auth && typeof auth === "object") {
         const hasToken = Boolean(
           auth.tokens?.access_token ||
@@ -221,7 +247,7 @@ const WORKERS = [
       try {
         const { stdout, stderr } = await execFileAsync(spec.bin, ["login", "status"], {
           timeout: 5_000,
-          env: sanitizedEnv("subscription_only", spec.extraEnv),
+          env: sanitizedEnv("subscription_only", spec.extraEnv, homeDir),
           shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(spec.bin),
         });
         const out = stripAnsi(`${stdout}\n${stderr}`);
@@ -257,12 +283,12 @@ const WORKERS = [
     signInArgs: [],
     signInGuidance: "افتح رابط Google/Antigravity OAuth الظاهر ثم الصق كود التفويض في الحقل أدناه لإكمال الربط.",
     extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true" },
-    checkAuth: async () => {
-      const oauth = readJsonFile(".gemini/oauth_creds.json");
+    checkAuth: async (_spec, homeDir = HOME_DIR) => {
+      const oauth = readJsonFile(".gemini/oauth_creds.json", homeDir);
       if (oauth && (oauth.access_token || oauth.refresh_token)) {
         return { authenticated: true, accountLabel: oauth.email || "Google Account" };
       }
-      const agyCreds = readJsonFile(".gemini/antigravity-cli/credentials.json");
+      const agyCreds = readJsonFile(".gemini/antigravity-cli/credentials.json", homeDir);
       if (agyCreds && (agyCreds.access_token || agyCreds.refresh_token || agyCreds.token)) {
         return { authenticated: true, accountLabel: agyCreds.email || "Antigravity Account" };
       }
@@ -287,12 +313,12 @@ const WORKERS = [
     signInArgs: ["auth", "login"],
     signInGuidance: "افتح رابط Claude OAuth الرسمي، انسخ كود التفويض (Authentication Code) من الصفحة، والصقه في حقل الكود أدناه.",
     extraEnv: { DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" },
-    checkAuth: async (spec) => {
-      // Independent verification via official `claude auth status`
+    checkAuth: async (spec, homeDir = HOME_DIR) => {
+      // Independent verification via official `claude auth status` inside account-isolated HOME
       try {
         const { stdout, stderr } = await execFileAsync(spec.bin, ["auth", "status"], {
           timeout: 6_000,
-          env: sanitizedEnv("subscription_only", spec.extraEnv),
+          env: sanitizedEnv("subscription_only", spec.extraEnv, homeDir),
           shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(spec.bin),
         });
         const raw = stripAnsi(`${stdout}\n${stderr}`).trim();
@@ -314,7 +340,7 @@ const WORKERS = [
         /* claude auth status returned non-zero (not logged in) */
       }
       // Fallback: check actual OAuth credentials file (.claude/.credentials.json ONLY)
-      const creds = readJsonFile(".claude/.credentials.json");
+      const creds = readJsonFile(".claude/.credentials.json", homeDir);
       if (creds && (creds.claudeAiOauth?.accessToken || creds.claudeAiOauth?.refreshToken)) {
         return { authenticated: true, accountLabel: creds.claudeAiOauth?.subscriptionType || "Claude Subscription" };
       }
@@ -340,8 +366,8 @@ const WORKERS = [
     signInCommand: "opencode auth login",
     signInArgs: ["auth", "login"],
     signInGuidance: "افتح رابط التفويض أو الصق كود الربط عند الطلب لتفعيل OpenCode CLI.",
-    checkAuth: async () => {
-      const auth = readJsonFile(".local/share/opencode/auth.json");
+    checkAuth: async (_spec, homeDir = HOME_DIR) => {
+      const auth = readJsonFile(".local/share/opencode/auth.json", homeDir);
       if (auth && typeof auth === "object" && Object.keys(auth).length > 0) {
         return { authenticated: true, accountLabel: "OpenCode Connected" };
       }
@@ -368,8 +394,8 @@ const WORKERS = [
     signInArgs: ["auth"],
     signInGuidance: "اربط حساب Kilo CLI عبر الرابط/الكود لإتاحة التنفيذ بدون API Keys.",
     extraEnv: { KILO_TELEMETRY_LEVEL: "off" },
-    checkAuth: async () => {
-      const cfg = readJsonFile(".config/kilo/config.json");
+    checkAuth: async (_spec, homeDir = HOME_DIR) => {
+      const cfg = readJsonFile(".config/kilo/config.json", homeDir);
       if (cfg && typeof cfg === "object" && Object.keys(cfg).length > 0) {
         return { authenticated: true, accountLabel: "Kilo Connected" };
       }
@@ -396,8 +422,8 @@ const WORKERS = [
     signInArgs: [],
     signInGuidance: "افتح رابط Google OAuth الرسمي ثم الصق كود التفويض في حقل الكود أدناه لحفظ الجلسة بدون Gemini API Key.",
     extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true" },
-    checkAuth: async () => {
-      const oauth = readJsonFile(".gemini/oauth_creds.json");
+    checkAuth: async (_spec, homeDir = HOME_DIR) => {
+      const oauth = readJsonFile(".gemini/oauth_creds.json", homeDir);
       if (oauth && (oauth.access_token || oauth.refresh_token)) {
         return { authenticated: true, accountLabel: oauth.email || "Google Account" };
       }
@@ -448,30 +474,46 @@ function findWorker(id) {
   return WORKERS.find((w) => w.id === id);
 }
 
-function sanitizedEnv(policyMode, extraEnv = {}) {
-  const env = { ...process.env, HOME: HOME_DIR, BROWSER: "echo", TERM: "xterm-256color", ...extraEnv };
+function sanitizedEnv(policyMode, extraEnv = {}, homeDir = HOME_DIR) {
+  const isIsolated = homeDir !== HOME_DIR;
+  const env = {
+    ...process.env,
+    HOME: homeDir,
+    XDG_CONFIG_HOME: isIsolated ? path.join(homeDir, ".config") : process.env.XDG_CONFIG_HOME || path.join(homeDir, ".config"),
+    XDG_DATA_HOME: isIsolated ? path.join(homeDir, ".local", "share") : process.env.XDG_DATA_HOME || path.join(homeDir, ".local", "share"),
+    XDG_CACHE_HOME: isIsolated ? path.join(homeDir, ".cache") : process.env.XDG_CACHE_HOME || path.join(homeDir, ".cache"),
+    CODEX_HOME: path.join(homeDir, ".codex"),
+    CLAUDE_CONFIG_DIR: path.join(homeDir, ".claude"),
+    BROWSER: "echo",
+    TERM: "xterm-256color",
+    ...extraEnv,
+  };
   if (policyMode === "subscription_only") {
     for (const k of BLOCKED_API_KEYS) delete env[k];
   }
   return env;
 }
 
-async function verifyAuthStatus(spec) {
+async function verifyAuthStatus(spec, homeDir = HOME_DIR) {
   try {
-    return await spec.checkAuth(spec);
+    return await spec.checkAuth(spec, homeDir);
   } catch {
     return { authenticated: false, accountLabel: "" };
   }
 }
 
-async function probeWorker(spec) {
+async function probeWorker(spec, accountId = "default") {
+  const acc = normalizeAccountId(accountId);
+  const homeDir = resolveAccountHome(acc);
   const now = new Date().toISOString();
   const verifiedMap = readVerifiedMap();
-  const prevVerified = verifiedMap[spec.id];
+  const prevVerified = verifiedMap[verifiedKey(spec.id, acc)];
 
   if (!spec.headlessSupported) {
     return {
       id: spec.id,
+      accountId: acc,
+      authHomeDir: homeDir,
       name: spec.name,
       priority: spec.priority,
       bin: spec.bin,
@@ -496,7 +538,7 @@ async function probeWorker(spec) {
   try {
     const { stdout, stderr } = await execFileAsync(spec.bin, ["--version"], {
       timeout: 5_000,
-      env: sanitizedEnv("subscription_only", spec.extraEnv),
+      env: sanitizedEnv("subscription_only", spec.extraEnv, homeDir),
       shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(spec.bin),
     });
     version = `${stdout || stderr || ""}`.trim().split(/\r?\n/)[0]?.slice(0, 80) || "installed";
@@ -508,6 +550,8 @@ async function probeWorker(spec) {
   if (!installed) {
     return {
       id: spec.id,
+      accountId: acc,
+      authHomeDir: homeDir,
       name: spec.name,
       priority: spec.priority,
       bin: spec.bin,
@@ -527,8 +571,8 @@ async function probeWorker(spec) {
     };
   }
 
-  // Independent real CLI auth verification (NEVER trusts binary presence or .claude.json alone)
-  const authCheck = await verifyAuthStatus(spec);
+  // Independent real CLI auth verification inside account-isolated HOME
+  const authCheck = await verifyAuthStatus(spec, homeDir);
   let state = authCheck.authenticated ? "AUTHENTICATED" : "NEEDS_LOGIN";
   if (authCheck.authenticated && prevVerified?.verifiedAt) {
     state = "EXECUTION_VERIFIED";
@@ -536,6 +580,8 @@ async function probeWorker(spec) {
 
   return {
     id: spec.id,
+    accountId: acc,
+    authHomeDir: homeDir,
     name: spec.name,
     priority: spec.priority,
     bin: spec.bin,
@@ -586,25 +632,28 @@ function extractLoginDetails(rawText, authMethod) {
   return { verificationUrl, deviceCode };
 }
 
-function spawnLoginProcess(spec) {
-  const env = sanitizedEnv("subscription_only", spec.extraEnv);
+function spawnLoginProcess(spec, homeDir = HOME_DIR) {
+  const env = sanitizedEnv("subscription_only", spec.extraEnv, homeDir);
   if (spec.usePtyForLogin && process.platform !== "win32") {
     return spawn("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, spec.bin, ...spec.signInArgs], {
-      cwd: HOME_DIR,
+      cwd: homeDir,
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
   }
   return spawn(spec.bin, spec.signInArgs, {
-    cwd: HOME_DIR,
+    cwd: homeDir,
     env,
     stdio: ["pipe", "pipe", "pipe"],
     shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(spec.bin),
   });
 }
 
-function startLoginSession(spec) {
-  const prev = loginSessions.get(spec.id);
+function startLoginSession(spec, accountId = "default") {
+  const acc = normalizeAccountId(accountId);
+  const homeDir = resolveAccountHome(acc);
+  const sKey = sessionKey(spec.id, acc);
+  const prev = loginSessions.get(sKey);
   if (prev?.child) {
     try {
       prev.child.kill("SIGTERM");
@@ -618,6 +667,8 @@ function startLoginSession(spec) {
   const expiresAt = new Date(Date.now() + LOGIN_TIMEOUT_MS).toISOString();
   const session = {
     workerId: spec.id,
+    accountId: acc,
+    authHomeDir: homeDir,
     status: "waiting_for_user",
     verificationUrl: "",
     deviceCode: "",
@@ -632,9 +683,9 @@ function startLoginSession(spec) {
     timer: null,
     submittedSecrets: new Set(),
   };
-  loginSessions.set(spec.id, session);
+  loginSessions.set(sKey, session);
 
-  const child = spawnLoginProcess(spec);
+  const child = spawnLoginProcess(spec, homeDir);
   session.child = child;
 
   let rawOutputBuf = "";
@@ -662,8 +713,8 @@ function startLoginSession(spec) {
   child.on("close", async (code) => {
     clearTimeout(session.timer);
     session.child = null;
-    // NEVER blindly mark authenticated on exit code 0 — independently verify real CLI auth!
-    const check = await verifyAuthStatus(spec);
+    // NEVER blindly mark authenticated on exit code 0 — independently verify real CLI auth in account HOME!
+    const check = await verifyAuthStatus(spec, homeDir);
     if (check.authenticated) {
       session.status = "authenticated";
       session.accountLabel = check.accountLabel;
@@ -698,6 +749,7 @@ function serializeLoginSession(s) {
   if (!s) {
     return {
       status: "idle",
+      accountId: "default",
       verificationUrl: "",
       deviceCode: "",
       acceptsCodeInput: false,
@@ -710,6 +762,8 @@ function serializeLoginSession(s) {
   }
   return {
     workerId: s.workerId,
+    accountId: s.accountId || "default",
+    authHomeDir: s.authHomeDir || HOME_DIR,
     status: s.status,
     verificationUrl: s.verificationUrl,
     deviceCode: s.deviceCode,
@@ -764,19 +818,40 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/workers/audit") {
-      const workers = await Promise.all(WORKERS.map((w) => probeWorker(w)));
-      return sendJson(res, 200, { ok: true, workers });
+      const accountId = normalizeAccountId(url.searchParams.get("accountId") || "default");
+      const workers = await Promise.all(WORKERS.map((w) => probeWorker(w, accountId)));
+      return sendJson(res, 200, { ok: true, accountId, workers });
+    }
+
+    // GET /workers/accounts/audit?accounts=codex:acc1,claude:acc2
+    if (req.method === "GET" && url.pathname === "/workers/accounts/audit") {
+      const raw = (url.searchParams.get("accounts") || "").trim();
+      const pairs = raw
+        ? raw.split(",").map((entry) => {
+            const [wId, aId] = entry.split(":");
+            return { workerId: String(wId || "").trim(), accountId: normalizeAccountId(aId || "default") };
+          })
+        : WORKERS.map((w) => ({ workerId: w.id, accountId: "default" }));
+      const results = [];
+      for (const p of pairs) {
+        const spec = findWorker(p.workerId);
+        if (!spec) continue;
+        results.push(await probeWorker(spec, p.accountId));
+      }
+      return sendJson(res, 200, { ok: true, accounts: results });
     }
 
     // POST /workers/:id/login/start
     if (req.method === "POST" && parts[0] === "workers" && parts[2] === "login" && parts[3] === "start") {
       const spec = findWorker(parts[1]);
       if (!spec) return sendJson(res, 404, { error: `Unknown worker: ${parts[1]}` });
-      const probe = await probeWorker(spec);
+      const body = await readBody(req).catch(() => ({}));
+      const accountId = normalizeAccountId(body.accountId || url.searchParams.get("accountId") || "default");
+      const probe = await probeWorker(spec, accountId);
       if (probe.state === "NOT_INSTALLED" || probe.state === "UNSUPPORTED") {
         return sendJson(res, 400, { error: probe.lastError || `Worker ${spec.id} is ${probe.state}`, state: probe.state });
       }
-      const session = startLoginSession(spec);
+      const session = startLoginSession(spec, accountId);
       // Give CLI up to 4 seconds to print its verification URL (and Device Code for device_auth)
       const deadline = Date.now() + 4000;
       while (
@@ -794,11 +869,13 @@ const server = http.createServer(async (req, res) => {
       const spec = findWorker(parts[1]);
       if (!spec) return sendJson(res, 404, { error: `Unknown worker: ${parts[1]}` });
       const body = await readBody(req);
+      const accountId = normalizeAccountId(body.accountId || url.searchParams.get("accountId") || "default");
+      const homeDir = resolveAccountHome(accountId);
       const code = String(body.code || "").trim();
       if (!code || code.length < 4 || code.length > 512) {
         return sendJson(res, 400, { error: "كود التفويض غير صالح أو فارغ." });
       }
-      const session = loginSessions.get(spec.id);
+      const session = loginSessions.get(sessionKey(spec.id, accountId));
       if (!session || session.status !== "waiting_for_user" || !session.child || session.child.killed || !session.child.stdin?.writable) {
         return sendJson(res, 409, {
           error: "لا توجد جلسة تسجيل دخول نشطة لهذا المحرك — اضغط «إعادة المحاولة» لبدء جلسة جديدة.",
@@ -819,7 +896,7 @@ const server = http.createServer(async (req, res) => {
       // Wait up to 6s for the CLI to exchange the code and write real credentials, then verify independently
       const deadline = Date.now() + 6000;
       while (Date.now() < deadline && session.status === "waiting_for_user") {
-        const check = await verifyAuthStatus(spec);
+        const check = await verifyAuthStatus(spec, homeDir);
         if (check.authenticated) {
           session.status = "authenticated";
           session.accountLabel = check.accountLabel;
@@ -838,9 +915,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && parts[0] === "workers" && parts[2] === "login" && parts[3] === "status") {
       const spec = findWorker(parts[1]);
       if (!spec) return sendJson(res, 404, { error: `Unknown worker: ${parts[1]}` });
-      const s = loginSessions.get(spec.id);
+      const accountId = normalizeAccountId(url.searchParams.get("accountId") || "default");
+      const homeDir = resolveAccountHome(accountId);
+      const s = loginSessions.get(sessionKey(spec.id, accountId));
       if (s && s.status === "waiting_for_user") {
-        const check = await verifyAuthStatus(spec);
+        const check = await verifyAuthStatus(spec, homeDir);
         if (check.authenticated) {
           s.status = "authenticated";
           s.accountLabel = check.accountLabel;
@@ -852,7 +931,9 @@ const server = http.createServer(async (req, res) => {
 
     // POST /workers/:id/login/cancel
     if (req.method === "POST" && parts[0] === "workers" && parts[2] === "login" && parts[3] === "cancel") {
-      const s = loginSessions.get(parts[1]);
+      const body = await readBody(req).catch(() => ({}));
+      const accountId = normalizeAccountId(body.accountId || url.searchParams.get("accountId") || "default");
+      const s = loginSessions.get(sessionKey(parts[1], accountId));
       if (s?.child) {
         try {
           s.child.kill("SIGTERM");
@@ -875,10 +956,12 @@ const server = http.createServer(async (req, res) => {
       const prompt = String(body.prompt || "");
       if (!spec || !prompt) return sendJson(res, 400, { error: "workerId and prompt are required" });
 
+      const accountId = normalizeAccountId(body.accountId || "default");
+      const homeDir = resolveAccountHome(accountId);
       const jobId = String(body.jobId || `clij_${randomBytes(5).toString("hex")}`);
       const policyMode = String(body.policyMode || "subscription_only");
       const timeoutMs = Math.max(5_000, Math.min(600_000, Number(body.timeoutMs || 180_000)));
-      const jobDir = path.join(JOBS_ROOT, jobId);
+      const jobDir = path.join(JOBS_ROOT, accountId, jobId);
       const workDir = path.join(jobDir, "work");
       fs.mkdirSync(workDir, { recursive: true });
 
@@ -897,7 +980,7 @@ const server = http.createServer(async (req, res) => {
         outputFilePath,
       });
       const t0 = Date.now();
-      const childEnv = sanitizedEnv(policyMode, spec.extraEnv);
+      const childEnv = sanitizedEnv(policyMode, spec.extraEnv, homeDir);
 
       try {
         const result = await new Promise((resolve, reject) => {
@@ -948,12 +1031,14 @@ const server = http.createServer(async (req, res) => {
         else if (result.exitCode !== 0 || !outputText) status = "failed";
 
         if (status === "completed" && outputText.trim().length > 0) {
-          writeVerified(spec.id, outputText);
+          writeVerified(spec.id, outputText, accountId);
         }
 
         return sendJson(res, status === "completed" ? 200 : 500, {
           id: jobId,
           workerId: spec.id,
+          accountId,
+          authHomeDir: homeDir,
           status,
           outputText,
           stderrExcerpt: scrubSecrets(stripAnsi(result.stderr)).slice(0, 2000),

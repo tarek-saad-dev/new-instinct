@@ -70,6 +70,9 @@ export interface NativeCliWorkerConfig {
 
 export interface NativeCliWorkerStatus {
   id: NativeCliWorkerId;
+  accountId?: string;
+  authHomeDir?: string;
+  accountLabel?: string;
   name: string;
   priority: number;
   bin: string;
@@ -88,6 +91,7 @@ export interface NativeCliWorkerStatus {
 export interface CliJobRecord {
   id: string;
   workerId: NativeCliWorkerId;
+  accountId?: string;
   taskId: string | null;
   employeeId: string | null;
   policyMode: string;
@@ -356,6 +360,7 @@ export class NativeCliWorkerRuntime {
       CREATE TABLE IF NOT EXISTS ai_cli_worker_jobs (
         id TEXT PRIMARY KEY,
         worker_id TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT 'default',
         task_id TEXT,
         employee_id TEXT,
         policy_mode TEXT NOT NULL,
@@ -371,6 +376,7 @@ export class NativeCliWorkerRuntime {
         finished_at TEXT
       );
     `);
+    this.store.ensureColumn("ai_cli_worker_jobs", "account_id", "TEXT NOT NULL DEFAULT 'default'");
 
     // Restart recovery: reconcile any jobs orphaned in 'running' state after a crash/restart
     this.store.db
@@ -552,8 +558,29 @@ export class NativeCliWorkerRuntime {
    * Runs a real bounded CLI job inside an isolated per-task workspace directory,
    * stripping all inference API keys when policy forbids API keys.
    */
+  async auditAccountWorkers(pairs: Array<{ workerId: NativeCliWorkerId; accountId: string }>): Promise<NativeCliWorkerStatus[]> {
+    if (!pairs.length) return [];
+    if (this.sidecarUrl) {
+      try {
+        const qs = pairs.map((p) => `${encodeURIComponent(p.workerId)}:${encodeURIComponent(p.accountId || "default")}`).join(",");
+        const res = await this.fetchImpl(`${this.sidecarUrl}/workers/accounts/audit?accounts=${qs}`, {
+          headers: this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {},
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { accounts?: NativeCliWorkerStatus[] };
+          if (Array.isArray(data.accounts)) return data.accounts;
+        }
+      } catch {
+        /* fall through to empty */
+      }
+    }
+    return [];
+  }
+
   async runJob(input: {
     workerId: NativeCliWorkerId;
+    accountId?: string;
     prompt: string;
     policy: WorkforceExecutionPolicy;
     model?: string;
@@ -565,6 +592,7 @@ export class NativeCliWorkerRuntime {
     cleanupWorkDir?: boolean;
   }): Promise<CliJobRecord> {
     const spec = this.getSpec(input.workerId);
+    const accountId = (input.accountId || "default").trim() || "default";
     const admission = this.admission.tryAcquire("cliJobs");
     if (!admission.admitted) {
       throw new Error(admission.reason);
@@ -572,18 +600,18 @@ export class NativeCliWorkerRuntime {
 
     const jobId = `clij_${randomBytes(5).toString("hex")}`;
     const createdAt = new Date().toISOString();
-    const isolatedDir = input.workDir ? path.resolve(input.workDir) : path.join(this.jobsRoot, jobId, "work");
+    const isolatedDir = input.workDir ? path.resolve(input.workDir) : path.join(this.jobsRoot, accountId, jobId, "work");
     fs.mkdirSync(isolatedDir, { recursive: true });
     const apiKeysStripped = !input.policy.allowPaidModelApiKeys && !input.policy.allowFreeModelApiKeys;
 
     this.store.db
       .prepare(
         `INSERT INTO ai_cli_worker_jobs (
-          id, worker_id, task_id, employee_id, policy_mode, api_keys_stripped,
+          id, worker_id, account_id, task_id, employee_id, policy_mode, api_keys_stripped,
           work_dir, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
       )
-      .run(jobId, spec.id, input.taskId ?? null, input.employeeId ?? null, input.policy.mode, apiKeysStripped ? 1 : 0, isolatedDir, createdAt);
+      .run(jobId, spec.id, accountId, input.taskId ?? null, input.employeeId ?? null, input.policy.mode, apiKeysStripped ? 1 : 0, isolatedDir, createdAt);
 
     const t0 = Date.now();
     try {
@@ -598,6 +626,7 @@ export class NativeCliWorkerRuntime {
           body: JSON.stringify({
             jobId,
             workerId: spec.id,
+            accountId,
             prompt: input.prompt,
             model: input.model || spec.defaultModel,
             policyMode: input.policy.mode,
@@ -640,8 +669,14 @@ export class NativeCliWorkerRuntime {
         outputSchemaPath: schemaPath,
         outputFilePath,
       });
+      const baseHome = this.env.HOME || os.homedir();
+      const accountHome = accountId === "default" ? baseHome : path.join(baseHome, "accounts", accountId);
+      if (accountId !== "default") fs.mkdirSync(accountHome, { recursive: true });
       const childEnv: NodeJS.ProcessEnv = {
         ...sanitizeEnvForPolicy(this.env, input.policy),
+        HOME: accountHome,
+        CODEX_HOME: path.join(accountHome, ".codex"),
+        CLAUDE_CONFIG_DIR: path.join(accountHome, ".claude"),
         ...(spec.extraEnv ?? {}),
       };
 
@@ -822,6 +857,7 @@ export class NativeCliWorkerRuntime {
     return {
       id: String(r.id),
       workerId: String(r.worker_id) as NativeCliWorkerId,
+      accountId: r.account_id ? String(r.account_id) : "default",
       taskId: r.task_id ? String(r.task_id) : null,
       employeeId: r.employee_id ? String(r.employee_id) : null,
       policyMode: String(r.policy_mode),
@@ -865,8 +901,8 @@ export class NativeCliWorkerRuntime {
     }
   }
 
-  /** W15.2: Starts official interactive CLI login (device-auth / OAuth URL) via worker-cli sidecar. */
-  async startLogin(workerId: NativeCliWorkerId): Promise<CliLoginStatus> {
+  /** W15.2 / W15.3: Starts official interactive CLI login (device-auth / OAuth URL) via worker-cli sidecar (account-isolated). */
+  async startLogin(workerId: NativeCliWorkerId, accountId = "default"): Promise<CliLoginStatus> {
     if (!this.sidecarUrl) {
       return {
         workerId,
@@ -883,7 +919,7 @@ export class NativeCliWorkerRuntime {
         "content-type": "application/json",
         ...(this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {}),
       },
-      body: "{}",
+      body: JSON.stringify({ accountId: accountId || "default" }),
       signal: AbortSignal.timeout(15_000),
     });
     const data = (await res.json()) as { ok?: boolean; login?: CliLoginStatus; error?: string };
@@ -900,12 +936,13 @@ export class NativeCliWorkerRuntime {
     return data.login;
   }
 
-  /** W15.2: Polls live CLI login session state (verificationUrl, deviceCode, authenticated). */
-  async getLoginStatus(workerId: NativeCliWorkerId): Promise<CliLoginStatus> {
+  /** W15.2 / W15.3: Polls live CLI login session state (account-isolated). */
+  async getLoginStatus(workerId: NativeCliWorkerId, accountId = "default"): Promise<CliLoginStatus> {
     if (!this.sidecarUrl) {
       return { workerId, status: "idle", verificationUrl: "", deviceCode: "", recentOutput: "", error: "" };
     }
-    const res = await this.fetchImpl(`${this.sidecarUrl}/workers/${encodeURIComponent(workerId)}/login/status`, {
+    const q = accountId && accountId !== "default" ? `?accountId=${encodeURIComponent(accountId)}` : "";
+    const res = await this.fetchImpl(`${this.sidecarUrl}/workers/${encodeURIComponent(workerId)}/login/status${q}`, {
       headers: this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {},
       signal: AbortSignal.timeout(6_000),
     });
@@ -922,8 +959,8 @@ export class NativeCliWorkerRuntime {
     );
   }
 
-  /** W15.3: Securely forwards pasted OAuth auth code to active CLI session (never logs code). */
-  async submitLoginCode(workerId: NativeCliWorkerId, code: string): Promise<{ ok: boolean; login?: CliLoginStatus; error?: string }> {
+  /** W15.3: Securely forwards pasted OAuth auth code to active CLI session (account-isolated, never logs code). */
+  async submitLoginCode(workerId: NativeCliWorkerId, code: string, accountId = "default"): Promise<{ ok: boolean; login?: CliLoginStatus; error?: string }> {
     if (!this.sidecarUrl) {
       return { ok: false, error: "worker-cli sidecar is not connected." };
     }
@@ -935,7 +972,7 @@ export class NativeCliWorkerRuntime {
         "content-type": "application/json",
         ...(this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {}),
       },
-      body: JSON.stringify({ code: clean }),
+      body: JSON.stringify({ code: clean, accountId: accountId || "default" }),
       signal: AbortSignal.timeout(15_000),
     });
     const data = (await res.json()) as { ok?: boolean; login?: CliLoginStatus; error?: string };
@@ -946,13 +983,17 @@ export class NativeCliWorkerRuntime {
     };
   }
 
-  /** W15.2: Cancels an active CLI login process cleanly. */
-  async cancelLogin(workerId: NativeCliWorkerId): Promise<boolean> {
+  /** W15.2 / W15.3: Cancels an active CLI login process cleanly (account-isolated). */
+  async cancelLogin(workerId: NativeCliWorkerId, accountId = "default"): Promise<boolean> {
     if (!this.sidecarUrl) return false;
     try {
       const res = await this.fetchImpl(`${this.sidecarUrl}/workers/${encodeURIComponent(workerId)}/login/cancel`, {
         method: "POST",
-        headers: this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {},
+        headers: {
+          "content-type": "application/json",
+          ...(this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {}),
+        },
+        body: JSON.stringify({ accountId: accountId || "default" }),
         signal: AbortSignal.timeout(5_000),
       });
       return res.ok;

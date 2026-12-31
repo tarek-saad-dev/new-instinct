@@ -111,6 +111,41 @@ export class DesktopdClient {
     return this.json("POST", "/exec", { command, timeout: timeoutS }, timeoutS * 1_000 + 15_000);
   }
 
+  /** W15.3: Lists the legacy default runtime and all isolated per-account browser runtimes. */
+  listRuntimes(timeoutMs = 5_000): Promise<DesktopdResult> {
+    return this.json("GET", "/runtimes", undefined, timeoutMs);
+  }
+
+  /** W15.3: Starts or reuses an isolated per-account Chromium + Xvnc runtime. */
+  ensureRuntime(accountId: string, startUrl = "about:blank", timeoutMs = 25_000): Promise<DesktopdResult> {
+    return this.json("POST", "/runtimes/ensure", { accountId, startUrl }, timeoutMs);
+  }
+
+  /** W15.3: Cleanly stops an isolated per-account runtime while preserving its profile & downloads. */
+  stopRuntime(accountId: string, timeoutMs = 10_000): Promise<DesktopdResult> {
+    return this.json("POST", `/runtimes/${encodeURIComponent(accountId)}/stop`, {}, timeoutMs);
+  }
+
+  /** W15.3: Returns live status & sanitized tab titles/URLs for one isolated runtime. */
+  runtimeStatus(accountId: string, timeoutMs = 5_000): Promise<DesktopdResult> {
+    return this.json("GET", `/runtimes/${encodeURIComponent(accountId)}/status`, undefined, timeoutMs);
+  }
+
+  /** W15.3: Opens a URL in the exact isolated runtime's CDP port. */
+  runtimeOpen(accountId: string, url: string, timeoutMs = 8_000): Promise<DesktopdResult> {
+    return this.json("POST", `/runtimes/${encodeURIComponent(accountId)}/open`, { url }, timeoutMs);
+  }
+
+  /** W15.3: Sets human takeover on one isolated runtime without blocking other accounts. */
+  runtimeTakeover(accountId: string, reason: string): Promise<DesktopdResult> {
+    return this.json("POST", `/runtimes/${encodeURIComponent(accountId)}/takeover`, { reason });
+  }
+
+  /** W15.3: Releases human takeover on one isolated runtime. */
+  runtimeFinishTakeover(accountId: string): Promise<DesktopdResult> {
+    return this.json("POST", `/runtimes/${encodeURIComponent(accountId)}/takeover/finish`, {});
+  }
+
   async readFile(path: string): Promise<DesktopdFileRead> {
     let res: Response;
     try {

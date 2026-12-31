@@ -13,7 +13,7 @@
  */
 import type { DurableStore, ResourceLeaseRecord } from "./durable-store.js";
 
-export type ResourceScope = "browser" | "phone" | "pc";
+export type ResourceScope = "browser" | "phone" | "pc" | (string & {});
 
 export interface LeasePolicy {
   /** Agent worker lease TTL without heartbeat (default 90s). */
@@ -70,6 +70,11 @@ export class ResourceLeaseManager {
       }
     }
 
+    const rawPrev = this.store.getLease(input.resource);
+    const prevFence = Number(rawPrev?.fencingToken ?? 0);
+    const sameOwner = Boolean(existing && existing.ownerKey === input.ownerKey && existing.ownerKind === input.ownerKind);
+    const fencingToken = sameOwner ? Math.max(1, prevFence) : prevFence + 1;
+
     const ttl = input.ttlMs ?? this.ttlFor(input.ownerKind, reason);
     const nowIso = new Date(t).toISOString();
     const expiresIso = new Date(t + ttl).toISOString();
@@ -78,6 +83,7 @@ export class ResourceLeaseManager {
       ownerKey: input.ownerKey,
       ownerKind: input.ownerKind,
       reason,
+      fencingToken,
       acquiredAt: existing && existing.ownerKey === input.ownerKey ? existing.acquiredAt : nowIso,
       heartbeatAt: nowIso,
       expiresAt: expiresIso,
@@ -87,10 +93,21 @@ export class ResourceLeaseManager {
     return { acquired: true, lease };
   }
 
+  /**
+   * Verifies that a caller still holds the exact active lease with the matching monotonic fencing token.
+   * Rejects stale workers whose lease expired or was preempted by a human takeover.
+   */
+  verifyFence(resource: ResourceScope, ownerKey: string, fencingToken: number): boolean {
+    const active = this.getActive(resource);
+    if (!active) return false;
+    return active.ownerKey === ownerKey && Number(active.fencingToken ?? 0) === fencingToken;
+  }
+
   /** Refreshes a lease TTL while the owner (worker or human) is actively using the resource. */
-  heartbeat(resource: ResourceScope, ownerKey: string, ttlMs?: number): boolean {
+  heartbeat(resource: ResourceScope, ownerKey: string, ttlMs?: number, fencingToken?: number): boolean {
     const active = this.getActive(resource);
     if (!active || active.ownerKey !== ownerKey) return false;
+    if (fencingToken !== undefined && Number(active.fencingToken ?? 0) !== fencingToken) return false;
     const t = this.now();
     const ttl = ttlMs ?? this.ttlFor(active.ownerKind, active.reason);
     this.store.upsertLease({
@@ -101,11 +118,12 @@ export class ResourceLeaseManager {
     return true;
   }
 
-  /** Releases a lease cleanly. If `ownerKey` is supplied, only releases if owned by that key. */
-  release(resource: ResourceScope, ownerKey?: string): boolean {
+  /** Releases a lease cleanly. If `ownerKey` (or `fencingToken`) is supplied, only releases if matching. */
+  release(resource: ResourceScope, ownerKey?: string, fencingToken?: number): boolean {
     const existing = this.store.getLease(resource);
     if (!existing || existing.releasedAt) return false;
     if (ownerKey && existing.ownerKey !== ownerKey) return false;
+    if (fencingToken !== undefined && Number(existing.fencingToken ?? 0) !== fencingToken) return false;
     this.store.upsertLease({
       ...existing,
       releasedAt: new Date(this.now()).toISOString(),
@@ -138,10 +156,12 @@ export class ResourceLeaseManager {
     return Boolean(active && active.ownerKind === "human");
   }
 
-  /** Sweeps all expired leases across every resource and returns the list of recovered resources. */
+  /** Sweeps all expired leases across every resource (legacy + dynamic account scopes) and returns recovered keys. */
   reconcileExpired(): ResourceScope[] {
     const recovered: ResourceScope[] = [];
-    for (const res of ["browser", "phone", "pc"] as const) {
+    const seen = new Set<string>(["browser", "phone", "pc"]);
+    for (const row of this.store.listLeases()) seen.add(row.resource);
+    for (const res of seen) {
       const raw = this.store.getLease(res);
       if (raw && !raw.releasedAt && Date.parse(raw.expiresAt) <= this.now()) {
         this.getActive(res);
@@ -183,14 +203,14 @@ export class ResourceLeaseManager {
   }
 
   snapshot(): {
-    active: Partial<Record<ResourceScope, ResourceLeaseRecord>>;
+    active: Partial<Record<string, ResourceLeaseRecord>>;
     all: ResourceLeaseRecord[];
   } {
     this.reconcileExpired();
-    const active: Partial<Record<ResourceScope, ResourceLeaseRecord>> = {};
-    for (const res of ["browser", "phone", "pc"] as const) {
-      const a = this.getActive(res);
-      if (a) active[res] = a;
+    const active: Partial<Record<string, ResourceLeaseRecord>> = {};
+    for (const row of this.store.listLeases()) {
+      const a = this.getActive(row.resource);
+      if (a) active[row.resource] = a;
     }
     return { active, all: this.store.listLeases() };
   }

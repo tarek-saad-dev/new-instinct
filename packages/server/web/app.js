@@ -3,7 +3,7 @@ const VIEWS = [["workforce", "مركز القيادة"], ["projects", "المش�
 const STATUS = { queued: "في الطابور", running: "شغال", waiting: "مستنيك", paused: "متوقف مؤقتًا", done: "خلص", partial_success: "خلص جزئيًا", blocked: "متوقف على شرط", failed: "فشل", cancelled: "اتلغى", interrupted: "اتقطع" };
 const WAIT = { approval: "مستني موافقتك", takeover: "محتاجك في المتصفح", phone: "محتاجك على الموبايل", pc: "محتاجك على جهازك", answer: "مستني ردك", external: "مستني خدمة خارجية" };
 const KIND_AR = { classify: "تصنيف", hot_path: "فوري ⚡", llm: "موديل AI", tool: "أداة", brain: "تفكير", guard: "حماية", error: "خطأ" };
-let S = null, view = "chat", openTask = null, rfb = null, timer = null, liveEs = null, liveTick = null, liveRuns = {}, drafts = { chat: "" };
+let S = null, view = "chat", openTask = null, activeBrowserAccount = null, rfb = null, timer = null, liveEs = null, liveTick = null, liveRuns = {}, drafts = { chat: "" };
 
 function fmtMs(ms) {
   if (ms === undefined || ms === null || Number.isNaN(ms)) return "…";
@@ -354,13 +354,32 @@ function gate(setup) {
 function frame() {
   $app.replaceChildren(h("div", { class: "shell" }, h("nav", { id: "nav", "aria-label": "الأقسام" }), h("main", {}, h("div", { class: "banners", id: "banners" }), h("section", { id: "view", class: "view" }))));
 }
-function go(v, task = null) {
-  view = v; openTask = task;
+function go(v, task = null, browserAccount = undefined) {
+  view = v;
+  openTask = task;
+  if (v === "browser") {
+    activeBrowserAccount = browserAccount === undefined ? null : (browserAccount || null);
+  }
   if (rfb) { rfb.disconnect(); rfb = null; }
   sig = {}; phoneShown = null; pcCode = null;
   document.getElementById("view").replaceChildren();
   paint();
 }
+function openIsolatedBrowser(accountId) {
+  const clean = (accountId || "").trim() || null;
+  location.hash = clean ? `#browser?account=${encodeURIComponent(clean)}` : "#browser";
+  go("browser", null, clean);
+}
+window.addEventListener("hashchange", () => {
+  const raw = location.hash.replace(/^#/, "");
+  const [name, qs] = raw.split("?");
+  if (name === "browser") {
+    const acc = new URLSearchParams(qs || "").get("account") || null;
+    if (view !== "browser" || activeBrowserAccount !== acc) go("browser", null, acc);
+  } else if (name === "library" && view !== "library") {
+    go("library");
+  }
+});
 let sig = {};
 /** Redraw a part only when its data changed, so typing and scrolling are left alone. */
 function when_changed(name, data, draw) {
@@ -930,31 +949,103 @@ async function taskView(root) {
 
 async function browserView(root) {
   root.className = "view";
-  if (root.dataset.view !== "browser" || !root.firstChild) {
-    root.dataset.view = "browser";
-    root.replaceChildren(h("div", { class: "browser" }, h("div", { class: "row", id: "bar" }), h("div", { class: "screen", id: "screen" }), h("p", { class: "hint" }, "اللي تكتبه وإنت ماسك المتصفح مابيشوفهوش الوكيل. تسجيل الدخول بيفضل محفوظ للمرات الجاية.")));
+  const wantKey = `browser:${activeBrowserAccount || "default"}`;
+  if (root.dataset.view !== wantKey || !root.firstChild) {
+    root.dataset.view = wantKey;
+    root.replaceChildren(
+      h("div", { class: "browser" },
+        h("div", { id: "iso-banner" }),
+        h("div", { class: "row", id: "bar" }),
+        h("div", { class: "screen", id: "screen" }),
+        h("p", { class: "hint" }, "اللي تكتبه وإنت ماسك المتصفح مابيشوفهوش الوكيل. تسجيل الدخول وملفات التحميل محفوظين ومعزولين لكل حساب.")));
     connect();
   }
-  const d = S.desktop, mine = d?.mode === "human";
-  when_changed("bar", d, () => {
-    document.getElementById("screen").classList.toggle("mine", mine);
+  const d = S.desktop, mine = activeBrowserAccount ? (browserView._accMode === "human") : (d?.mode === "human");
+  const accInfo = browserView._accInfo;
+  when_changed("bar", [d, activeBrowserAccount, browserView._accMode, accInfo], () => {
+    const screenEl = document.getElementById("screen");
+    if (screenEl) screenEl.classList.toggle("mine", mine);
     if (rfb) rfb.viewOnly = !mine;
-    document.getElementById("bar").replaceChildren(...(!d?.online ? [h("p", {}, "المتصفح مش شغال دلوقتي.")]
-      : mine ? [h("div", { class: "space" }, h("strong", {}, "المتصفح معاك. "), h("bdi", {}, d.reason || "")), h("button", { class: "main", onclick: act(() => api("desktop/release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), d.reason ? h("button", { onclick: act(() => api("desktop/release", { success: false })) }, "ماينفعش") : ""]
-      : [h("div", { class: "space" }, d.holder ? "الوكيل شغال على المتصفح." : "المتصفح فاضي."), h("button", { onclick: act(() => api("desktop/take", {})) }, "امسك المتصفح")]));
+    const bannerEl = document.getElementById("iso-banner");
+    if (bannerEl) {
+      if (accInfo && !accInfo.isLegacyShared) {
+        bannerEl.replaceChildren(
+          h("div", { style: "padding:8px 12px;margin-bottom:6px;border-radius:8px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.45);display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px" },
+            h("strong", {}, `🔒 جلسة معزولة: ${accInfo.displayNameAr || accInfo.displayName}`),
+            h("span", { class: "chip", dir: "ltr" }, accInfo.id),
+            accInfo.maskedEmail && h("span", { class: "chip prov", dir: "ltr" }, accInfo.maskedEmail),
+            accInfo.cdpPort && h("span", { class: "chip", dir: "ltr" }, `CDP:${accInfo.cdpPort}`),
+            accInfo.vncPort && h("span", { class: "chip", dir: "ltr" }, `VNC:${accInfo.vncPort}`),
+            accInfo.downloadDir && h("span", { class: "hint", dir: "ltr", style: "margin:0" }, `↓ ${accInfo.downloadDir}`),
+            h("span", { class: "space" }),
+            h("button", { class: "quiet", onclick: () => { wfTab = "connections"; go("workforce"); } }, "↩ مركز الأدوات"),
+            h("button", {
+              class: "quiet bad",
+              onclick: act(async () => {
+                await api(`workforce/accounts/${encodeURIComponent(accInfo.id)}/runtime/stop`, {});
+                toast("تم إيقاف Runtime المعزول وحفظ الجلسة ✅");
+                wfTab = "connections";
+                go("workforce");
+              }),
+            }, "⏹️ إيقاف Runtime")));
+      } else if (activeBrowserAccount) {
+        bannerEl.replaceChildren(
+          h("div", { style: "padding:6px 12px;margin-bottom:6px;border-radius:8px;background:var(--soft);display:flex;gap:8px;align-items:center;font-size:12px" },
+            h("span", {}, `🌐 الحساب: ${activeBrowserAccount} (جلسة Chrome محفوظة)`),
+            h("span", { class: "space" }),
+            h("button", { class: "quiet", onclick: () => { wfTab = "connections"; go("workforce"); } }, "↩ مركز الأدوات")));
+      } else {
+        bannerEl.replaceChildren();
+      }
+    }
+    const barEl = document.getElementById("bar");
+    if (!barEl) return;
+    if (activeBrowserAccount && accInfo && !accInfo.isLegacyShared) {
+      barEl.replaceChildren(
+        mine
+          ? [h("div", { class: "space" }, h("strong", {}, "الجلسة المعزولة معاك. "), h("bdi", {}, accInfo.displayNameAr || accInfo.id)),
+             h("button", { class: "main", onclick: act(async () => {
+               await api(`workforce/connections/${encodeURIComponent(accInfo.id)}/login/complete`, {});
+               await api("desktop/release", { accountId: accInfo.id, success: true });
+               browserView._accMode = "agent";
+               toast("تم حفظ حالة الحساب وإرجاع التحكم للوكيل ✅");
+               sig = {};
+             }) }, "✅ تم تسجيل الدخول — خلصت، كمّل"),
+             h("button", { onclick: act(async () => {
+               await api("desktop/release", { accountId: accInfo.id, success: false });
+               browserView._accMode = "agent";
+               sig = {};
+             }) }, "رجع للوكيل")]
+          : [h("div", { class: "space" }, `الحالة: ${accInfo.runtimeState || "running"}`),
+             h("button", { class: "main", onclick: act(async () => {
+               await api("desktop/take", { accountId: accInfo.id });
+               browserView._accMode = "human";
+               sig = {};
+             }) }, "امسك المتصفح")]);
+    } else {
+      barEl.replaceChildren(...(!d?.online ? [h("p", {}, "المتصفح مش شغال دلوقتي.")]
+        : mine ? [h("div", { class: "space" }, h("strong", {}, "المتصفح معاك. "), h("bdi", {}, d.reason || "")), h("button", { class: "main", onclick: act(() => api("desktop/release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), d.reason ? h("button", { onclick: act(() => api("desktop/release", { success: false })) }, "ماينفعش") : ""]
+        : [h("div", { class: "space" }, d.holder ? "الوكيل شغال على المتصفح." : "المتصفح فاضي."), h("button", { onclick: act(() => api("desktop/take", {})) }, "امسك المتصفح")]));
+    }
   });
 }
 async function connect() {
   const { default: RFB } = await import("/novnc/core/rfb.js");
-  const { password } = await api("desktop");
+  const reqAcc = activeBrowserAccount;
+  const info = await api(reqAcc ? `desktop?account=${encodeURIComponent(reqAcc)}` : "desktop");
+  browserView._accInfo = info.account || null;
+  browserView._accMode = info.account?.mode || null;
+  sig = {};
   const el = document.getElementById("screen");
-  if (!el || view !== "browser") return;
-  rfb = new RFB(el, `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/vnc`, { credentials: { password }, shared: true });
+  if (!el || view !== "browser" || activeBrowserAccount !== reqAcc) return;
+  const wsPath = reqAcc ? `/vnc?account=${encodeURIComponent(reqAcc)}` : "/vnc";
+  rfb = new RFB(el, `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${wsPath}`, { credentials: { password: info.password }, shared: true });
   rfb.scaleViewport = true;
-  rfb.viewOnly = S.desktop?.mode !== "human";
+  rfb.viewOnly = reqAcc ? (info.account?.mode !== "human") : (S.desktop?.mode !== "human");
   rfb.background = "#1b1f1d";
   const mine = rfb;
-  rfb.addEventListener("disconnect", () => { if (rfb === mine && view === "browser") { rfb = null; setTimeout(() => view === "browser" && !rfb && connect(), 2000); } });
+  rfb.addEventListener("disconnect", () => { if (rfb === mine && view === "browser" && activeBrowserAccount === reqAcc) { rfb = null; setTimeout(() => view === "browser" && activeBrowserAccount === reqAcc && !rfb && connect(), 2000); } });
+  paint();
 }
 
 /* ---------- the owner's computer ---------- */
@@ -1334,11 +1425,96 @@ function workforceView(root) {
       } else if (wfTab === "connections") {
         const data = await api("workforce/connections");
         const conns = data.connections || [];
+        const providers = data.providers || [];
+        const bp = data.browserPool || {};
         const wc = data.workerCli || {};
         const pol = data.policy || { mode: "subscription_only" };
         const adm = data.admission || {};
         const loginModalHost = h("div", { id: "wf-login-modal-host" });
+        const formModalHost = h("div", { id: "wf-account-form-host" });
         let loginPollTimer = null;
+
+        const parseCsvList = (v) => String(v || "").split(",").map((s) => s.trim()).filter(Boolean);
+
+        const openAddAccountForm = () => {
+          const multiProviders = providers.filter((p) => p.supportsMultiAccount);
+          const provSel = h("select", { style: "width:auto" },
+            ...multiProviders.map((p) => h("option", { value: p.id }, `${p.nameAr} (${p.runtimeKind})`)));
+          const nameIn = h("input", { placeholder: "اسم الحساب (مثال: Muse Account 4)", required: true, style: "flex:1;min-width:180px" });
+          const hintIn = h("input", { placeholder: "البريد / تلميح الحساب (اختياري)", dir: "ltr", style: "flex:1;min-width:180px" });
+          const urlIn = h("input", { placeholder: "رابط البداية (اختياري، مثال: https://muse.ai)", dir: "ltr", style: "flex:1;min-width:200px" });
+          const bizIn = h("input", { placeholder: "الشركات المسموحة (comma-separated، فارغ = الكل)", dir: "ltr", style: "flex:1;min-width:160px" });
+          const projIn = h("input", { placeholder: "المشاريع المسموحة (اختياري)", dir: "ltr", style: "flex:1;min-width:160px" });
+          const empIn = h("input", { placeholder: "الموظفين المسموحين (اختياري)", dir: "ltr", style: "flex:1;min-width:160px" });
+          formModalHost.replaceChildren(
+            h("form", {
+              class: "panel",
+              style: "border:2px solid var(--accent);margin-bottom:14px;display:flex;flex-direction:column;gap:8px",
+              onsubmit: act(async (e) => {
+                e.preventDefault();
+                await api("workforce/accounts", {
+                  providerId: provSel.value,
+                  displayName: nameIn.value,
+                  displayNameAr: nameIn.value,
+                  accountHint: hintIn.value,
+                  targetUrl: urlIn.value || undefined,
+                  businessIds: parseCsvList(bizIn.value),
+                  projectIds: parseCsvList(projIn.value),
+                  employeeIds: parseCsvList(empIn.value),
+                });
+                formModalHost.replaceChildren();
+                toast("✅ تم إنشاء الحساب المعزول بنجاح بدون تعديل الكود!");
+                await loadTab();
+              }),
+            },
+            h("div", { class: "row", style: "gap:8px;align-items:center" },
+              h("strong", {}, "➕ إضافة حساب معزول جديد"),
+              h("span", { class: "space" }),
+              h("button", { type: "button", class: "quiet", onclick: () => formModalHost.replaceChildren() }, "إغلاق")),
+            h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" }, provSel, nameIn, hintIn),
+            h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" }, urlIn),
+            h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" }, bizIn, projIn, empIn),
+            h("div", { class: "row", style: "gap:8px" },
+              h("button", { class: "main", type: "submit" }, "💾 إنشاء الحساب المعزول"),
+              h("span", { class: "hint", style: "margin:0" }, "سيحصل الحساب تلقائياً على مجلد Cookies/Storage/Downloads أو HOME مستقل تماماً."))));
+        };
+
+        const openEditAccountForm = (c) => {
+          const nameIn = h("input", { value: c.nameAr || c.name || "", required: true, style: "flex:1;min-width:180px" });
+          const hintIn = h("input", { value: c.accountHint || "", placeholder: "البريد / تلميح الحساب", dir: "ltr", style: "flex:1;min-width:180px" });
+          const bizIn = h("input", { value: (c.businessIds || []).join(", "), placeholder: "business IDs", dir: "ltr", style: "flex:1;min-width:150px" });
+          const projIn = h("input", { value: (c.projectIds || []).join(", "), placeholder: "project IDs", dir: "ltr", style: "flex:1;min-width:150px" });
+          const empIn = h("input", { value: (c.employeeIds || []).join(", "), placeholder: "employee IDs", dir: "ltr", style: "flex:1;min-width:150px" });
+          const enChk = h("input", { type: "checkbox", checked: c.isEnabled !== false });
+          formModalHost.replaceChildren(
+            h("form", {
+              class: "panel",
+              style: "border:2px solid var(--accent);margin-bottom:14px;display:flex;flex-direction:column;gap:8px",
+              onsubmit: act(async (e) => {
+                e.preventDefault();
+                await api(`workforce/accounts/${encodeURIComponent(c.id)}/update`, {
+                  displayName: nameIn.value,
+                  displayNameAr: nameIn.value,
+                  accountHint: hintIn.value,
+                  isEnabled: enChk.checked,
+                  businessIds: parseCsvList(bizIn.value),
+                  projectIds: parseCsvList(projIn.value),
+                  employeeIds: parseCsvList(empIn.value),
+                });
+                formModalHost.replaceChildren();
+                toast("✅ تم تحديث إعدادات وصلاحيات الحساب");
+                await loadTab();
+              }),
+            },
+            h("div", { class: "row", style: "gap:8px;align-items:center" },
+              h("strong", {}, `⚙️ تعديل صلاحيات: ${c.nameAr} (${c.id})`),
+              h("span", { class: "space" }),
+              h("button", { type: "button", class: "quiet", onclick: () => formModalHost.replaceChildren() }, "إغلاق")),
+            h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" }, nameIn, hintIn, h("label", { style: "display:flex;gap:6px;align-items:center" }, enChk, "مفعّل")),
+            h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" }, bizIn, projIn, empIn),
+            h("div", { class: "row", style: "gap:8px" },
+              h("button", { class: "main", type: "submit" }, "💾 حفظ التعديلات"))));
+        };
 
         const closeLoginModal = async (cancelId) => {
           if (loginPollTimer) { clearInterval(loginPollTimer); loginPollTimer = null; }
@@ -1500,15 +1676,26 @@ function workforceView(root) {
 
         const renderCard = (c) => {
           const verifyBox = h("div", { class: "hint", style: "margin-top:4px", dir: "ltr" }, c.lastVerifiedPreview ? `✓ ${c.lastVerifiedPreview.slice(0, 90)}` : "");
-          return h("div", { class: "panel", style: "margin:0;display:flex;flex-direction:column;gap:6px" },
+          const hasScopes = (c.businessIds?.length || 0) + (c.projectIds?.length || 0) + (c.employeeIds?.length || 0) > 0;
+          return h("div", { class: "panel", style: `margin:0;display:flex;flex-direction:column;gap:6px${c.isEnabled === false ? ";opacity:.6" : ""}` },
             h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
               h("strong", {}, c.nameAr),
               h("span", { class: "space" }),
               h("span", { class: `tag ${stateCls(c.state)}`, dir: "ltr" }, c.state)),
-            h("div", { class: "row", style: "gap:6px;flex-wrap:wrap;font-size:12px" },
-              c.installedVersion && h("span", { class: "chip", dir: "ltr" }, `v: ${c.installedVersion}`),
+            h("div", { class: "row", style: "gap:4px;flex-wrap:wrap;font-size:11px" },
+              h("span", { class: "chip", dir: "ltr" }, c.id),
+              c.layer === "browser" && h("span", { class: `chip ${c.isLegacyShared ? "hot" : "ok"}`, dir: "ltr" }, c.isLegacyShared ? "Legacy Shared" : "🔒 Isolated"),
+              c.runtimeState && h("span", { class: `chip ${c.runtimeState === "running" ? "ok" : ""}`, dir: "ltr" }, c.runtimeState),
+              c.installedVersion && h("span", { class: "chip", dir: "ltr" }, c.installedVersion),
               c.accountLabel && h("span", { class: "chip prov", dir: "ltr" }, c.accountLabel),
-              h("span", { class: "chip", dir: "ltr" }, c.authMethod)),
+              c.ramMb > 0 && h("span", { class: "chip", dir: "ltr" }, `${c.ramMb} MB`),
+              c.queueLen > 0 && h("span", { class: "chip hot", dir: "ltr" }, `queue: ${c.queueLen}`),
+              c.isEnabled === false && h("span", { class: "chip hot" }, "معطّل")),
+            c.currentEmployeeId && h("div", { class: "hint", style: "margin:0;font-size:11px", dir: "ltr" }, `Active: ${c.currentEmployeeId}${c.currentTaskId ? ` / ${c.currentTaskId}` : ""}`),
+            hasScopes && h("div", { class: "hint", style: "margin:0;font-size:11px", dir: "ltr" },
+              `Scope: ${[c.businessIds?.length ? `biz:${c.businessIds.join("/")}` : "", c.projectIds?.length ? `proj:${c.projectIds.join("/")}` : "", c.employeeIds?.length ? `emp:${c.employeeIds.join("/")}` : ""].filter(Boolean).join(" · ")}`),
+            c.profileDir && !c.isLegacyShared && h("div", { class: "hint", style: "margin:0;font-size:10px", dir: "ltr" }, `dir: ${c.profileDir} · dl: ${c.downloadDir || "-"}`),
+            c.authHomeDir && c.layer === "cli" && h("div", { class: "hint", style: "margin:0;font-size:10px", dir: "ltr" }, `HOME: ${c.authHomeDir}`),
             c.signInGuidance && h("div", { class: "hint", style: "margin:0;font-size:12px" }, c.signInGuidance),
             verifyBox,
             h("div", { class: "row", style: "gap:6px;margin-top:auto;padding-top:6px;flex-wrap:wrap" },
@@ -1518,33 +1705,42 @@ function workforceView(root) {
                 h("button", {
                   class: "main",
                   onclick: act(async () => {
-                    await api(`workforce/connections/${c.id}/login/start`, {});
-                    toast(`تم فتح ${c.targetUrl || c.nameAr} في المتصفح (noVNC)`);
-                    location.hash = "#browser";
+                    const r = await api(`workforce/connections/${encodeURIComponent(c.id)}/login/start`, {});
+                    if (!r.ok) { toast(`⚠️ ${r.error || "تعذر تشغيل الجلسة"}`); return; }
+                    toast(`تم فتح جلسة ${c.nameAr} ${r.isolated ? "(معزولة بالكامل 🔒)" : ""}`);
+                    openIsolatedBrowser(c.isLegacyShared ? null : c.id);
                   }),
                 }, "🌐 فتح المتصفح (noVNC)"),
+                !c.isLegacyShared && c.runtimeState === "running" && h("button", {
+                  class: "quiet",
+                  onclick: act(async () => {
+                    await api(`workforce/accounts/${encodeURIComponent(c.id)}/runtime/stop`, {});
+                    toast(`تم إيقاف Runtime لـ ${c.nameAr} (الجلسة محفوظة)`);
+                    await loadTab();
+                  }),
+                }, "⏹️ إيقاف"),
                 c.state !== "AUTHENTICATED" && h("button", {
                   onclick: act(async () => {
-                    await api(`workforce/connections/${c.id}/login/complete`, {});
+                    await api(`workforce/connections/${encodeURIComponent(c.id)}/login/complete`, {});
                     toast(`تم حفظ حالة تسجيل الدخول لـ ${c.nameAr} ✅`);
                     await loadTab();
                   }),
-                }, "✅ تم تسجيل الدخول — حفظ"),
+                }, "✅ تم تسجيل الدخول"),
               ],
               c.layer === "desktop" && h("button", {
                 class: "main",
                 onclick: act(async () => {
-                  await api(`workforce/connections/${c.id}/login/start`, {});
+                  await api(`workforce/connections/${encodeURIComponent(c.id)}/login/start`, {});
                   toast("تم تشغيل سطح المكتب الافتراضي (Layer 3)");
-                  location.hash = "#browser";
+                  openIsolatedBrowser(null);
                 }),
               }, "🖥️ تشغيل سطح المكتب (noVNC)"),
-              c.layer === "oauth" && h("button", { onclick: () => { location.hash = "#library"; } }, "⚙️ إدارة OAuth"),
+              c.layer === "oauth" && h("button", { onclick: () => { location.hash = "#library"; go("library"); } }, "⚙️ إدارة OAuth"),
               c.state !== "NOT_INSTALLED" && c.state !== "UNSUPPORTED" && h("button", {
                 class: "quiet",
                 onclick: act(async () => {
                   verifyBox.textContent = "⏳ جاري الاختبار الحي…";
-                  const r = await api(`workforce/connections/${c.id}/verify`, {});
+                  const r = await api(`workforce/connections/${encodeURIComponent(c.id)}/verify`, {});
                   if (r.ok) {
                     verifyBox.textContent = `✅ Verified (${r.job?.durationMs ?? 0}ms): ${(r.job?.outputText || r.note || "OK").slice(0, 100)}`;
                     toast(`✅ ${c.nameAr} اجتاز الاختبار الحي!`);
@@ -1553,7 +1749,16 @@ function workforceView(root) {
                     verifyBox.textContent = `⚠️ ${r.job?.stderrExcerpt || r.note || "غير جاهز بعد"}`;
                   }
                 }),
-              }, "🧪 اختبار حي (Verify)")));
+              }, "🧪 Verify"),
+              h("button", { class: "quiet", onclick: () => openEditAccountForm(c) }, "⚙️ صلاحيات"),
+              !c.isDefault && h("button", {
+                class: "quiet bad",
+                onclick: () => confirm(`حذف الحساب "${c.nameAr}" (${c.id})؟`) && act(async () => {
+                  const del = await api(`workforce/accounts/${encodeURIComponent(c.id)}/delete`, {});
+                  if (!del.deleted) toast(`⚠️ ${del.error || "تعذر الحذف"}`);
+                  else { toast("تم حذف الحساب"); await loadTab(); }
+                })(),
+              }, "🗑️")));
         };
 
         const cliGroup = conns.filter((c) => c.layer === "cli");
@@ -1563,27 +1768,29 @@ function workforceView(root) {
         body.replaceChildren(
           h("div", { class: "panel" },
             h("div", { class: "row", style: "gap:8px;flex-wrap:wrap;align-items:center" },
-              h("h3", { style: "margin:0" }, "🔑 مركز الأدوات والاشتراكات (Connections & Subscriptions Hub)"),
+              h("h3", { style: "margin:0" }, "🔑 مركز الأدوات والاشتراكات (Multi-Account Hub)"),
               h("span", { class: `chip ${wc.connected ? "ok" : "hot"}`, dir: "ltr" }, wc.connected ? `🟢 worker-cli متصل` : `🔴 worker-cli غير متصل`),
+              h("span", { class: "chip", dir: "ltr" }, `Browser Pool: ${bp.activeDynamicRuntimes ?? 0}/${bp.maxDynamicRuntimes ?? 2} active`),
               adm.pressure && h("span", { class: "chip", dir: "ltr" }, `RAM: ${adm.pressure.ramUsedPct}% (${adm.pressure.freeRamMb} MB free) · Load: ${adm.pressure.cpuLoad1m}/${adm.pressure.cpuCount}`),
               h("span", { class: "space" }),
               modeSel,
+              h("button", { class: "main", onclick: openAddAccountForm }, "+ إضافة حساب جديد"),
               h("button", {
-                class: "main",
                 onclick: act(async () => {
                   toast("جاري فحص كل الأدوات المصدّقة حياً…");
                   const r = await api("workforce/connections/verify-all", {});
                   toast(`اكتمل الفحص الحي: ${r.verifiedCount || 0} أدوات موثّقة ✅`);
                   await loadTab();
                 }),
-              }, "⚡ فحص كل الأدوات (Verify All)"))),
+              }, "⚡ Verify All"))),
+          formModalHost,
           loginModalHost,
           h("h3", { style: "margin:14px 0 8px" }, `⚡ محركات CLI السريعة (${cliGroup.filter((c) => c.state === "AUTHENTICATED" || c.state === "EXECUTION_VERIFIED").length}/${cliGroup.length} مربوط)`),
-          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:10px" }, cliGroup.map(renderCard)),
+          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px" }, cliGroup.map(renderCard)),
           h("h3", { style: "margin:18px 0 8px" }, `🌐 حسابات المتصفح المعزولة — noVNC (${browserGroup.filter((c) => c.state === "AUTHENTICATED").length}/${browserGroup.length} جاهز)`),
-          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:10px" }, browserGroup.map(renderCard)),
+          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px" }, browserGroup.map(renderCard)),
           h("h3", { style: "margin:18px 0 8px" }, "🖥️ برامج سطح المكتب والتخزين السحابي"),
-          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:10px" }, desktopOauthGroup.map(renderCard)));
+          h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px" }, desktopOauthGroup.map(renderCard)));
       } else if (wfTab === "employees") {
         const { employees = [], templates = [] } = await api("workforce/employees");
         const tplSel = h("select", { style: "width:auto" }, ...templates.map((t) => h("option", { value: t.id }, `${t.avatar} ${t.jobTitleAr} (${t.departmentId})`)));
