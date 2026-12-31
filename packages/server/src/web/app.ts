@@ -2228,26 +2228,25 @@ export function createWebApp(deps: WebDeps) {
             const allAccounts = multiAccounts.listAccounts({ includeDisabled: true });
             const connections = allAccounts.map((a) => {
               if (a.runtimeKind === "desktop") {
-                const isRunning = vd.status === "running" && (
-                  (a.id === "cursor" && vd.activeApp === "cursor") ||
-                  (a.id === "antigravity-gui" && vd.activeApp === "antigravity")
-                );
+                const pcStat = pc.status();
+                const isPcOnline = Boolean(pcStat.paired && pcStat.online);
                 return {
                   id: a.id,
                   providerId: a.providerId,
                   name: a.displayName,
                   nameAr: a.displayNameAr,
                   layer: "desktop" as const,
-                  state: isRunning ? "AUTHENTICATED" : "NEEDS_LOGIN",
-                  runtimeState: isRunning ? "running" : "stopped",
-                  installedVersion: isRunning ? `Virtual Desktop (${vd.display})` : "On-Demand",
-                  accountLabel: "On-Demand GUI / Local Bridge",
-                  lastVerifiedAt: vd.startedAt,
+                  // NEVER report AUTHENTICATED from an in-memory placeholder flag — only real paired PC Bridge!
+                  state: isPcOnline ? "AUTHENTICATED" : "NEEDS_LOGIN",
+                  runtimeState: isPcOnline ? "running" : "stopped",
+                  installedVersion: isPcOnline ? `PC Bridge (${pcStat.name || "Connected"})` : "Local PC Bridge",
+                  accountLabel: isPcOnline ? `جهازك متصل (${pcStat.name || "PC"})` : "غير مربوط بجهازك بعد",
+                  lastVerifiedAt: null,
                   lastVerifiedPreview: "",
                   authMethod: "desktop_novnc" as const,
-                  novncPath: vd.novncPath,
-                  signInGuidance: a.signInGuidance,
-                  lastError: vd.status === "unavailable" ? vd.note : "",
+                  novncPath: "/#pc",
+                  signInGuidance: "اربط برنامج Instinct Desktop على جهازك عشان الوكيل يشتغل على Cursor و Antigravity مباشرة.",
+                  lastError: "",
                   isEnabled: a.isEnabled,
                   isDefault: a.isDefault,
                   isLegacyShared: false,
@@ -2255,7 +2254,7 @@ export function createWebApp(deps: WebDeps) {
                   projectIds: a.projectIds,
                   employeeIds: a.employeeIds,
                   queueLen: a.queueLen,
-                  ramMb: a.ramMb,
+                  ramMb: 0,
                 };
               }
               if (a.runtimeKind === "oauth" && a.providerId === "google_drive") {
@@ -2693,8 +2692,14 @@ export function createWebApp(deps: WebDeps) {
             if (id && action === "login" && subAction === "start") {
               const cliTarget = resolveCliAccount(id);
               if (cliTarget) {
-                const login = await nativeCliRuntime.startLogin(cliTarget.workerId, cliTarget.accountId);
-                return json(res, login.status === "failed" ? 400 : 200, { ok: login.status !== "failed", layer: "cli", login });
+                const provider = str(body.provider) || undefined;
+                const login = await nativeCliRuntime.startLogin(cliTarget.workerId, cliTarget.accountId, provider);
+                return json(res, login.status === "failed" ? 400 : 200, {
+                  ok: login.status !== "failed",
+                  error: login.status === "failed" ? login.error : undefined,
+                  layer: "cli",
+                  login,
+                });
               }
               const acc = multiAccounts.getAccount(id);
               if (acc && acc.runtimeKind === "browser") {
@@ -2756,12 +2761,13 @@ export function createWebApp(deps: WebDeps) {
                 });
               }
               if (id === "cursor" || id === "antigravity-gui") {
-                const vd = vpsWorkers.requestVirtualDesktopStart(id === "cursor" ? "cursor" : "antigravity");
-                return json(res, vd.status === "unavailable" ? 503 : 200, {
-                  ok: vd.status === "running",
+                const pcStat = pc.status();
+                const isPcOnline = Boolean(pcStat.paired && pcStat.online);
+                return json(res, 200, {
+                  ok: true,
                   layer: "desktop",
-                  desktop: vd,
-                  novncUrl: vd.novncPath,
+                  paired: isPcOnline,
+                  novncUrl: "/#pc",
                 });
               }
               return json(res, 404, { error: "connection not found" });

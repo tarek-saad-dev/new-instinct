@@ -901,8 +901,8 @@ export class NativeCliWorkerRuntime {
     }
   }
 
-  /** W15.2 / W15.3: Starts official interactive CLI login (device-auth / OAuth URL) via worker-cli sidecar (account-isolated). */
-  async startLogin(workerId: NativeCliWorkerId, accountId = "default"): Promise<CliLoginStatus> {
+  /** W15.2 / W15.3 / W15.5: Starts official interactive CLI login (device-auth / OAuth URL) via worker-cli sidecar (account-isolated). */
+  async startLogin(workerId: NativeCliWorkerId, accountId = "default", provider?: string): Promise<CliLoginStatus> {
     if (!this.sidecarUrl) {
       return {
         workerId,
@@ -919,8 +919,8 @@ export class NativeCliWorkerRuntime {
         "content-type": "application/json",
         ...(this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {}),
       },
-      body: JSON.stringify({ accountId: accountId || "default" }),
-      signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({ accountId: accountId || "default", ...(provider ? { provider } : {}) }),
+      signal: AbortSignal.timeout(20_000),
     });
     const data = (await res.json()) as { ok?: boolean; login?: CliLoginStatus; error?: string };
     if (!res.ok || !data.login) {
@@ -973,7 +973,7 @@ export class NativeCliWorkerRuntime {
         ...(this.sidecarToken ? { "x-worker-token": this.sidecarToken } : {}),
       },
       body: JSON.stringify({ code: clean, accountId: accountId || "default" }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(20_000),
     });
     const data = (await res.json()) as { ok?: boolean; login?: CliLoginStatus; error?: string };
     return {

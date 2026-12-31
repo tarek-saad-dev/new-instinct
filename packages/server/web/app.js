@@ -1618,20 +1618,21 @@ function workforceView(root) {
           loginModalHost.replaceChildren();
         };
 
-        const openCliLoginModal = async (item) => {
+        const openCliLoginModal = async (item, selectedProvider = "") => {
           await closeLoginModal();
           const statusTag = h("span", { class: "tag running" }, "جاري التحضير…");
           const msgBox = h("div");
+          const providerBox = h("div");
           const stepsBox = h("div");
           const codeFormWrap = h("div", { class: "cli-step", style: "display:none" });
           const codeInput = h("input", {
             type: "password",
             autocomplete: "off",
             spellcheck: "false",
-            placeholder: "الصق كود التفويض هنا…",
+            placeholder: "الصق الكود أو رابط localhost هنا…",
             dir: "ltr",
           });
-          const codeSubmitBtn = h("button", { class: "main", type: "submit" }, "✅ تأكيد وربط الحساب");
+          const codeSubmitBtn = h("button", { class: "main", type: "submit" }, "✅ تأكيد وربط");
           const pasteBtn = h("button", {
             type: "button",
             onclick: async () => {
@@ -1639,10 +1640,10 @@ function workforceView(root) {
                 const clip = (await navigator.clipboard.readText()).trim();
                 if (!clip) { toast("الحافظة فاضية"); return; }
                 codeInput.value = clip;
-                toast("تم لصق الكود — اضغط تأكيد ✅");
+                toast("تم اللصق — اضغط تأكيد وربط ✅");
               } catch {
                 codeInput.focus();
-                toast("اضغط Ctrl+V للصق الكود");
+                toast("اضغط Ctrl+V للصق");
               }
             },
           }, "📋 لصق");
@@ -1665,20 +1666,36 @@ function workforceView(root) {
                   setTimeout(() => loadTab(), 800);
                 }
               } catch (err) {
-                toast(`⚠️ ${err.message || String(err)}`);
+                const msg = err.data?.error || err.message || String(err);
+                toast(`⚠️ ${msg}`);
+                if (err.data?.login) updateModal(err.data.login);
               } finally {
                 codeSubmitBtn.disabled = false;
-                codeSubmitBtn.textContent = "✅ تأكيد وربط الحساب";
+                codeSubmitBtn.textContent = "✅ تأكيد وربط";
               }
             },
           }, codeInput, pasteBtn, codeSubmitBtn);
           codeFormWrap.append(
-            h("div", { class: "cli-step-head" }, h("span", { class: "cli-step-num" }, "2"), "الصق كود التفويض من الصفحة الرسمية واضغط تأكيد"),
+            h("div", { class: "cli-step-head" }, h("span", { class: "cli-step-num" }, "2"), "الصق الكود (أو رابط صفحة localhost الكامل لو ظهرلك خطأ)"),
             codeForm);
 
           const outputBox = h("div");
-          const retryBtn = h("button", { class: "quiet", style: "display:none", onclick: () => openCliLoginModal(item) }, "🔄 إعادة المحاولة");
+          const retryBtn = h("button", { class: "quiet", style: "display:none", onclick: () => openCliLoginModal(item, selectedProvider) }, "🔄 إعادة المحاولة");
           const closeBtn = h("button", { class: "quiet", onclick: () => closeLoginModal(item.id) }, "إغلاق");
+
+          // Quick 1-click provider picker for OpenCode (avoids interactive terminal menu!)
+          if (item.providerId === "opencode" || item.id === "opencode") {
+            const choices = [["opencode", "OpenCode"], ["openai", "OpenAI"], ["google", "Google"], ["anthropic", "Anthropic"]];
+            providerBox.replaceChildren(
+              h("div", { class: "row", style: "gap:6px;margin-top:8px;flex-wrap:wrap;align-items:center" },
+                h("span", { class: "hint", style: "margin:0;font-size:12.5px" }, "المزوّد:"),
+                ...choices.map(([val, lbl]) =>
+                  h("button", {
+                    type: "button",
+                    class: `btn-sm ${(selectedProvider || "opencode") === val ? "main" : ""}`,
+                    onclick: () => openCliLoginModal(item, val),
+                  }, lbl))));
+          }
 
           loginModalHost.replaceChildren(
             h("div", { class: "panel", style: "border:2px solid var(--brand);background:var(--card);margin-bottom:14px" },
@@ -1688,6 +1705,7 @@ function workforceView(root) {
                 h("span", { class: "space" }),
                 retryBtn,
                 closeBtn),
+              providerBox,
               msgBox,
               stepsBox,
               codeFormWrap,
@@ -1705,7 +1723,7 @@ function workforceView(root) {
             msgBox.replaceChildren(
               done ? h("p", { style: "color:var(--ok);font-weight:700;margin:10px 0 4px" }, `🎉 تم ربط ${item.nameAr} بنجاح${st.accountLabel ? ` (${st.accountLabel})` : ""}!`) : "",
               st.error ? h("p", { style: "color:var(--bad);margin:8px 0" }, `⚠️ ${st.error}`) : "",
-              !st.verificationUrl && !done && !failed ? h("p", { class: "hint", style: "margin:10px 0 0" }, "⏳ لحظة واحدة… بنجهّزلك رابط الدخول الرسمي.") : "",
+              !st.verificationUrl && !done && !failed ? h("p", { class: "hint", style: "margin:10px 0 0" }, "⏳ لحظة واحدة… بنجهّزلك رابط الدخول الرسمي تلقائياً.") : "",
               st.codeSubmitted && !done && !failed ? h("p", { class: "hint", style: "margin:10px 0 0" }, "⏳ جاري تأكيد الكود مع السيرفر…") : "");
 
             if (!done && st.verificationUrl && st.deviceCode) {
@@ -1726,7 +1744,7 @@ function workforceView(root) {
             } else if (!done && st.verificationUrl) {
               stepsBox.replaceChildren(
                 h("div", { class: "cli-step" },
-                  h("div", { class: "cli-step-head" }, h("span", { class: "cli-step-num" }, "1"), "افتح صفحة الدخول الرسمية وانسخ الكود اللي هيظهرلك"),
+                  h("div", { class: "cli-step-head" }, h("span", { class: "cli-step-num" }, "1"), "افتح صفحة الدخول الرسمية وكمّل تسجيل الدخول"),
                   h("div", { class: "row", style: "gap:8px" },
                     h("a", {
                       href: st.verificationUrl,
@@ -1740,7 +1758,8 @@ function workforceView(root) {
               stepsBox.replaceChildren();
             }
 
-            const showCodePaste = Boolean(!st.deviceCode && (st.acceptsCodeInput || item.authMethod === "oauth_url") && st.status === "waiting_for_user" && !done && !failed);
+            // Show Step 2 ONLY once the real auth URL is ready (never prematurely while loading!)
+            const showCodePaste = Boolean(!st.deviceCode && st.verificationUrl && (st.acceptsCodeInput || item.authMethod === "oauth_url") && st.status === "waiting_for_user" && !done && !failed);
             codeFormWrap.style.display = showCodePaste ? "" : "none";
 
             outputBox.replaceChildren(
@@ -1753,7 +1772,8 @@ function workforceView(root) {
 
           updateModal({ status: "starting", verificationUrl: "", deviceCode: "", acceptsCodeInput: item.authMethod === "oauth_url", recentOutput: "", error: "" });
           try {
-            const res = await api(`workforce/connections/${item.id}/login/start`, {});
+            const payload = selectedProvider ? { provider: selectedProvider } : {};
+            const res = await api(`workforce/connections/${item.id}/login/start`, payload);
             const st = res.login || { status: "failed", error: res.error || "تعذر بدء تسجيل الدخول" };
             updateModal(st);
             if (st.status === "waiting_for_user") {
@@ -1774,7 +1794,14 @@ function workforceView(root) {
               }, 2500);
             }
           } catch (e) {
-            updateModal({ status: "failed", error: e.message || String(e), verificationUrl: "", deviceCode: "", recentOutput: "" });
+            const failedLogin = e.data?.login || {
+              status: "failed",
+              error: e.data?.error || e.message || String(e),
+              verificationUrl: "",
+              deviceCode: "",
+              recentOutput: "",
+            };
+            updateModal(failedLogin);
           }
         };
 
@@ -1828,7 +1855,7 @@ function workforceView(root) {
             : c.layer === "browser"
               ? h("button", { class: `acc-cta ${isReady ? "" : "main"}`, onclick: act(() => launchBrowserAccount(c)) }, isReady ? "🌐 فتح المتصفح" : "🔑 سجّل دخول الآن")
             : c.layer === "desktop"
-              ? h("button", { class: "acc-cta", onclick: act(async () => { await api(`workforce/connections/${encodeURIComponent(c.id)}/login/start`, {}); openIsolatedBrowser(null); }) }, "🖥️ تشغيل سطح المكتب")
+              ? h("button", { class: `acc-cta ${isReady ? "" : ""}`, onclick: () => { location.hash = "#pc"; go("pc"); } }, isReady ? "💻 فتح جهازك المتصل" : "💻 ربط من جهازك (PC)")
             : c.layer === "oauth"
               ? h("button", { class: "acc-cta", onclick: () => { location.hash = "#library"; go("library"); } }, "⚙️ إدارة Google Drive")
             : null;
