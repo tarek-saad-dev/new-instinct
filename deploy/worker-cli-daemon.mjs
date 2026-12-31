@@ -665,9 +665,12 @@ function extractLoginDetails(rawText, authMethod) {
   }
   const clean = stripAnsi(raw).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, " ");
   const textUrls = clean.match(/https:\/\/[^\s"'<>)\]\x00-\x1F]+/gi) || [];
-  const allUrls = [...capturedUrls, ...oscUrls, ...textUrls];
+  const allUrls = [...capturedUrls, ...oscUrls, ...textUrls].filter(
+    (u) => !/(tos-privacy|docs\/resources|support\.google\.com|policies\.google\.com|\/terms\b|\/privacy\b)/i.test(u),
+  );
   const preferred =
-    allUrls.find((u) => /oauth|authorize|login|device|auth|accounts\.google|claude\.ai|kilo\.ai|opencode\.ai/i.test(u)) ||
+    capturedUrls[0] ||
+    allUrls.find((u) => /oauth|authorize|login|device|auth|accounts\.google|claude\.ai|kilo\.ai|kiloapps\.io|opencode\.ai/i.test(u)) ||
     allUrls[0] ||
     "";
   const verificationUrl = preferred ? preferred.replace(/[.,;]+$/, "") : "";
