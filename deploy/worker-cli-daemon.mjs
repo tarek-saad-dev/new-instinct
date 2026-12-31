@@ -800,6 +800,7 @@ function startLoginSession(spec, accountId = "default", opts = {}) {
     expiresAt,
     child: null,
     timer: null,
+    suppressEchoUntilMs: 0,
     submittedSecrets: new Set(),
     autoStepsFired: new Set(),
   };
@@ -818,7 +819,8 @@ function startLoginSession(spec, accountId = "default", opts = {}) {
     }
     if (details.deviceCode && !session.deviceCode) session.deviceCode = details.deviceCode;
     const rawStr = cleanOutputForDisplay(stripAnsi(rawChunk));
-    if (rawStr) {
+    const isEchoNoise = session.codeSubmitted && (Date.now() < (session.suppressEchoUntilMs || 0) || rawChunk.includes("\b"));
+    if (rawStr && !isEchoNoise) {
       const scrubbed = scrubSecrets(rawStr, session.submittedSecrets);
       session.output = (session.output + "\n" + scrubbed).slice(-5000);
     }
@@ -919,6 +921,28 @@ function serializeLoginSession(s) {
     startedAt: s.startedAt,
     expiresAt: s.expiresAt,
   };
+}
+
+function writeCodeToLoginSession(session, spec, text) {
+  const payload = String(text || "");
+  if (!payload || !session?.child || session.child.killed || !session.child.stdin?.writable) return;
+  // Suppress chunked PTY character-echo noise immediately so pasted OAuth codes never leak into recentOutput.
+  session.suppressEchoUntilMs = Date.now() + 1500;
+  if (spec.usePtyForLogin && process.platform !== "win32") {
+    // Raw-mode TUIs (Bubble Tea `agy`, Ink `claude`/`gemini`) require CR (\r) as Enter, NOT LF (\n).
+    session.child.stdin.write(payload, "utf8");
+    setTimeout(() => {
+      if (session.status === "waiting_for_user" && session.child && !session.child.killed && session.child.stdin?.writable) {
+        try {
+          session.child.stdin.write("\r", "utf8");
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 120);
+  } else {
+    session.child.stdin.write(`${payload}\n`, "utf8");
+  }
 }
 
 function sendJson(res, status, body) {
@@ -1033,6 +1057,7 @@ const server = http.createServer(async (req, res) => {
       session.submittedSecrets.add(rawInput);
       session.codeSubmitted = true;
       session.error = "";
+      session.output = (session.output + "\n[تم إرسال الكود — جاري التحقق من التوثيق…]").slice(-5000);
 
       // Smart loopback relay: if the user pasted a full http://localhost:<port>/... OAuth callback URL,
       // replay it directly to 127.0.0.1:<port> inside this container so Google OAuth completes without SSH forwarding!
@@ -1046,27 +1071,27 @@ const server = http.createServer(async (req, res) => {
           const relayRes = await fetch(localUrl, { redirect: "manual", signal: AbortSignal.timeout(8_000) });
           relayedLoopback = relayRes.status >= 200 && relayRes.status < 400;
           if (!relayedLoopback && codeParam) {
-            session.child.stdin.write(`${codeParam}\n`, "utf8");
+            writeCodeToLoginSession(session, spec, codeParam);
           }
         } catch {
           try {
             const parsedCb = new URL(rawInput);
             const codeParam = parsedCb.searchParams.get("code");
-            session.child.stdin.write(`${codeParam || rawInput}\n`, "utf8");
+            writeCodeToLoginSession(session, spec, codeParam || rawInput);
           } catch {
-            session.child.stdin.write(`${rawInput}\n`, "utf8");
+            writeCodeToLoginSession(session, spec, rawInput);
           }
         }
       } else {
         try {
-          session.child.stdin.write(`${rawInput}\n`, "utf8");
+          writeCodeToLoginSession(session, spec, rawInput);
         } catch (err) {
           return sendJson(res, 500, { error: `تعذر إرسال الكود للجلسة النشطة: ${err instanceof Error ? err.message : String(err)}` });
         }
       }
 
-      // Wait up to 6s for the CLI to exchange the code and write real credentials, then verify independently
-      const deadline = Date.now() + 6000;
+      // Wait up to 8s for the CLI to exchange the code and write real credentials, then verify independently
+      const deadline = Date.now() + 8000;
       while (Date.now() < deadline && session.status === "waiting_for_user") {
         const check = await verifyAuthStatus(spec, homeDir);
         if (isLoginSessionAuthFresh(session, spec, homeDir, check, { allowSubmitted: true })) {

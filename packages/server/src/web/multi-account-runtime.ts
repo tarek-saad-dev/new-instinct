@@ -1084,8 +1084,8 @@ export class MultiAccountRuntime {
             last_verified_at = COALESCE(?, last_verified_at),
             last_verified_preview = CASE WHEN ? != '' THEN ? ELSE last_verified_preview END,
             last_error = ?,
-            verified_email = CASE WHEN ? != '' THEN ? ELSE verified_email END,
-            masked_email = CASE WHEN ? != '' THEN ? ELSE masked_email END,
+            verified_email = CASE WHEN ? = 'NEEDS_LOGIN' THEN '' WHEN ? != '' THEN ? ELSE verified_email END,
+            masked_email = CASE WHEN ? = 'NEEDS_LOGIN' THEN '' WHEN ? != '' THEN ? ELSE masked_email END,
             updated_at = ?
           WHERE id = ?
         `)
@@ -1098,8 +1098,10 @@ export class MultiAccountRuntime {
           st.lastVerifiedOutputPreview || "",
           (st.lastVerifiedOutputPreview || "").slice(0, 200),
           (st.lastError || "").slice(0, 300),
+          st.state,
           st.accountLabel || "",
           (st.accountLabel || "").slice(0, 160),
+          st.state,
           st.accountLabel || "",
           st.accountLabel && st.accountLabel.includes("@") ? maskEmailAddress(st.accountLabel) : (st.accountLabel || "").slice(0, 160),
           now,
