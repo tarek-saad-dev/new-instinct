@@ -3290,6 +3290,7 @@ export function createWebApp(deps: WebDeps) {
                 displayName: acc.displayName,
                 displayNameAr: acc.displayNameAr,
                 maskedEmail: acc.maskedEmail,
+                loginEmail: acc.accountHint && acc.accountHint.includes("@") ? acc.accountHint : "",
                 profileDir: acc.profileDir,
                 downloadDir: acc.downloadDir,
                 isLegacyShared: false,
