@@ -52,8 +52,28 @@ const BLOCKED_API_KEYS = [
 ];
 
 const RATE_LIMIT_RE = /(rate[\s_-]*limit|too many requests|\b429\b|quota|usage limit|hit your limit|throttl)/i;
+// Create a safe URL-capture helper so CLIs invoking $BROWSER <url> print the full unwrapped URL to stdout
+const BROWSER_CAPTURE_SCRIPT = path.join(os.tmpdir(), "instinct-browser-capture.sh");
+try {
+  fs.writeFileSync(BROWSER_CAPTURE_SCRIPT, '#!/bin/sh\nprintf "\\nINSTINCT_AUTH_URL=%s\\n" "$1"\n', { encoding: "utf8", mode: 0o755 });
+  fs.chmodSync(BROWSER_CAPTURE_SCRIPT, 0o755);
+} catch {
+  /* Windows fallback uses echo */
+}
+
 // Order matters: match OSC (\x1B]...\x07 or ST) and CSI (\x1B[...) BEFORE single-char escapes ([@-Z\\-_])
 const ANSI_RE = /\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\^_])/g;
+
+function cleanOutputForDisplay(text) {
+  return String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/[─═━]{4,}/g, "")
+    .replace(/[╭╮╰╯┌┐└┘├┤┬┴┼│║]/g, " ")
+    .replace(/[ \t]{3,}/g, "  ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
 
 // Lightweight Python3 PTY bridge for Linux containers so interactive CLIs (claude, gemini, agy, etc.)
 // see isatty(0)==True, stay alive waiting for pasted auth codes, and accept stdin writes cleanly.
@@ -281,8 +301,11 @@ const WORKERS = [
     authFiles: [".gemini/oauth_creds.json", ".gemini/antigravity-cli/credentials.json"],
     signInCommand: "GEMINI_FORCE_FILE_STORAGE=true agy",
     signInArgs: [],
-    signInGuidance: "افتح رابط Google/Antigravity OAuth الظاهر ثم الصق كود التفويض في الحقل أدناه لإكمال الربط.",
+    signInGuidance: "افتح رابط Google OAuth الظاهر ثم الصق الكود أو رابط localhost الكامل لإكمال الربط.",
     extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true" },
+    autoSteps: [
+      { match: /Select login method|Continue with Google/i, send: "\r", delayMs: 450, once: true },
+    ],
     checkAuth: async (_spec, homeDir = HOME_DIR) => {
       const oauth = readJsonFile(".gemini/oauth_creds.json", homeDir);
       if (oauth && (oauth.access_token || oauth.refresh_token)) {
@@ -365,7 +388,17 @@ const WORKERS = [
     authFiles: [".local/share/opencode/auth.json"],
     signInCommand: "opencode auth login",
     signInArgs: ["auth", "login"],
-    signInGuidance: "افتح رابط التفويض أو الصق كود الربط عند الطلب لتفعيل OpenCode CLI.",
+    signInGuidance: "اختار المزوّد واضغط ربط — بنطلعلك رابط الدخول الرسمي تلقائياً.",
+    buildSignInArgs: (opts = {}) => {
+      const args = ["auth", "login"];
+      if (opts.provider && /^[a-z0-9_-]{2,32}$/i.test(String(opts.provider))) {
+        args.push("--provider", String(opts.provider).toLowerCase());
+      }
+      return args;
+    },
+    autoSteps: [
+      { match: /Select provider|↑\/↓ to select/i, send: "\r", delayMs: 450, once: true },
+    ],
     checkAuth: async (_spec, homeDir = HOME_DIR) => {
       const auth = readJsonFile(".local/share/opencode/auth.json", homeDir);
       if (auth && typeof auth === "object" && Object.keys(auth).length > 0) {
@@ -389,12 +422,19 @@ const WORKERS = [
     authMethod: "oauth_url",
     acceptsCodeInput: true,
     usePtyForLogin: true,
-    authFiles: [".config/kilo/config.json"],
-    signInCommand: "kilo auth",
-    signInArgs: ["auth"],
-    signInGuidance: "اربط حساب Kilo CLI عبر الرابط/الكود لإتاحة التنفيذ بدون API Keys.",
+    authFiles: [".config/kilo/config.json", ".local/share/kilo/auth.json"],
+    signInCommand: "kilo auth login",
+    signInArgs: ["auth", "login"],
+    signInGuidance: "افتح الرابط الرسمي وأدخل الكود أو الصق رابط التفويض لإكمال ربط Kilo CLI.",
     extraEnv: { KILO_TELEMETRY_LEVEL: "off" },
+    autoSteps: [
+      { match: /Select provider|↑\/↓ to select/i, send: "\r", delayMs: 450, once: true },
+    ],
     checkAuth: async (_spec, homeDir = HOME_DIR) => {
+      const auth = readJsonFile(".local/share/kilo/auth.json", homeDir);
+      if (auth && typeof auth === "object" && Object.keys(auth).length > 0) {
+        return { authenticated: true, accountLabel: "Kilo Connected" };
+      }
       const cfg = readJsonFile(".config/kilo/config.json", homeDir);
       if (cfg && typeof cfg === "object" && Object.keys(cfg).length > 0) {
         return { authenticated: true, accountLabel: "Kilo Connected" };
@@ -420,8 +460,12 @@ const WORKERS = [
     authFiles: [".gemini/oauth_creds.json"],
     signInCommand: "GEMINI_FORCE_FILE_STORAGE=true gemini",
     signInArgs: [],
-    signInGuidance: "افتح رابط Google OAuth الرسمي ثم الصق كود التفويض في حقل الكود أدناه لحفظ الجلسة بدون Gemini API Key.",
-    extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true" },
+    signInGuidance: "افتح رابط Google OAuth الظاهر ثم الصق الكود أو رابط localhost الكامل لإكمال الربط.",
+    extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true", NO_BROWSER: "true" },
+    autoSteps: [
+      { match: /Select Theme|Choose.*theme/i, send: "\r", delayMs: 450, once: true },
+      { match: /Get started|How would you like to authenticate|Login with Google|Sign in with Google/i, send: "\r", delayMs: 550, once: true },
+    ],
     checkAuth: async (_spec, homeDir = HOME_DIR) => {
       const oauth = readJsonFile(".gemini/oauth_creds.json", homeDir);
       if (oauth && (oauth.access_token || oauth.refresh_token)) {
@@ -484,7 +528,7 @@ function sanitizedEnv(policyMode, extraEnv = {}, homeDir = HOME_DIR) {
     XDG_CACHE_HOME: isIsolated ? path.join(homeDir, ".cache") : process.env.XDG_CACHE_HOME || path.join(homeDir, ".cache"),
     CODEX_HOME: path.join(homeDir, ".codex"),
     CLAUDE_CONFIG_DIR: path.join(homeDir, ".claude"),
-    BROWSER: "echo",
+    BROWSER: process.platform !== "win32" && fs.existsSync(BROWSER_CAPTURE_SCRIPT) ? BROWSER_CAPTURE_SCRIPT : "echo",
     TERM: "xterm-256color",
     ...extraEnv,
   };
@@ -606,7 +650,14 @@ const loginSessions = new Map();
 
 function extractLoginDetails(rawText, authMethod) {
   const raw = String(rawText || "");
-  // 1. First extract any complete unwrapped URL inside terminal OSC 8 hyperlinks (\x1B]8;;URL\x07)
+  // 1. Capture URLs emitted explicitly by our $BROWSER capture wrapper
+  const capturedUrls = [];
+  const capRe = /INSTINCT_AUTH_URL=(https:\/\/[^\s"'<>)\]\x00-\x1F\x1B]+)/gi;
+  let cm;
+  while ((cm = capRe.exec(raw)) !== null) {
+    if (cm[1]) capturedUrls.push(cm[1]);
+  }
+  // 2. Capture complete unwrapped URLs inside terminal OSC 8 hyperlinks (\x1B]8;;URL\x07)
   const oscUrls = [];
   const oscRe = /\x1B\]8;;(https:\/\/[^\x07\x1B\s]+)(?:\x07|\x1B\\)/gi;
   let m;
@@ -615,15 +666,15 @@ function extractLoginDetails(rawText, authMethod) {
   }
   const clean = stripAnsi(raw).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, " ");
   const textUrls = clean.match(/https:\/\/[^\s"'<>)\]\x00-\x1F]+/gi) || [];
-  const allUrls = [...oscUrls, ...textUrls];
+  const allUrls = [...capturedUrls, ...oscUrls, ...textUrls];
   const preferred =
-    allUrls.find((u) => /oauth|authorize|login|device|auth|accounts\.google|claude\.ai/i.test(u)) ||
+    allUrls.find((u) => /oauth|authorize|login|device|auth|accounts\.google|claude\.ai|kilo\.ai|opencode\.ai/i.test(u)) ||
     allUrls[0] ||
     "";
   const verificationUrl = preferred ? preferred.replace(/[.,;]+$/, "") : "";
 
   let deviceCode = "";
-  if (authMethod === "device_auth") {
+  if (authMethod === "device_auth" || /device|code/i.test(verificationUrl)) {
     const codeMatch =
       clean.match(/\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/) ||
       clean.match(/(?:code|enter)[:\s]+([A-Z0-9-]{6,12})\b/i);
@@ -632,16 +683,17 @@ function extractLoginDetails(rawText, authMethod) {
   return { verificationUrl, deviceCode };
 }
 
-function spawnLoginProcess(spec, homeDir = HOME_DIR) {
+function spawnLoginProcess(spec, homeDir = HOME_DIR, opts = {}) {
   const env = sanitizedEnv("subscription_only", spec.extraEnv, homeDir);
+  const args = typeof spec.buildSignInArgs === "function" ? spec.buildSignInArgs(opts) : spec.signInArgs;
   if (spec.usePtyForLogin && process.platform !== "win32") {
-    return spawn("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, spec.bin, ...spec.signInArgs], {
+    return spawn("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, spec.bin, ...args], {
       cwd: homeDir,
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
   }
-  return spawn(spec.bin, spec.signInArgs, {
+  return spawn(spec.bin, args, {
     cwd: homeDir,
     env,
     stdio: ["pipe", "pipe", "pipe"],
@@ -649,7 +701,7 @@ function spawnLoginProcess(spec, homeDir = HOME_DIR) {
   });
 }
 
-function startLoginSession(spec, accountId = "default") {
+function startLoginSession(spec, accountId = "default", opts = {}) {
   const acc = normalizeAccountId(accountId);
   const homeDir = resolveAccountHome(acc);
   const sKey = sessionKey(spec.id, acc);
@@ -669,6 +721,7 @@ function startLoginSession(spec, accountId = "default") {
     workerId: spec.id,
     accountId: acc,
     authHomeDir: homeDir,
+    provider: opts.provider || "",
     status: "waiting_for_user",
     verificationUrl: "",
     deviceCode: "",
@@ -682,24 +735,47 @@ function startLoginSession(spec, accountId = "default") {
     child: null,
     timer: null,
     submittedSecrets: new Set(),
+    autoStepsFired: new Set(),
   };
   loginSessions.set(sKey, session);
 
-  const child = spawnLoginProcess(spec, homeDir);
+  const child = spawnLoginProcess(spec, homeDir, opts);
   session.child = child;
 
   let rawOutputBuf = "";
   const append = (chunk) => {
     const rawChunk = chunk.toString("utf8");
-    rawOutputBuf = (rawOutputBuf + rawChunk).slice(-12000);
+    rawOutputBuf = (rawOutputBuf + rawChunk).slice(-16000);
     const details = extractLoginDetails(rawOutputBuf, spec.authMethod);
     if (details.verificationUrl && details.verificationUrl.length > session.verificationUrl.length) {
       session.verificationUrl = details.verificationUrl;
     }
     if (details.deviceCode && !session.deviceCode) session.deviceCode = details.deviceCode;
-    const rawStr = stripAnsi(rawChunk);
-    const scrubbed = scrubSecrets(rawStr, session.submittedSecrets);
-    session.output = (session.output + scrubbed).slice(-6000);
+    const rawStr = cleanOutputForDisplay(stripAnsi(rawChunk));
+    if (rawStr) {
+      const scrubbed = scrubSecrets(rawStr, session.submittedSecrets);
+      session.output = (session.output + "\n" + scrubbed).slice(-5000);
+    }
+
+    // Automatically advance interactive TUI prompts (e.g. "Select login method", "Select provider")
+    if (Array.isArray(spec.autoSteps) && !session.verificationUrl) {
+      const plainAll = cleanOutputForDisplay(stripAnsi(rawOutputBuf));
+      spec.autoSteps.forEach((step, idx) => {
+        if (step.once && session.autoStepsFired.has(idx)) return;
+        if (step.match.test(plainAll)) {
+          session.autoStepsFired.add(idx);
+          setTimeout(() => {
+            if (session.status === "waiting_for_user" && session.child && !session.child.killed && session.child.stdin?.writable && !session.verificationUrl) {
+              try {
+                session.child.stdin.write(step.send, "utf8");
+              } catch {
+                /* ignore */
+              }
+            }
+          }, step.delayMs || 400);
+        }
+      });
+    }
   };
 
   child.stdout?.on("data", append);
@@ -847,33 +923,34 @@ const server = http.createServer(async (req, res) => {
       if (!spec) return sendJson(res, 404, { error: `Unknown worker: ${parts[1]}` });
       const body = await readBody(req).catch(() => ({}));
       const accountId = normalizeAccountId(body.accountId || url.searchParams.get("accountId") || "default");
+      const provider = typeof body.provider === "string" ? body.provider.trim() : "";
       const probe = await probeWorker(spec, accountId);
       if (probe.state === "NOT_INSTALLED" || probe.state === "UNSUPPORTED") {
         return sendJson(res, 400, { error: probe.lastError || `Worker ${spec.id} is ${probe.state}`, state: probe.state });
       }
-      const session = startLoginSession(spec, accountId);
-      // Give CLI up to 4 seconds to print its verification URL (and Device Code for device_auth)
-      const deadline = Date.now() + 4000;
+      const session = startLoginSession(spec, accountId, { provider });
+      // Give CLI (and auto-step menus) up to 7 seconds to print its verification URL (and Device Code)
+      const deadline = Date.now() + 7000;
       while (
         Date.now() < deadline &&
         session.status === "waiting_for_user" &&
         (!session.verificationUrl || (spec.authMethod === "device_auth" && !session.deviceCode))
       ) {
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, 250));
       }
       return sendJson(res, 200, { ok: true, login: serializeLoginSession(session) });
     }
 
-    // POST /workers/:id/login/submit — securely forwards pasted OAuth auth code to the active CLI session
+    // POST /workers/:id/login/submit — forwards pasted OAuth code OR relays localhost callback URL inside worker-cli
     if (req.method === "POST" && parts[0] === "workers" && parts[2] === "login" && parts[3] === "submit") {
       const spec = findWorker(parts[1]);
       if (!spec) return sendJson(res, 404, { error: `Unknown worker: ${parts[1]}` });
       const body = await readBody(req);
       const accountId = normalizeAccountId(body.accountId || url.searchParams.get("accountId") || "default");
       const homeDir = resolveAccountHome(accountId);
-      const code = String(body.code || "").trim();
-      if (!code || code.length < 4 || code.length > 512) {
-        return sendJson(res, 400, { error: "كود التفويض غير صالح أو فارغ." });
+      const rawInput = String(body.code || "").trim();
+      if (!rawInput || rawInput.length < 4 || rawInput.length > 2048) {
+        return sendJson(res, 400, { error: "كود التفويض أو رابط العودة غير صالح أو فارغ." });
       }
       const session = loginSessions.get(sessionKey(spec.id, accountId));
       if (!session || session.status !== "waiting_for_user" || !session.child || session.child.killed || !session.child.stdin?.writable) {
@@ -883,14 +960,39 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      // Track secret solely for output scrubbing (NEVER logged, NEVER persisted)
-      session.submittedSecrets.add(code);
+      session.submittedSecrets.add(rawInput);
       session.codeSubmitted = true;
       session.error = "";
-      try {
-        session.child.stdin.write(`${code}\n`, "utf8");
-      } catch (err) {
-        return sendJson(res, 500, { error: `تعذر إرسال الكود للجلسة النشطة: ${err instanceof Error ? err.message : String(err)}` });
+
+      // Smart loopback relay: if the user pasted a full http://localhost:<port>/... OAuth callback URL,
+      // replay it directly to 127.0.0.1:<port> inside this container so Google OAuth completes without SSH forwarding!
+      let relayedLoopback = false;
+      if (/^http:\/\/(?:localhost|127\.0\.0\.1):(\d{2,5})(\/.*)?$/i.test(rawInput)) {
+        try {
+          const parsedCb = new URL(rawInput);
+          const codeParam = parsedCb.searchParams.get("code");
+          if (codeParam) session.submittedSecrets.add(codeParam);
+          const localUrl = `http://127.0.0.1:${parsedCb.port}${parsedCb.pathname}${parsedCb.search}`;
+          const relayRes = await fetch(localUrl, { redirect: "manual", signal: AbortSignal.timeout(8_000) });
+          relayedLoopback = relayRes.status >= 200 && relayRes.status < 400;
+          if (!relayedLoopback && codeParam) {
+            session.child.stdin.write(`${codeParam}\n`, "utf8");
+          }
+        } catch {
+          try {
+            const parsedCb = new URL(rawInput);
+            const codeParam = parsedCb.searchParams.get("code");
+            session.child.stdin.write(`${codeParam || rawInput}\n`, "utf8");
+          } catch {
+            session.child.stdin.write(`${rawInput}\n`, "utf8");
+          }
+        }
+      } else {
+        try {
+          session.child.stdin.write(`${rawInput}\n`, "utf8");
+        } catch (err) {
+          return sendJson(res, 500, { error: `تعذر إرسال الكود للجلسة النشطة: ${err instanceof Error ? err.message : String(err)}` });
+        }
       }
 
       // Wait up to 6s for the CLI to exchange the code and write real credentials, then verify independently
