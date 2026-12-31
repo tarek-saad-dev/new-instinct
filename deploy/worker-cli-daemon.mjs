@@ -69,7 +69,7 @@ function cleanOutputForDisplay(text) {
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "\n")
     .replace(/[─═━]{4,}/g, "")
-    .replace(/[╭╮╰╯┌┐└┘├┤┬┴┼│║]/g, " ")
+    .replace(/[╭╮╰╯┌┐└┘├┤┬┴┼│║▄▀█▛▜▝▘▌▐▟▙▖▗▚▞]+/g, " ")
     .replace(/[ \t]{3,}/g, "  ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -419,17 +419,15 @@ const WORKERS = [
     bin: process.env.DRVO_KILO_BIN || "kilo",
     executionLayer: "vps_cli_kilo",
     headlessSupported: true,
-    authMethod: "oauth_url",
-    acceptsCodeInput: true,
+    authMethod: "device_auth",
+    acceptsCodeInput: false,
     usePtyForLogin: true,
     authFiles: [".config/kilo/config.json", ".local/share/kilo/auth.json"],
-    signInCommand: "kilo auth login",
-    signInArgs: ["auth", "login"],
-    signInGuidance: "افتح الرابط الرسمي وأدخل الكود أو الصق رابط التفويض لإكمال ربط Kilo CLI.",
+    signInCommand: "kilo account login --device",
+    signInArgs: ["account", "login", "--device"],
+    signInGuidance: "افتح الرابط الرسمي وأدخل كود التحقق (Device Code) لإكمال ربط Kilo CLI.",
     extraEnv: { KILO_TELEMETRY_LEVEL: "off" },
-    autoSteps: [
-      { match: /Select provider|↑\/↓ to select/i, send: "\r", delayMs: 450, once: true },
-    ],
+    autoSteps: [],
     checkAuth: async (_spec, homeDir = HOME_DIR) => {
       const auth = readJsonFile(".local/share/kilo/auth.json", homeDir);
       if (auth && typeof auth === "object" && Object.keys(auth).length > 0) {
@@ -463,6 +461,7 @@ const WORKERS = [
     signInGuidance: "افتح رابط Google OAuth الظاهر ثم الصق الكود أو رابط localhost الكامل لإكمال الربط.",
     extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true", NO_BROWSER: "true" },
     autoSteps: [
+      { match: /Do you trust the files in this folder|Trust folder/i, send: "\r", delayMs: 450, once: true },
       { match: /Select Theme|Choose.*theme/i, send: "\r", delayMs: 450, once: true },
       { match: /Get started|How would you like to authenticate|Login with Google|Sign in with Google/i, send: "\r", delayMs: 550, once: true },
     ],
@@ -674,11 +673,14 @@ function extractLoginDetails(rawText, authMethod) {
   const verificationUrl = preferred ? preferred.replace(/[.,;]+$/, "") : "";
 
   let deviceCode = "";
-  if (authMethod === "device_auth" || /device|code/i.test(verificationUrl)) {
-    const codeMatch =
-      clean.match(/\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/) ||
-      clean.match(/(?:code|enter)[:\s]+([A-Z0-9-]{6,12})\b/i);
-    deviceCode = codeMatch ? codeMatch[1] : "";
+  if (authMethod === "device_auth" || /\/device\b/i.test(verificationUrl)) {
+    const hyphenCode = clean.match(/\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/);
+    const explicitCode = clean.match(/(?:one-time\s+code|user\s+code|device\s+code|enter\s+code)[:\s]+([A-Z0-9-]{6,12})\b/i);
+    const candidate = hyphenCode?.[1] || explicitCode?.[1] || "";
+    // Reject ordinary English words (must contain at least one digit or hyphen)
+    if (candidate && /[0-9-]/.test(candidate)) {
+      deviceCode = candidate;
+    }
   }
   return { verificationUrl, deviceCode };
 }
