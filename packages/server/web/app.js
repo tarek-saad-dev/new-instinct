@@ -1001,7 +1001,7 @@ async function browserView(root) {
     const barEl = document.getElementById("bar");
     if (!barEl) return;
     if (activeBrowserAccount && accInfo && !accInfo.isLegacyShared) {
-      barEl.replaceChildren(
+      barEl.replaceChildren(...(
         mine
           ? [h("div", { class: "space" }, h("strong", {}, "الجلسة المعزولة معاك. "), h("bdi", {}, accInfo.displayNameAr || accInfo.id)),
              h("button", { class: "main", onclick: act(async () => {
@@ -1021,7 +1021,7 @@ async function browserView(root) {
                await api("desktop/take", { accountId: accInfo.id });
                browserView._accMode = "human";
                sig = {};
-             }) }, "امسك المتصفح")]);
+             }) }, "امسك المتصفح")]));
     } else {
       barEl.replaceChildren(...(!d?.online ? [h("p", {}, "المتصفح مش شغال دلوقتي.")]
         : mine ? [h("div", { class: "space" }, h("strong", {}, "المتصفح معاك. "), h("bdi", {}, d.reason || "")), h("button", { class: "main", onclick: act(() => api("desktop/release", { success: true }), "رجع للوكيل") }, "خلصت، كمّل"), d.reason ? h("button", { onclick: act(() => api("desktop/release", { success: false })) }, "ماينفعش") : ""]
