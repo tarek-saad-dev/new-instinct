@@ -253,13 +253,16 @@ function isLoginSessionAuthFresh(session, spec, homeDir, check, { allowSubmitted
 
 function extractJsonLinesText(raw) {
   const texts = [];
+  let resultText = "";
   let sessionId = null;
-  let rateLimited = RATE_LIMIT_RE.test(raw);
+  let rateLimited = false;
+  let sawJson = false;
   for (const line of String(raw || "").split(/\r?\n/)) {
     const t = line.trim();
     if (!t.startsWith("{")) continue;
     try {
       const ev = JSON.parse(t);
+      sawJson = true;
       if (typeof ev.session_id === "string") sessionId = ev.session_id;
       if (typeof ev.sessionID === "string") sessionId = ev.sessionID;
       if (ev.type === "rate_limit_event" && ev.rate_limit_info?.status === "rejected") rateLimited = true;
@@ -271,12 +274,25 @@ function extractJsonLinesText(raw) {
           if (blk?.type === "text" && typeof blk.text === "string") texts.push(blk.text);
         }
       }
-      if (typeof ev.result === "string" && ev.type === "result") texts.push(ev.result);
+      if (typeof ev.result === "string" && ev.type === "result") resultText = ev.result;
+      if (typeof ev.response === "string" && !resultText) resultText = ev.response;
     } catch {
       /* ignore non-JSON line */
     }
   }
-  return { text: texts.length ? texts.join("\n").trim() : String(raw || "").trim(), sessionId, rateLimited };
+  const trimmed = String(raw || "").trim();
+  if (!sawJson && trimmed.startsWith("{")) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (typeof obj.response === "string") resultText = obj.response;
+      else if (typeof obj.result === "string") resultText = obj.result;
+    } catch {
+      /* ignore */
+    }
+  }
+  const finalText = resultText || (texts.length ? texts.join("\n").trim() : trimmed);
+  if (!sawJson && !finalText && RATE_LIMIT_RE.test(trimmed)) rateLimited = true;
+  return { text: finalText, sessionId, rateLimited };
 }
 
 function readJsonFile(relPath, homeDir = HOME_DIR) {
@@ -464,8 +480,7 @@ const WORKERS = [
       return { authenticated: false, accountLabel: "" };
     },
     buildExec: ({ prompt, model }) => ({
-      args: ["run", "--standalone", "--format", "json", "--model", model || "opencode/deepseek-v4.1-flash-free"],
-      stdinPrompt: prompt,
+      args: ["run", "--format", "json", "--model", model || "opencode/deepseek-v4.1-flash-free", prompt],
     }),
     parseStdout: extractJsonLinesText,
   },
@@ -497,8 +512,7 @@ const WORKERS = [
       return { authenticated: false, accountLabel: "" };
     },
     buildExec: ({ prompt, model }) => ({
-      args: ["run", "--format", "json", "--model", model || "kilo/upstage/solar-mini-4-5-free"],
-      stdinPrompt: prompt,
+      args: ["run", "--format", "json", "--model", model || "kilo/upstage/solar-mini-4-5-free", prompt],
     }),
     parseStdout: extractJsonLinesText,
   },
@@ -516,7 +530,7 @@ const WORKERS = [
     signInCommand: "GEMINI_FORCE_FILE_STORAGE=true gemini",
     signInArgs: [],
     signInGuidance: "افتح رابط Google OAuth الظاهر ثم الصق الكود أو رابط localhost الكامل لإكمال الربط.",
-    extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true", NO_BROWSER: "true" },
+    extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true", GEMINI_CLI_TRUST_WORKSPACE: "true", NO_BROWSER: "true" },
     autoSteps: [
       { match: /Do you trust the files in this folder|Trust folder/i, send: "\r", delayMs: 450, once: true },
       { match: /Select Theme|Choose.*theme/i, send: "\r", delayMs: 450, once: true },
@@ -1229,7 +1243,7 @@ const server = http.createServer(async (req, res) => {
         }
         let status = "completed";
         if (result.timedOut) status = "timed_out";
-        else if (parsed.rateLimited || RATE_LIMIT_RE.test(result.stderr)) status = "rate_limited";
+        else if (parsed.rateLimited || ((result.exitCode !== 0 || !outputText) && RATE_LIMIT_RE.test(result.stderr))) status = "rate_limited";
         else if (result.exitCode !== 0 || !outputText) status = "failed";
 
         if (status === "completed" && outputText.trim().length > 0) {
