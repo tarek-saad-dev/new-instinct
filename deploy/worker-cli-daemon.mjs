@@ -358,6 +358,7 @@ const WORKERS = [
     extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true" },
     autoSteps: [
       { match: /Select login method|Continue with Google/i, send: "\r", delayMs: 450, once: true },
+      { match: /Choose your color scheme|\[Next\]/i, send: "\r", delayMs: 500, once: true, postAuth: true },
     ],
     checkAuth: async (_spec, homeDir = HOME_DIR) => {
       const agyCreds = readJsonFile(".gemini/antigravity-cli/credentials.json", homeDir);
@@ -819,21 +820,23 @@ function startLoginSession(spec, accountId = "default", opts = {}) {
     }
     if (details.deviceCode && !session.deviceCode) session.deviceCode = details.deviceCode;
     const rawStr = cleanOutputForDisplay(stripAnsi(rawChunk));
-    const isEchoNoise = session.codeSubmitted && (Date.now() < (session.suppressEchoUntilMs || 0) || rawChunk.includes("\b"));
+    const hasStatusWord = /(Signing in|Welcome to Antigravity|Choose your color scheme|\[Next\]|Error|Invalid|Failed|Success|authenticated)/i.test(rawStr);
+    const isEchoNoise = session.codeSubmitted && !hasStatusWord && (Date.now() < (session.suppressEchoUntilMs || 0) || rawChunk.includes("\b"));
     if (rawStr && !isEchoNoise) {
       const scrubbed = scrubSecrets(rawStr, session.submittedSecrets);
       session.output = (session.output + "\n" + scrubbed).slice(-5000);
     }
 
-    // Automatically advance interactive TUI prompts (e.g. "Select login method", "Select provider")
-    if (Array.isArray(spec.autoSteps) && !session.verificationUrl) {
+    // Automatically advance interactive TUI prompts (pre-OAuth menus AND post-OAuth onboarding wizards marked postAuth)
+    if (Array.isArray(spec.autoSteps)) {
       const plainAll = cleanOutputForDisplay(stripAnsi(rawOutputBuf));
       spec.autoSteps.forEach((step, idx) => {
         if (step.once && session.autoStepsFired.has(idx)) return;
+        if (!step.postAuth && session.verificationUrl) return;
         if (step.match.test(plainAll)) {
           session.autoStepsFired.add(idx);
           setTimeout(() => {
-            if (session.status === "waiting_for_user" && session.child && !session.child.killed && session.child.stdin?.writable && !session.verificationUrl) {
+            if (session.status === "waiting_for_user" && session.child && !session.child.killed && session.child.stdin?.writable && (step.postAuth || !session.verificationUrl)) {
               try {
                 session.child.stdin.write(step.send, "utf8");
               } catch {
