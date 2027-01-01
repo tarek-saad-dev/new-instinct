@@ -112,13 +112,16 @@ const AUTH_ERROR_RE = /(not logged in|please log in|authentication required|unau
 
 function extractJsonLinesText(raw: string): { text: string; sessionId?: string; rateLimited: boolean } {
   const texts: string[] = [];
+  let resultText = "";
   let sessionId: string | undefined;
-  let rateLimited = RATE_LIMIT_RE.test(raw);
+  let rateLimited = false;
+  let sawJson = false;
   for (const line of raw.split(/\r?\n/)) {
     const t = line.trim();
     if (!t.startsWith("{")) continue;
     try {
       const ev = JSON.parse(t) as Record<string, any>;
+      sawJson = true;
       if (typeof ev.session_id === "string") sessionId = ev.session_id;
       if (typeof ev.sessionID === "string") sessionId = ev.sessionID;
       if (ev.type === "rate_limit_event" && ev.rate_limit_info?.status === "rejected") rateLimited = true;
@@ -130,13 +133,25 @@ function extractJsonLinesText(raw: string): { text: string; sessionId?: string; 
           if (blk?.type === "text" && typeof blk.text === "string") texts.push(blk.text);
         }
       }
-      if (typeof ev.result === "string" && ev.type === "result") texts.push(ev.result);
+      if (typeof ev.result === "string" && ev.type === "result") resultText = ev.result;
+      if (typeof ev.response === "string" && !resultText) resultText = ev.response;
     } catch {
       /* non-JSON line */
     }
   }
+  if (!sawJson && raw.trim().startsWith("{")) {
+    try {
+      const obj = JSON.parse(raw.trim()) as Record<string, any>;
+      if (typeof obj.response === "string") resultText = obj.response;
+      else if (typeof obj.result === "string") resultText = obj.result;
+    } catch {
+      /* ignore */
+    }
+  }
+  const finalText = resultText || (texts.length ? texts.join("\n").trim() : raw.trim());
+  if (!sawJson && !finalText && RATE_LIMIT_RE.test(raw)) rateLimited = true;
   return {
-    text: texts.length ? texts.join("\n").trim() : raw.trim(),
+    text: finalText,
     ...(sessionId ? { sessionId } : {}),
     rateLimited,
   };
@@ -178,7 +193,7 @@ export const NATIVE_CLI_WORKERS: readonly NativeCliWorkerConfig[] = [
     signInGuidance: "Run `GEMINI_FORCE_FILE_STORAGE=true agy` inside the persistent worker-cli container over SSH; follow the printed remote authorization URL in your browser to sign in with your Google/Antigravity account. Headless tasks then execute via `agy -p` without needing a GUI.",
     headlessSupported: true,
     structuredOutputFlag: "prompt-json",
-    extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true" },
+    extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true", GEMINI_CLI_TRUST_WORKSPACE: "true" },
     buildExec: ({ prompt }) => ({ args: ["-p", prompt] }),
     parseStdout: (raw) => ({ text: raw.trim(), rateLimited: RATE_LIMIT_RE.test(raw) }),
   },
@@ -216,8 +231,7 @@ export const NATIVE_CLI_WORKERS: readonly NativeCliWorkerConfig[] = [
     headlessSupported: true,
     structuredOutputFlag: "--format json",
     buildExec: ({ prompt, model }) => ({
-      args: ["run", "--standalone", "--format", "json", "--model", model || "opencode/deepseek-v4.1-flash-free"],
-      stdinPrompt: prompt,
+      args: ["run", "--format", "json", "--model", model || "opencode/deepseek-v4.1-flash-free", prompt],
     }),
     parseStdout: extractJsonLinesText,
   },
@@ -236,8 +250,7 @@ export const NATIVE_CLI_WORKERS: readonly NativeCliWorkerConfig[] = [
     structuredOutputFlag: "--format json",
     extraEnv: { KILO_TELEMETRY_LEVEL: "off" },
     buildExec: ({ prompt, model }) => ({
-      args: ["run", "--format", "json", "--model", model || "kilo/upstage/solar-mini-4-5-free"],
-      stdinPrompt: prompt,
+      args: ["run", "--format", "json", "--model", model || "kilo/upstage/solar-mini-4-5-free", prompt],
     }),
     parseStdout: extractJsonLinesText,
   },
@@ -254,7 +267,7 @@ export const NATIVE_CLI_WORKERS: readonly NativeCliWorkerConfig[] = [
     signInGuidance: "Run `GEMINI_FORCE_FILE_STORAGE=true gemini` inside worker-cli with SSH port forwarding (`-L 8080:localhost:8080`) and choose 'Login with Google'.",
     headlessSupported: true,
     structuredOutputFlag: "--output-format json",
-    extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true" },
+    extraEnv: { GEMINI_FORCE_FILE_STORAGE: "true", GEMINI_CLI_TRUST_WORKSPACE: "true" },
     buildExec: ({ prompt }) => ({ args: ["-p", prompt, "--output-format", "json"] }),
     parseStdout: extractJsonLinesText,
   },
@@ -751,7 +764,7 @@ export class NativeCliWorkerRuntime {
       let status: CliJobRecord["status"] = "completed";
       if (result.cancelled) status = "cancelled";
       else if (result.timedOut) status = "timed_out";
-      else if (parsed.rateLimited || RATE_LIMIT_RE.test(result.stderr)) status = "rate_limited";
+      else if (parsed.rateLimited || ((result.exitCode !== 0 || !finalText) && RATE_LIMIT_RE.test(result.stderr))) status = "rate_limited";
       else if (result.exitCode !== 0 || !finalText) status = "failed";
 
       const durationMs = Math.max(1, Date.now() - t0);
