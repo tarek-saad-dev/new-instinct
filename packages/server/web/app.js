@@ -1728,7 +1728,7 @@ function workforceView(root) {
             activeLoginCancelId = done || failed ? null : item.id;
             statusTag.className = `tag ${done ? "done" : failed ? "error" : "running"}`;
             statusTag.textContent = done ? "متصل ✅" : failed ? "تعذّر" : st.verificationUrl ? "في انتظارك" : "جاري التحضير…";
-            retryBtn.style.display = failed ? "" : "none";
+            retryBtn.style.display = failed || st.codeSubmitted ? "" : "none";
             closeBtn.textContent = done || failed ? "إغلاق" : "إلغاء";
             closeBtn.onclick = () => closeLoginModal(done || failed ? null : item.id);
 
