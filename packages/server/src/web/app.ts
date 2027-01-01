@@ -2825,14 +2825,23 @@ export function createWebApp(deps: WebDeps) {
             if (id && action === "verify") {
               const cliTarget = resolveCliAccount(id);
               if (cliTarget) {
-                const job = await nativeCliRuntime.runJob({
-                  workerId: cliTarget.workerId,
-                  accountId: cliTarget.accountId,
-                  prompt: str(body.prompt) || `Reply with ONLY valid JSON: {"verified":true,"worker":"${cliTarget.workerId}","account":"${cliTarget.accountId}"}`,
-                  policy: workforcePolicyStore.getPolicy("subscription_only"),
-                  timeoutMs: 45_000,
-                  cleanupWorkDir: true,
-                });
+                let job;
+                try {
+                  job = await nativeCliRuntime.runJob({
+                    workerId: cliTarget.workerId,
+                    accountId: cliTarget.accountId,
+                    prompt: str(body.prompt) || `Reply with ONLY valid JSON: {"verified":true,"worker":"${cliTarget.workerId}","account":"${cliTarget.accountId}"}`,
+                    policy: workforcePolicyStore.getPolicy("subscription_only"),
+                    timeoutMs: 45_000,
+                    cleanupWorkDir: true,
+                  });
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  if (/Admission limit reached/i.test(msg)) {
+                    return json(res, 429, { ok: false, error: "السيرفر مشغول بمهمتين CLI حاليًا (2/2) — انتظر ثواني وحاول مرة تانية.", detail: msg });
+                  }
+                  throw err;
+                }
                 if (job.status === "completed") {
                   multiAccounts.updateAccount(id, {
                     authState: "EXECUTION_VERIFIED",

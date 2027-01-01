@@ -1911,11 +1911,17 @@ function workforceView(root) {
                     class: "btn-sm",
                     onclick: act(async () => {
                       verifyBox.textContent = "⏳ جاري الاختبار…";
-                      const r = await api(`workforce/connections/${encodeURIComponent(c.id)}/verify`, {});
-                      verifyBox.textContent = r.ok ? `✅ OK (${r.job?.durationMs ?? 0}ms)` : `⚠️ ${r.job?.stderrExcerpt || r.note || "غير جاهز"}`;
-                      if (r.ok) toast(`✅ ${c.nameAr} شغال!`);
-                      else toast(`⚠️ ${c.nameAr}: ${(r.job?.stderrExcerpt || r.note || "محتاج تسجيل دخول").slice(0, 120)}`);
-                      await loadTab();
+                      try {
+                        const r = await api(`workforce/connections/${encodeURIComponent(c.id)}/verify`, {});
+                        verifyBox.textContent = r.ok ? `✅ OK (${r.job?.durationMs ?? 0}ms)` : `⚠️ ${r.job?.stderrExcerpt || r.note || "غير جاهز"}`;
+                        if (r.ok) toast(`✅ ${c.nameAr} شغال!`);
+                        else toast(`⚠️ ${c.nameAr}: ${(r.job?.stderrExcerpt || r.note || "محتاج تسجيل دخول").slice(0, 120)}`);
+                        await loadTab();
+                      } catch (err) {
+                        const msg = err.data?.error || err.message || "تعذر الاختبار";
+                        verifyBox.textContent = `⚠️ ${msg}`;
+                        toast(`⚠️ ${msg}`);
+                      }
                     }),
                   }, "🧪 اختبار"),
                   h("button", { class: "btn-sm", onclick: () => openEditAccountForm(c) }, "⚙️ صلاحيات"),
