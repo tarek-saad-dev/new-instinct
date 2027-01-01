@@ -160,8 +160,9 @@ describe("trust", () => {
     const dir = tmpDir();
     const env = { INSTINCT_DATA_DIR: dir };
     await run(["trust", "set", "Sam Lee", "partner"], env);
+    const futureDate = `${new Date().getUTCFullYear() + 1}-12-31`;
     const r = await run(
-      ["trust", "grant", "sam-lee", "calendar.write,plans.commit", "--until", "2026-12-31", "--max-usd", "150", "--note", "dinner this week"],
+      ["trust", "grant", "sam-lee", "calendar.write,plans.commit", "--until", futureDate, "--max-usd", "150", "--note", "dinner this week"],
       env,
     );
     expect(r.code, r.err).toBe(0);
@@ -172,7 +173,7 @@ describe("trust", () => {
     expect(grant.capabilities).toEqual(["calendar.write", "plans.commit"]);
     expect(grant.scope?.maxUsd).toBe(150);
     expect(grant.note).toBe("dinner this week");
-    expect(grant.expiresAt?.startsWith("2026-12-31T23:59:59")).toBe(true);
+    expect(grant.expiresAt?.startsWith(`${futureDate}T23:59:59`)).toBe(true);
 
     const list = await run(["trust", "list"], env);
     expect(list.out).toContain(grant.id);
